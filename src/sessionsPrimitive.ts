@@ -38,29 +38,51 @@ interface PositionedSession {
   xOverlap2: number | null;
 }
 
-const etTimeFmt = new Intl.DateTimeFormat('en-GB', {
-  timeZone: 'America/New_York',
+const tokyoTimeFmt = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Tokyo',
+  weekday: 'short',
   hour: '2-digit',
   minute: '2-digit',
   hour12: false,
 });
 
-function getEtMinutesOfDay(timeSec: number): number {
-  const parts = etTimeFmt.formatToParts(new Date(timeSec * 1000));
+const londonTimeFmt = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/London',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const etTimeFmt = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/New_York',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function getLocalSessionTime(
+  fmt: Intl.DateTimeFormat,
+  timeSec: number,
+): { minutes: number; isWeekend: boolean } {
+  const parts = fmt.formatToParts(new Date(timeSec * 1000));
   let h = 0;
   let m = 0;
+  let isWeekend = false;
   for (const p of parts) {
+    if (p.type === 'weekday') isWeekend = p.value === 'Sat' || p.value === 'Sun';
     if (p.type === 'hour') h = Number(p.value) % 24;
     if (p.type === 'minute') m = Number(p.value);
   }
-  return h * 60 + m;
+  return { minutes: h * 60 + m, isWeekend };
 }
 
 /**
- * Standard 24h US Index / Futures Session windows in ET (DST-aware):
- * - Asia:     18:00 - 03:00 ET
- * - London:   03:00 - 12:00 ET
- * - New York: 08:00 - 16:00 ET (gentle transparent overlap with London 08:00 - 12:00 ET)
+ * Local-timezone DST-aware session windows (Mon–Fri in each market's local time):
+ * - Asia:     09:00 - 16:00 Asia/Tokyo
+ * - London:   08:00 - 16:30 Europe/London
+ * - New York: 08:00 - 17:00 America/New_York (gentle transparent overlap with London)
  */
 export function computeSessionBoxes(bars: readonly CandleBar[]): SessionBoxData[] {
   if (bars.length === 0) return [];
@@ -110,19 +132,21 @@ export function computeSessionBoxes(bars: readonly CandleBar[]): SessionBoxData[
     const day = getTradingDayKey(b.time);
     if (day > latestDayKey) latestDayKey = day;
     dayEndMap.set(day, i);
-    const mins = getEtMinutesOfDay(b.time);
+    const tokyo = getLocalSessionTime(tokyoTimeFmt, b.time);
+    const london = getLocalSessionTime(londonTimeFmt, b.time);
+    const et = getLocalSessionTime(etTimeFmt, b.time);
 
-    if (mins >= 18 * 60 || mins < 3 * 60) {
+    if (!tokyo.isWeekend && tokyo.minutes >= 9 * 60 && tokyo.minutes < 16 * 60) {
       // After-hours 18:00-20:00 ET on US equities (e.g. Friday evening or holiday eve)
       // should NOT fabricate a fake Saturday/holiday Asia box unless true overnight (20:01-02:59 ET)
       // or a valid subsequent London/NY session exists for that trading day.
-      const isTrueAsia = mins > 20 * 60 || mins < 3 * 60;
+      const isTrueAsia = et.minutes > 20 * 60 || et.minutes < 3 * 60;
       touch(day, 'asian', i, b, isTrueAsia);
     }
-    if (mins >= 3 * 60 && mins < 12 * 60) {
+    if (!london.isWeekend && london.minutes >= 8 * 60 && london.minutes < 16 * 60 + 30) {
       touch(day, 'london', i, b);
     }
-    if (mins >= 8 * 60 && mins < 16 * 60) {
+    if (!et.isWeekend && et.minutes >= 8 * 60 && et.minutes < 17 * 60) {
       touch(day, 'ny', i, b);
     }
   }
