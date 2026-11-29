@@ -10,6 +10,7 @@ import type {
   SaveLevelsRequest,
   WsIngestRequest,
 } from '../shared/types.ts';
+import type { PendingOAuthFlow } from './oauth.ts';
 import { parseTrackedSymbol } from './engine.ts';
 import type { MarketEngine } from './engine.ts';
 import { YehangsheApiError } from './yehangsheRest.ts';
@@ -79,6 +80,23 @@ export async function handleApiRequest(
     return null;
   }
 
+  const res = await routeApiRequest(request, url, pathname, method, engine, hooks);
+  const refreshed = engine.oauth.consumeRefreshedData();
+  if (refreshed) {
+    res.headers.set('X-Futu-OAuth-Refreshed', JSON.stringify(refreshed));
+  }
+  return res;
+}
+
+async function routeApiRequest(
+  request: Request,
+  url: URL,
+  pathname: string,
+  method: string,
+  engine: MarketEngine,
+  hooks: ApiHooks,
+): Promise<Response> {
+
   if (method === 'GET' && pathname === '/api/snapshot') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const provider = parseProvider(url.searchParams.get('provider'));
@@ -138,12 +156,33 @@ export async function handleApiRequest(
 
   if (method === 'POST' && pathname === '/api/oauth/start') {
     try {
-      const { authUrl } = await engine.oauth.startReadOnlyFlow(url.origin);
-      return jsonResponse({ ok: true, authUrl });
+      const { authUrl, pending } = await engine.oauth.startReadOnlyFlow(url.origin);
+      return jsonResponse({ ok: true, authUrl, pending });
     } catch (err) {
       return jsonResponse(
         { ok: false, error: err instanceof Error ? err.message : String(err) },
         500,
+      );
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/oauth/exchange') {
+    try {
+      const body = (await request.json().catch(() => null)) as {
+        code?: string;
+        state?: string;
+        pending?: PendingOAuthFlow;
+      } | null;
+      if (!body?.code || !body?.state) {
+        return jsonResponse({ ok: false, error: 'Missing code or state' }, 400);
+      }
+      const oauthData = await engine.oauth.exchangeCode(body.code, body.state, body.pending ?? null);
+      hooks.onOAuthAuthorized?.();
+      return jsonResponse({ ok: true, oauthData });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
       );
     }
   }
@@ -158,24 +197,42 @@ export async function handleApiRequest(
         400,
       );
     }
-    try {
-      await engine.oauth.handleCallback(code, state);
-      hooks.onOAuthAuthorized?.();
-      return htmlResponse(
-        `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px;color:#131722">
-          <h2 style="color:#089981">✅ 富途只读授权成功 (scope: quote:read)</h2>
-          <p>已启用纯云端 <strong>WebSocket 实时推送 + HTTPS 历史直连</strong>（零本地客户端）。</p>
-          <p><a href="/" style="color:#2962ff">返回行情看板</a></p>
-          <script>if(window.opener){window.opener.postMessage('futu-oauth-ok','*');setTimeout(()=>window.close(),1200);}</script>
-        </body>`,
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return htmlResponse(
-        `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px"><h2>授权交换失败</h2><pre>${msg}</pre><p><a href="/">返回看板</a></p></body>`,
-        500,
-      );
-    }
+    const payloadJson = JSON.stringify({ type: 'futu-oauth-code', code, state });
+    return htmlResponse(
+      `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px;color:#131722">
+        <h2 id="st" style="color:#089981">正在完成富途只读授权...</h2>
+        <p>Token 仅保存在您的浏览器 localStorage，不会存储至服务器。</p>
+        <p><a href="/" style="color:#2962ff">返回行情看板</a></p>
+        <script>
+          (async function(){
+            var msg = ${payloadJson};
+            if (window.opener) {
+              window.opener.postMessage(msg, window.location.origin);
+              document.getElementById('st').textContent = '✅ 富途只读授权成功 (scope: quote:read)';
+              setTimeout(function(){ window.close(); }, 800);
+              return;
+            }
+            try {
+              var rawPending = localStorage.getItem('spx-dashboard.futuOAuthPending.v1');
+              var pending = rawPending ? JSON.parse(rawPending) : null;
+              var res = await fetch('/api/oauth/exchange', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ code: msg.code, state: msg.state, pending: pending })
+              });
+              var data = await res.json();
+              if (!res.ok || !data.ok || !data.oauthData) throw new Error(data.error || 'Exchange failed');
+              localStorage.setItem('spx-dashboard.futuOAuth.v1', JSON.stringify(data.oauthData));
+              localStorage.removeItem('spx-dashboard.futuOAuthPending.v1');
+              location.replace('/');
+            } catch (e) {
+              document.getElementById('st').style.color = '#f23645';
+              document.getElementById('st').textContent = '授权交换失败: ' + (e && e.message ? e.message : e);
+            }
+          })();
+        </script>
+      </body>`,
+    );
   }
 
   if (method === 'POST' && pathname === '/api/oauth/logout') {

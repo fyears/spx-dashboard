@@ -52,49 +52,19 @@ function createNodeHeatmapStore(): HeatmapStore {
   return new SqliteHeatmapStore();
 }
 
-class NodeHybridTokenPersistence implements OAuthTokenPersistence {
-  private readonly store: MarketStore;
-
-  constructor(store: MarketStore) {
-    this.store = store;
-  }
+class MemoryOnlyTokenPersistence implements OAuthTokenPersistence {
+  private data: StoredOAuthData | null = null;
 
   async load(): Promise<StoredOAuthData | null> {
-    if (existsSync(AUTH_STORE_PATH)) {
-      try {
-        const parsed = JSON.parse(readFileSync(AUTH_STORE_PATH, 'utf8')) as StoredOAuthData;
-        if (parsed?.accessToken) return parsed;
-      } catch {
-        // fallback to DB kv
-      }
-    }
-    const kvRaw = await this.store.getKv('futu_oauth');
-    if (!kvRaw) return null;
-    try {
-      return JSON.parse(kvRaw) as StoredOAuthData;
-    } catch {
-      return null;
-    }
+    return this.data;
   }
 
   async save(data: StoredOAuthData): Promise<void> {
-    writeFileSync(AUTH_STORE_PATH, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-    try {
-      await this.store.setKv('futu_oauth', JSON.stringify(data));
-    } catch {
-      // non-fatal mirror
-    }
+    this.data = data;
   }
 
   async clear(): Promise<void> {
-    if (existsSync(AUTH_STORE_PATH)) {
-      rmSync(AUTH_STORE_PATH, { force: true });
-    }
-    try {
-      await this.store.deleteKv('futu_oauth');
-    } catch {
-      // ignore
-    }
+    this.data = null;
   }
 }
 
@@ -239,7 +209,7 @@ function broadcastSymbolAware(
 async function bootstrap(): Promise<void> {
   const store = createNodeMarketStore();
   const heatmapStore = createNodeHeatmapStore();
-  const oauth = new FutuOAuthManager(new NodeHybridTokenPersistence(store));
+  const oauth = new FutuOAuthManager(new MemoryOnlyTokenPersistence());
   const rest = new FutuCloudRestClient(() => oauth.getValidAccessToken());
   const extensions = await loadServerLevelExtensions();
   if (extensions.length > 0) {

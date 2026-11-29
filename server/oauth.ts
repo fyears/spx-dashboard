@@ -18,9 +18,10 @@ export interface OAuthTokenPersistence {
   clear(): Promise<void>;
 }
 
-interface PendingPkceFlow {
+export interface PendingOAuthFlow {
   state: string;
   codeVerifier: string;
+  clientId?: string;
   redirectUri: string;
   createdAtMs: number;
 }
@@ -68,8 +69,43 @@ export class FutuOAuthManager {
   private readonly persistence: OAuthTokenPersistence;
   private stored: StoredOAuthData | null = null;
   private loaded = false;
-  private pendingFlow: PendingPkceFlow | null = null;
+  private pendingFlow: PendingOAuthFlow | null = null;
   private refreshInFlight: Promise<string | null> | null = null;
+  private refreshedData: StoredOAuthData | null = null;
+
+  static parseHeaderToken(raw: string | null | undefined): StoredOAuthData | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as Partial<StoredOAuthData>;
+      if (
+        parsed &&
+        typeof parsed.accessToken === 'string' &&
+        parsed.accessToken.length > 0 &&
+        typeof parsed.clientId === 'string'
+      ) {
+        return {
+          clientId: parsed.clientId,
+          redirectUri: typeof parsed.redirectUri === 'string' ? parsed.redirectUri : '',
+          scope: typeof parsed.scope === 'string' ? parsed.scope : READ_ONLY_SCOPE,
+          accessToken: parsed.accessToken,
+          refreshToken: typeof parsed.refreshToken === 'string' ? parsed.refreshToken : '',
+          expiresAtMs: typeof parsed.expiresAtMs === 'number' ? parsed.expiresAtMs : 0,
+          updatedAtMs: typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : Date.now(),
+        };
+      }
+    } catch {
+      // ignore invalid header JSON
+    }
+    return null;
+  }
+
+  consumeRefreshedData(): StoredOAuthData | null {
+    const out = this.refreshedData;
+    this.refreshedData = null;
+    return out;
+  }
 
   constructor(persistence: OAuthTokenPersistence) {
     this.persistence = persistence;
@@ -132,7 +168,9 @@ export class FutuOAuthManager {
     return json.client_id;
   }
 
-  async startReadOnlyFlow(callbackOrigin: string): Promise<{ authUrl: string }> {
+  async startReadOnlyFlow(
+    callbackOrigin: string,
+  ): Promise<{ authUrl: string; pending: PendingOAuthFlow }> {
     const redirectUri = `${callbackOrigin.replace(/\/$/, '')}/api/oauth/callback`;
     const clientId = await this.ensureRegisteredClient(redirectUri);
 
@@ -140,12 +178,14 @@ export class FutuOAuthManager {
     const codeChallenge = await sha256Base64Url(codeVerifier);
     const state = randomHex(16);
 
-    this.pendingFlow = {
+    const pending: PendingOAuthFlow = {
       state,
       codeVerifier,
+      clientId,
       redirectUri,
       createdAtMs: Date.now(),
     };
+    this.pendingFlow = pending;
 
     if (!this.stored) {
       this.stored = {
@@ -171,23 +211,31 @@ export class FutuOAuthManager {
 
     return {
       authUrl: `${OAUTH_BASE}/oauth2/authorize/confirm?${params.toString()}`,
+      pending,
     };
   }
 
-  async handleCallback(code: string, state: string): Promise<void> {
+  async exchangeCode(
+    code: string,
+    state: string,
+    pendingOverride?: PendingOAuthFlow | null,
+  ): Promise<StoredOAuthData> {
     await this.ensureLoaded();
-    if (!this.pendingFlow || this.pendingFlow.state !== state) {
+    const flow = pendingOverride ?? this.pendingFlow;
+    if (!flow || flow.state !== state) {
       throw new Error('Invalid or expired OAuth state. Please click authorize again.');
     }
-    if (!this.stored?.clientId) {
+    const clientId = flow.clientId || this.stored?.clientId;
+    if (!clientId) {
       throw new Error('Missing OAuth client_id. Please restart authorization.');
     }
-    const flow = this.pendingFlow;
-    this.pendingFlow = null;
+    if (!pendingOverride) {
+      this.pendingFlow = null;
+    }
 
     const form = new URLSearchParams({
       grant_type: 'authorization_code',
-      client_id: this.stored.clientId,
+      client_id: clientId,
       code,
       redirect_uri: flow.redirectUri,
       code_verifier: flow.codeVerifier,
@@ -209,7 +257,7 @@ export class FutuOAuthManager {
     const expiresInSec =
       typeof json.expires_in === 'number' && json.expires_in > 0 ? json.expires_in : 7200;
     const nextData: StoredOAuthData = {
-      clientId: this.stored.clientId,
+      clientId,
       redirectUri: flow.redirectUri,
       scope: json.scope || READ_ONLY_SCOPE,
       accessToken: json.access_token,
@@ -219,6 +267,11 @@ export class FutuOAuthManager {
     };
     this.stored = nextData;
     await this.persistence.save(nextData);
+    return nextData;
+  }
+
+  async handleCallback(code: string, state: string): Promise<void> {
+    await this.exchangeCode(code, state);
   }
 
   async getValidAccessToken(): Promise<string | null> {
@@ -262,6 +315,7 @@ export class FutuOAuthManager {
           updatedAtMs: Date.now(),
         };
         this.stored = nextData;
+        this.refreshedData = nextData;
         await this.persistence.save(nextData);
         return nextData.accessToken;
       } catch (err) {

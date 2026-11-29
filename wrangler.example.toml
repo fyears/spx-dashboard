@@ -17,7 +17,3 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 # binding = "HEATMAP_DB"
 # database_name = "spx-heatmap-db"
 # database_id = "REPLACE_WITH_YOUR_HEATMAP_D1_DATABASE_ID"
-
-# Optional: sync official 1m/1d bars every 5 minutes into D1
-[triggers]
-crons = ["*/5 * * * *"]

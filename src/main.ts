@@ -38,6 +38,16 @@ import type { KeyLevel } from './keyLevels.ts';
 import { YehangsheBrowserWsClient } from './yehangsheWs.ts';
 import type { YehangsheWsState } from './yehangsheWs.ts';
 import { YehangsheWsPersister } from './yehangsheWsPersister.ts';
+import {
+  clearPendingFutuOAuth,
+  clearStoredFutuOAuth,
+  installApiAuthFetchInterceptor,
+  loadPendingFutuOAuth,
+  savePendingFutuOAuth,
+  setStoredFutuOAuth,
+} from './apiAuth.ts';
+
+installApiAuthFetchInterceptor();
 
 const STORAGE_KEY_PROVIDER = 'spx-dashboard.provider.v3';
 const STORAGE_KEY_YHS_API_KEY = 'spx-dashboard.yehangsheApiKey.v1';
@@ -1638,15 +1648,25 @@ oauthFastBtn.addEventListener('click', async () => {
   }
   if (latestTransport?.oauthAuthorized) {
     if (!window.confirm('确定断开富途云端只读 OAuth 授权吗？')) return;
+    clearStoredFutuOAuth();
     await fetch('/api/oauth/logout', { method: 'POST' });
+    renderTransportStatus({ ...latestTransport, oauthAuthorized: false }, liveTradingDate);
     return;
   }
   oauthFastBtn.disabled = true;
   try {
     const res = await fetch('/api/oauth/start', { method: 'POST' });
-    const data = (await res.json()) as { ok: boolean; authUrl?: string; error?: string };
+    const data = (await res.json()) as {
+      ok: boolean;
+      authUrl?: string;
+      pending?: unknown;
+      error?: string;
+    };
     if (data.ok && data.authUrl) {
-      window.open(data.authUrl, '_blank', 'noopener');
+      if (data.pending) {
+        savePendingFutuOAuth(data.pending);
+      }
+      window.open(data.authUrl, '_blank');
     } else {
       window.alert(`发起授权失败: ${data.error ?? '未知错误'}`);
     }
@@ -1655,9 +1675,42 @@ oauthFastBtn.addEventListener('click', async () => {
   }
 });
 
-window.addEventListener('message', (ev) => {
-  if (ev.data === 'futu-oauth-ok') {
+window.addEventListener('message', async (ev) => {
+  if (ev.origin !== window.location.origin) return;
+  const payload = ev.data as { type?: string; code?: string; state?: string } | string | null;
+  if (payload === 'futu-oauth-ok') {
     void fetch('/api/refresh', { method: 'POST' });
+    return;
+  }
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    payload.type === 'futu-oauth-code' &&
+    payload.code &&
+    payload.state
+  ) {
+    try {
+      const pending = loadPendingFutuOAuth();
+      const res = await fetch('/api/oauth/exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: payload.code, state: payload.state, pending }),
+      });
+      const data = (await res.json()) as { ok: boolean; oauthData?: unknown; error?: string };
+      if (!res.ok || !data.ok || !data.oauthData) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setStoredFutuOAuth(data.oauthData);
+      clearPendingFutuOAuth();
+      const refreshRes = await fetch('/api/refresh', { method: 'POST' });
+      if (refreshRes.ok) {
+        const snap = (await refreshRes.json()) as DashboardSnapshot;
+        renderTransportStatus(snap.transport, snap.live.liveTradingDate);
+        panel.applySnapshot(snap);
+      }
+    } catch (err) {
+      window.alert(`富途授权失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 });
 
