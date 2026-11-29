@@ -17,6 +17,10 @@ import { SqliteHeatmapStore } from './store/heatmapSqliteStore.ts';
 import type { HeatmapStore } from './store/heatmapTypes.ts';
 import { SqliteMarketStore } from './store/sqliteStore.ts';
 import type { MarketStore } from './store/types.ts';
+import { createD1HttpVisitStore } from './store/visitsD1Store.ts';
+import { SqliteVisitStore } from './store/visitsSqliteStore.ts';
+import type { VisitStore } from './store/visitsTypes.ts';
+import { handleVisitsStatsRequest, recordVisitNonBlocking } from './visitsApi.ts';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const HOST = process.env.HOST ?? '127.0.0.1';
@@ -50,6 +54,16 @@ function createNodeHeatmapStore(): HeatmapStore {
     return createD1HttpHeatmapStore({ accountId, apiToken, databaseId });
   }
   return new SqliteHeatmapStore();
+}
+
+function createNodeVisitStore(): VisitStore {
+  const accountId = process.env.CF_ACCOUNT_ID?.trim();
+  const apiToken = process.env.CF_API_TOKEN?.trim();
+  const databaseId = process.env.CF_VISITS_D1_DATABASE_ID?.trim();
+  if (accountId && apiToken && databaseId) {
+    return createD1HttpVisitStore({ accountId, apiToken, databaseId });
+  }
+  return new SqliteVisitStore();
 }
 
 class MemoryOnlyTokenPersistence implements OAuthTokenPersistence {
@@ -106,7 +120,12 @@ function serveStatic(reqPath: string, res: ServerResponse): void {
     return;
   }
   const rawPath = reqPath.split('?')[0] ?? '/';
-  const safePath = rawPath === '/' ? '/index.html' : rawPath;
+  const safePath =
+    rawPath === '/'
+      ? '/index.html'
+      : rawPath === '/visits' || rawPath === '/visits/'
+        ? '/visits.html'
+        : rawPath;
   const filePath = resolve(DIST_DIR, '.' + safePath);
   if (!filePath.startsWith(DIST_DIR) || !existsSync(filePath) || !statSync(filePath).isFile()) {
     const fallback = join(DIST_DIR, 'index.html');
@@ -209,6 +228,15 @@ function broadcastSymbolAware(
 async function bootstrap(): Promise<void> {
   const store = createNodeMarketStore();
   const heatmapStore = createNodeHeatmapStore();
+  let visitStore: VisitStore | null = null;
+  try {
+    visitStore = createNodeVisitStore();
+    await visitStore.init();
+    console.log(`[visits-store] Backend: ${visitStore.backendName} (${visitStore.locationLabel})`);
+  } catch (err) {
+    console.warn('[visits-store] Failed to init (non-fatal):', err instanceof Error ? err.message : err);
+    visitStore = null;
+  }
   const oauth = new FutuOAuthManager(new MemoryOnlyTokenPersistence());
   const rest = new FutuCloudRestClient(() => oauth.getValidAccessToken());
   const extensions = await loadServerLevelExtensions();
@@ -298,6 +326,12 @@ async function bootstrap(): Promise<void> {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
 
+    if (req.method === 'GET' && url.pathname === '/api/visits/stats') {
+      const webRes = await handleVisitsStatsRequest(url, visitStore);
+      await writeWebResponse(webRes, res);
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/stream') {
       const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
       res.writeHead(200, {
@@ -320,6 +354,7 @@ async function bootstrap(): Promise<void> {
     if (url.pathname.startsWith('/api/')) {
       try {
         const webReq = await toWebRequest(req);
+        const fallbackIp = req.socket.remoteAddress ?? undefined;
         const webRes = await handleApiRequest(webReq, engine, {
           onOAuthAuthorized: () => {
             console.log('[futu-oauth] Authorized (quote:read). Starting pure cloud WS + REST.');
@@ -334,6 +369,8 @@ async function bootstrap(): Promise<void> {
             scheduleNextSync();
             broadcastSymbolAware(engine, 'snapshot');
           },
+          recordVisit: (request, action) =>
+            recordVisitNonBlocking(visitStore, request, action, undefined, fallbackIp),
         });
         if (webRes) {
           await writeWebResponse(webRes, res);
@@ -344,6 +381,21 @@ async function bootstrap(): Promise<void> {
         res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
         return;
       }
+    }
+
+    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+      const miniHeaders = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) miniHeaders.set(k, v.join(', '));
+        else if (typeof v === 'string') miniHeaders.set(k, v);
+      }
+      recordVisitNonBlocking(
+        visitStore,
+        new Request(url, { method: 'GET', headers: miniHeaders }),
+        'visit_site',
+        undefined,
+        req.socket.remoteAddress ?? undefined,
+      );
     }
 
     serveStatic(url.pathname, res);

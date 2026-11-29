@@ -1,0 +1,17 @@
+-- Minimal-storage hourly visitor log table for Cloudflare D1 / SQLite.
+-- Each unique (hour_ts, ip, ua, country, action) occupies a single compact row.
+-- WITHOUT ROWID removes the extra rowid B-tree overhead (~30-40% storage savings).
+-- hour_ts is the UTC hour start in unix milliseconds (Math.floor(ts / 3600000) * 3600000).
+-- first_ts and last_ts are unix timestamps in milliseconds.
+
+CREATE TABLE IF NOT EXISTS visit_hourly (
+  hour_ts INTEGER NOT NULL,
+  ip TEXT NOT NULL,
+  ua TEXT NOT NULL,
+  country TEXT NOT NULL,
+  action TEXT NOT NULL,
+  cnt INTEGER NOT NULL DEFAULT 1,
+  first_ts INTEGER NOT NULL,
+  last_ts INTEGER NOT NULL,
+  PRIMARY KEY (hour_ts, ip, ua, country, action)
+) WITHOUT ROWID;

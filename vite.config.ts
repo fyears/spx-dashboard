@@ -32,6 +32,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(rootDir, 'index.html'),
+        visits: resolve(rootDir, 'visits.html'),
       },
     },
   },

@@ -8,6 +8,7 @@ import type {
   HeatmapPollSnapshotRequest,
   HeatmapTicker,
   SaveLevelsRequest,
+  VisitAction,
   WsIngestRequest,
 } from '../shared/types.ts';
 import type { PendingOAuthFlow } from './oauth.ts';
@@ -40,6 +41,7 @@ export interface ApiHooks {
   onOAuthLogout?: () => void;
   onConfigChanged?: () => void;
   waitUntil?: (promise: Promise<unknown>) => void;
+  recordVisit?: (request: Request, action: VisitAction) => void;
 }
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -117,6 +119,12 @@ async function routeApiRequest(
     if (!apiKey) {
       return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
     }
+    const source = url.searchParams.get('source');
+    if (source === 'save_market_key') {
+      hooks.recordVisit?.(request, 'yehangshe_market_key_save');
+    } else if (source === 'save_heatmap_key') {
+      hooks.recordVisit?.(request, 'yehangshe_heatmap_key_save');
+    }
     try {
       const quota = await engine.yehangshe.fetchDiscoverQuota(apiKey);
       return jsonResponse({ ok: true, quota });
@@ -158,6 +166,7 @@ async function routeApiRequest(
   if (method === 'POST' && pathname === '/api/oauth/start') {
     try {
       const { authUrl, pending } = await engine.oauth.startReadOnlyFlow(url.origin);
+      hooks.recordVisit?.(request, 'futu_auth_start');
       return jsonResponse({ ok: true, authUrl, pending });
     } catch (err) {
       return jsonResponse(
@@ -179,6 +188,7 @@ async function routeApiRequest(
       }
       const oauthData = await engine.oauth.exchangeCode(body.code, body.state, body.pending ?? null);
       hooks.onOAuthAuthorized?.();
+      hooks.recordVisit?.(request, 'futu_auth_success');
       return jsonResponse({ ok: true, oauthData });
     } catch (err) {
       return jsonResponse(
@@ -303,6 +313,7 @@ async function routeApiRequest(
       } else {
         void job;
       }
+      hooks.recordVisit?.(request, 'manual_backfill_db');
       return jsonResponse(
         {
           ok: true,
@@ -349,6 +360,7 @@ async function routeApiRequest(
     try {
       const body = (await request.json().catch(() => ({}))) as SaveLevelsRequest;
       const updated = await engine.saveKeyLevels(body);
+      hooks.recordVisit?.(request, 'update_levels');
       return jsonResponse(updated);
     } catch (err) {
       return jsonResponse(
@@ -361,7 +373,9 @@ async function routeApiRequest(
   if (method === 'DELETE' && pathname === '/api/levels') {
     const symbol = (url.searchParams.get('symbol') ?? 'US..SPX').trim() || 'US..SPX';
     const date = url.searchParams.get('date') ?? undefined;
-    return jsonResponse(await engine.deleteKeyLevels(symbol, date));
+    const res = await engine.deleteKeyLevels(symbol, date);
+    hooks.recordVisit?.(request, 'update_levels');
+    return jsonResponse(res);
   }
 
   if (method === 'POST' && pathname === '/api/config') {
@@ -466,6 +480,7 @@ async function routeApiRequest(
     });
     if (hooks.waitUntil) hooks.waitUntil(job);
     else void job;
+    hooks.recordVisit?.(request, 'manual_backfill_db');
     return jsonResponse(
       {
         ok: true,
@@ -482,6 +497,9 @@ async function routeApiRequest(
   if (method === 'POST' && pathname === '/api/refresh') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const provider = parseProvider(url.searchParams.get('provider'));
+    if (url.searchParams.get('auto') !== '1') {
+      hooks.recordVisit?.(request, 'refresh_ticker');
+    }
     if (provider === 'yehangshe') {
       const apiKey = getYehangsheApiKey(request);
       if (!apiKey) {

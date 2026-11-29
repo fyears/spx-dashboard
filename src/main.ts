@@ -495,13 +495,14 @@ function renderYehangsheConnectionStatus(): void {
   }
 }
 
-async function fetchYehangsheQuota(silent = false): Promise<void> {
+async function fetchYehangsheQuota(silent = false, source?: string): Promise<void> {
   if (!yehangsheApiKey) {
     renderYehangsheQuota(null);
     return;
   }
   try {
-    const res = await fetch('/api/yehangshe/quota', {
+    const qs = source ? `?source=${encodeURIComponent(source)}` : '';
+    const res = await fetch(`/api/yehangshe/quota${qs}`, {
       headers: { 'X-Yehangshe-Api-Key': yehangsheApiKey },
     });
     const data = (await res.json()) as { ok?: boolean; quota?: YehangsheQuotaInfo; error?: string };
@@ -517,13 +518,14 @@ async function fetchYehangsheQuota(silent = false): Promise<void> {
   }
 }
 
-async function fetchHeatmapKeyQuota(silent = false): Promise<void> {
+async function fetchHeatmapKeyQuota(silent = false, source?: string): Promise<void> {
   if (!yehangsheHeatmapApiKey) {
     renderHeatmapQuota(null);
     return;
   }
   try {
-    const res = await fetch('/api/yehangshe/quota', {
+    const qs = source ? `?source=${encodeURIComponent(source)}` : '';
+    const res = await fetch(`/api/yehangshe/quota${qs}`, {
       headers: { 'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey },
     });
     const data = (await res.json()) as { ok?: boolean; quota?: YehangsheQuotaInfo; error?: string };
@@ -539,10 +541,10 @@ async function fetchHeatmapKeyQuota(silent = false): Promise<void> {
   }
 }
 
-function startYehangsheQuotaHourlyPolling(): void {
+function startYehangsheQuotaHourlyPolling(initialSource?: string): void {
   stopYehangsheQuotaHourlyPolling();
   if (!yehangsheApiKey) return;
-  void fetchYehangsheQuota(false);
+  void fetchYehangsheQuota(false, initialSource);
   yehangsheQuotaTimer = window.setInterval(() => {
     if (activeProvider === 'yehangshe' && yehangsheApiKey) {
       void fetchYehangsheQuota(true);
@@ -1028,10 +1030,10 @@ function initToolbarControls(): void {
     renderYehangsheConnectionStatus();
     if (activeProvider === 'yehangshe') {
       yhsWsClient.start(val);
-      startYehangsheQuotaHourlyPolling();
+      startYehangsheQuotaHourlyPolling('save_market_key');
       void loadYehangsheSnapshot();
     } else {
-      void fetchYehangsheQuota(false);
+      void fetchYehangsheQuota(false, 'save_market_key');
     }
   });
   yhsClearKeyBtn.addEventListener('click', () => {
@@ -1077,7 +1079,7 @@ function initToolbarControls(): void {
       // ignore
     }
     renderHeatmapQuota(null);
-    if (val) void fetchHeatmapKeyQuota(false);
+    if (val) void fetchHeatmapKeyQuota(false, 'save_heatmap_key');
     hmPoller.configure({ apiKey: val });
   });
   yhsHmClearKeyBtn.addEventListener('click', () => {
@@ -1810,7 +1812,7 @@ async function completeFutuOAuthSync(): Promise<void> {
       futuBrowserWsClient.start();
     }
     const refreshRes = await fetch(
-      `/api/refresh?symbol=${encodeURIComponent(activeSymbol)}&provider=futu`,
+      `/api/refresh?symbol=${encodeURIComponent(activeSymbol)}&provider=futu&auto=1`,
       { method: 'POST' },
     );
     if (refreshRes.ok) {

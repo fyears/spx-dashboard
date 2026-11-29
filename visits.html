@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>访客统计 · SPX Dashboard</title>
+    <link rel="stylesheet" href="/src/visits.css" />
+  </head>
+  <body>
+    <div class="visits-app">
+      <header class="v-header">
+        <div class="v-header-left">
+          <a href="/" class="v-back-link">← 返回看板</a>
+          <div class="v-title-wrap">
+            <h1>访客与行为统计</h1>
+            <span class="v-privacy-pill">隐私保护 · 不展示 IP · 1 &lt;IP, UA&gt; = 1 人</span>
+          </div>
+        </div>
+        <div class="v-controls">
+          <div class="v-seg" id="range-seg" role="group" aria-label="时间范围">
+            <button type="button" data-days="1">24小时</button>
+            <button type="button" data-days="7" class="active">近7天</button>
+            <button type="button" data-days="30">近30天</button>
+            <button type="button" data-days="0">全部</button>
+          </div>
+          <select id="tz-select" class="v-select" aria-label="时区">
+            <option value="480" selected>UTC+8 北京</option>
+            <option value="-240">UTC-4 美东(EDT)</option>
+            <option value="-300">UTC-5 美东(EST)</option>
+            <option value="0">UTC</option>
+          </select>
+          <select id="action-filter" class="v-select" aria-label="按动作筛选">
+            <option value="">全部动作</option>
+          </select>
+          <select id="country-filter" class="v-select" aria-label="按国家地区筛选">
+            <option value="">全部国家/地区</option>
+          </select>
+          <button type="button" id="refresh-btn" class="v-btn-primary">刷新</button>
+        </div>
+      </header>
+
+      <main class="v-main">
+        <div id="v-error" class="v-alert hidden"></div>
+
+        <section class="v-kpi-grid" aria-label="核心指标">
+          <div class="v-kpi-card">
+            <div class="v-kpi-label">独立访客 (人)</div>
+            <div class="v-kpi-value" id="kpi-visitors">--</div>
+            <div class="v-kpi-sub" id="kpi-visitors-sub">按 &lt;IP, UA&gt; 去重</div>
+          </div>
+          <div class="v-kpi-card">
+            <div class="v-kpi-label">访问网站次数</div>
+            <div class="v-kpi-value" id="kpi-site-visits">--</div>
+            <div class="v-kpi-sub" id="kpi-site-visitors">独立访问人: --</div>
+          </div>
+          <div class="v-kpi-card">
+            <div class="v-kpi-label">总动作次数</div>
+            <div class="v-kpi-value" id="kpi-actions">--</div>
+            <div class="v-kpi-sub" id="kpi-backend">存储: --</div>
+          </div>
+          <div class="v-kpi-card">
+            <div class="v-kpi-label">国家 / 地区数</div>
+            <div class="v-kpi-value" id="kpi-countries">--</div>
+            <div class="v-kpi-sub">来源 CF-IPCountry</div>
+          </div>
+          <div class="v-kpi-card">
+            <div class="v-kpi-label">独立 User-Agent</div>
+            <div class="v-kpi-value" id="kpi-agents">--</div>
+            <div class="v-kpi-sub">浏览器 / 客户端种类</div>
+          </div>
+          <div class="v-kpi-card">
+            <div class="v-kpi-label">最近活跃时间</div>
+            <div class="v-kpi-value v-kpi-time" id="kpi-last-ts">--</div>
+            <div class="v-kpi-sub" id="kpi-first-ts">最早: --</div>
+          </div>
+        </section>
+
+        <section class="v-two-col">
+          <article class="v-card">
+            <div class="v-card-head">
+              <h2>分小时访问情况</h2>
+              <span class="v-card-meta" id="hourly-meta"></span>
+            </div>
+            <div class="v-chart-box" id="hourly-chart"></div>
+            <div class="v-table-wrap v-table-scroll">
+              <table class="v-table">
+                <thead>
+                  <tr>
+                    <th>小时</th>
+                    <th class="num">独立访客(人)</th>
+                    <th class="num">访问网站</th>
+                    <th class="num">总动作</th>
+                  </tr>
+                </thead>
+                <tbody id="hourly-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="v-card">
+            <div class="v-card-head">
+              <h2>分天访问情况</h2>
+              <span class="v-card-meta" id="daily-meta"></span>
+            </div>
+            <div class="v-chart-box" id="daily-chart"></div>
+            <div class="v-table-wrap v-table-scroll">
+              <table class="v-table">
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th class="num">独立访客(人)</th>
+                    <th class="num">访问网站</th>
+                    <th class="num">总动作</th>
+                  </tr>
+                </thead>
+                <tbody id="daily-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <section class="v-two-col">
+          <article class="v-card">
+            <div class="v-card-head">
+              <h2>分动作统计</h2>
+              <span class="v-card-meta">点击行可筛选</span>
+            </div>
+            <div class="v-table-wrap">
+              <table class="v-table">
+                <thead>
+                  <tr>
+                    <th>动作</th>
+                    <th class="num">独立人数</th>
+                    <th class="num">次数</th>
+                    <th>占比</th>
+                    <th>最近时间</th>
+                  </tr>
+                </thead>
+                <tbody id="action-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="v-card">
+            <div class="v-card-head">
+              <h2>分国家 / 地区统计</h2>
+              <span class="v-card-meta">点击行可筛选</span>
+            </div>
+            <div class="v-table-wrap v-table-scroll">
+              <table class="v-table">
+                <thead>
+                  <tr>
+                    <th>国家 / 地区</th>
+                    <th class="num">独立人数</th>
+                    <th class="num">访问网站</th>
+                    <th class="num">总动作</th>
+                    <th>占比</th>
+                  </tr>
+                </thead>
+                <tbody id="country-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <section class="v-card">
+          <div class="v-card-head">
+            <h2>分 User-Agent 统计</h2>
+            <span class="v-card-meta" id="agent-meta"></span>
+          </div>
+          <div class="v-table-wrap v-table-scroll-lg">
+            <table class="v-table">
+              <thead>
+                <tr>
+                  <th>客户端摘要</th>
+                  <th>User-Agent</th>
+                  <th class="num">独立人数</th>
+                  <th class="num">访问网站</th>
+                  <th class="num">总动作</th>
+                  <th>最近活跃</th>
+                </tr>
+              </thead>
+              <tbody id="agent-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/visits.ts"></script>
+  </body>
+</html>

@@ -5,6 +5,7 @@ compatibility_date = "2026-01-01"
 [assets]
 directory = "./dist"
 binding = "ASSETS"
+run_worker_first = ["/", "/index.html", "/visits", "/visits/", "/api/*"]
 
 # Bind your Cloudflare D1 database (create via: npx wrangler d1 create spx-dashboard-db)
 [[d1_databases]]
@@ -17,3 +18,9 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 # binding = "HEATMAP_DB"
 # database_name = "spx-heatmap-db"
 # database_id = "REPLACE_WITH_YOUR_HEATMAP_D1_DATABASE_ID"
+
+# Optional separate D1 database for minimal-storage visitor analytics:
+# [[d1_databases]]
+# binding = "VISITS_DB"
+# database_name = "spx-visits-db"
+# database_id = "REPLACE_WITH_YOUR_VISITS_D1_DATABASE_ID"

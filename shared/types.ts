@@ -394,3 +394,89 @@ export interface HeatmapBackfillEstimateResponse {
 
 export interface HeatmapBackfillRunRequest extends HeatmapBackfillEstimateRequest {}
 
+export type VisitAction =
+  | 'visit_site'
+  | 'futu_auth_start'
+  | 'futu_auth_success'
+  | 'yehangshe_market_key_save'
+  | 'yehangshe_heatmap_key_save'
+  | 'refresh_ticker'
+  | 'update_levels'
+  | 'manual_backfill_db';
+
+export const VISIT_ACTIONS: readonly VisitAction[] = [
+  'visit_site',
+  'futu_auth_start',
+  'futu_auth_success',
+  'yehangshe_market_key_save',
+  'yehangshe_heatmap_key_save',
+  'refresh_ticker',
+  'update_levels',
+  'manual_backfill_db',
+] as const;
+
+export interface VisitOverviewStats {
+  totalActions: number;
+  uniqueVisitors: number;
+  siteVisits: number;
+  siteVisitVisitors: number;
+  countriesCount: number;
+  agentsCount: number;
+  firstTs: number | null;
+  lastTs: number | null;
+}
+
+export interface VisitHourlyStat {
+  hourTs: number;
+  uniqueVisitors: number;
+  totalActions: number;
+  siteVisits: number;
+}
+
+export interface VisitDailyStat {
+  day: string; // YYYY-MM-DD in requested tzOffsetMin
+  uniqueVisitors: number;
+  totalActions: number;
+  siteVisits: number;
+}
+
+export interface VisitCountryStat {
+  country: string;
+  uniqueVisitors: number;
+  totalActions: number;
+  siteVisits: number;
+  lastTs: number;
+}
+
+export interface VisitAgentStat {
+  ua: string;
+  uniqueVisitors: number;
+  totalActions: number;
+  siteVisits: number;
+  lastTs: number;
+}
+
+export interface VisitActionStat {
+  action: string;
+  uniqueVisitors: number;
+  totalActions: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+export interface VisitStatsResponse {
+  rangeDays: number; // 0 = all time
+  tzOffsetMin: number;
+  actionFilter: string | null;
+  countryFilter: string | null;
+  generatedAtMs: number;
+  backendName: string;
+  overview: VisitOverviewStats;
+  hourly: VisitHourlyStat[];
+  daily: VisitDailyStat[];
+  byCountry: VisitCountryStat[];
+  byAgent: VisitAgentStat[];
+  byAction: VisitActionStat[];
+}
+
+

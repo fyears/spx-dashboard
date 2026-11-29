@@ -6,10 +6,13 @@ import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
 import { createD1BindingStore } from './store/d1Store.ts';
 import type { D1DatabaseLike } from './store/d1Store.ts';
 import { createD1BindingHeatmapStore } from './store/heatmapD1Store.ts';
+import { createD1BindingVisitStore } from './store/visitsD1Store.ts';
+import { handleVisitsStatsRequest, recordVisitNonBlocking } from './visitsApi.ts';
 
 export interface WorkerEnv {
   DB: D1DatabaseLike;
   HEATMAP_DB?: D1DatabaseLike;
+  VISITS_DB?: D1DatabaseLike;
   ASSETS?: { fetch(req: Request): Promise<Response> };
 }
 
@@ -63,6 +66,25 @@ async function createWorkerEngine(env: WorkerEnv, request: Request): Promise<Mar
 export default {
   async fetch(request: Request, env: WorkerEnv, ctx: WorkerExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const visitStore = env.VISITS_DB ? createD1BindingVisitStore(env.VISITS_DB, 'spx-visits-db') : null;
+    const waitUntil = (p: Promise<unknown>) => ctx.waitUntil(p);
+
+    // Standalone visits analytics API (uses dedicated VISITS_DB only; never touches market/heatmap DBs)
+    if (request.method === 'GET' && url.pathname === '/api/visits/stats') {
+      const res = await handleVisitsStatsRequest(url, visitStore);
+      res.headers.set('X-Dashboard-Runtime', 'worker');
+      return res;
+    }
+
+    // Serve /visits subpage (does not count as main site visit)
+    // Pass clean `/visits` path so Cloudflare Static Assets resolves `visits.html` directly without a `.html` -> `/visits` redirect loop.
+    if (request.method === 'GET' && (url.pathname === '/visits' || url.pathname === '/visits/')) {
+      if (env.ASSETS) {
+        const assetUrl = new URL('/visits', url.origin);
+        return env.ASSETS.fetch(new Request(assetUrl, request));
+      }
+      return new Response('Visits page assets unavailable.', { status: 404 });
+    }
 
     // Lightweight SSE compatibility on CF Workers: pushes fresh snapshot from D1 + caller's own header token
     if (request.method === 'GET' && url.pathname === '/api/stream') {
@@ -91,12 +113,18 @@ export default {
         await engine.runBackgroundSync(false);
       }
       const apiRes = await handleApiRequest(request, engine, {
-        waitUntil: (p) => ctx.waitUntil(p),
+        waitUntil,
+        recordVisit: (req, action) => recordVisitNonBlocking(visitStore, req, action, waitUntil),
       });
       if (apiRes) {
         apiRes.headers.set('X-Dashboard-Runtime', 'worker');
         return apiRes;
       }
+    }
+
+    // Backend-only site visit tracking for main HTML entrypoints
+    if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+      recordVisitNonBlocking(visitStore, request, 'visit_site', waitUntil);
     }
 
     if (env.ASSETS) {
