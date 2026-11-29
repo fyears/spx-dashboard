@@ -710,15 +710,27 @@ export class UnifiedSpxChartPanel {
           this.crosshairTimeSec = null;
           this.hoveredBar = null;
         } else {
-          this.crosshairTimeSec = typeof param.time === 'number' ? param.time : null;
-          if (this.crosshairTimeSec !== null && this.displayBars.length > 0) {
-            const idx = this.findClosestDisplayBarIndex(this.crosshairTimeSec);
+          let matchedBar: CandleBar | null = null;
+          let matchedTime: number | null = typeof param.time === 'number' ? param.time : null;
+          if (matchedTime !== null && this.displayBars.length > 0) {
+            const idx = this.findClosestDisplayBarIndex(matchedTime);
             const candidate = this.displayBars[idx];
-            this.hoveredBar =
-              candidate && candidate.time === this.crosshairTimeSec ? candidate : null;
-          } else {
-            this.hoveredBar = null;
+            if (candidate && candidate.time === matchedTime) {
+              matchedBar = candidate;
+            }
+          } else if (
+            typeof param.logical === 'number' &&
+            Number.isFinite(param.logical) &&
+            this.displayBars.length > 0
+          ) {
+            const idx = Math.round(param.logical);
+            if (idx >= 0 && idx < this.displayBars.length) {
+              matchedBar = this.displayBars[idx]!;
+              matchedTime = matchedBar.time;
+            }
           }
+          this.crosshairTimeSec = matchedTime;
+          this.hoveredBar = matchedBar;
         }
       } else {
         this.crosshairX = null;
@@ -745,13 +757,17 @@ export class UnifiedSpxChartPanel {
     );
     chartEl.addEventListener(
       'pointerdown',
-      () => {
-        this.isDraggingChart = true;
+      (ev: PointerEvent) => {
         this.pendingSymbolView = null;
-        if (this.crosshairTimeSec !== null || this.hoveredBar !== null) {
-          this.crosshairTimeSec = null;
-          this.hoveredBar = null;
-          this.renderLegend();
+        // On touch devices, finger press activates lightweight-charts' crosshair tracking mode.
+        // Only suppress crosshair OHLC during desktop mouse panning.
+        if (ev.pointerType !== 'touch') {
+          this.isDraggingChart = true;
+          if (this.crosshairTimeSec !== null || this.hoveredBar !== null) {
+            this.crosshairTimeSec = null;
+            this.hoveredBar = null;
+            this.renderLegend();
+          }
         }
         this.scheduleAuxAxisRender();
       },
