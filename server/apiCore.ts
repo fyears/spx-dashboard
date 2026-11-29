@@ -1,0 +1,440 @@
+import type {
+  BackfillRequest,
+  DataProvider,
+  HeatmapBackfillEstimateRequest,
+  HeatmapBackfillRunRequest,
+  HeatmapDteFilter,
+  HeatmapIntervalSec,
+  HeatmapPollSnapshotRequest,
+  HeatmapTicker,
+  SaveLevelsRequest,
+  WsIngestRequest,
+} from '../shared/types.ts';
+import { parseTrackedSymbol } from './engine.ts';
+import type { MarketEngine } from './engine.ts';
+import { YehangsheApiError } from './yehangsheRest.ts';
+
+function parseHeatmapTicker(raw: string | null | undefined): HeatmapTicker {
+  const up = (raw ?? 'SPX').trim().toUpperCase();
+  if (up === 'SPY' || up === 'QQQ') return up;
+  return 'SPX';
+}
+
+function parseHeatmapDte(raw: string | null | undefined): HeatmapDteFilter {
+  if (raw === '0' || raw === '1' || raw === '2' || raw === '012' || raw === 'all') return raw;
+  return '0';
+}
+
+function parseProvider(raw: string | null | undefined): DataProvider {
+  return raw === 'yehangshe' ? 'yehangshe' : 'futu';
+}
+
+function getYehangsheApiKey(request: Request): string | undefined {
+  const key = request.headers.get('x-yehangshe-api-key')?.trim();
+  return key && key.length > 0 ? key : undefined;
+}
+
+export interface ApiHooks {
+  onOAuthAuthorized?: () => void;
+  onOAuthLogout?: () => void;
+  onConfigChanged?: () => void;
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function htmlResponse(html: string, status = 200): Response {
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+/**
+ * Pure Web-Standards Fetch API router (`/api/*`).
+ * Shared identically by Cloudflare Workers (`server/worker.ts`) and Node.js VPS (`server/index.ts`).
+ * Returns `null` for non-API requests so static asset handlers can serve `dist/`.
+ */
+export async function handleApiRequest(
+  request: Request,
+  engine: MarketEngine,
+  hooks: ApiHooks = {},
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  const { pathname } = url;
+  const method = request.method.toUpperCase();
+
+  if (!pathname.startsWith('/api/')) {
+    return null;
+  }
+
+  if (method === 'GET' && pathname === '/api/snapshot') {
+    const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const yehangsheApiKey = getYehangsheApiKey(request);
+    const includeSpy = url.searchParams.get('includeSpy') !== '0';
+    try {
+      return jsonResponse(
+        await engine.getSnapshotAsync(symbol, provider, yehangsheApiKey, { includeSpy }),
+      );
+    } catch (err) {
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/yehangshe/quota') {
+    const apiKey = getYehangsheApiKey(request);
+    if (!apiKey) {
+      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+    }
+    try {
+      const quota = await engine.yehangshe.fetchDiscoverQuota(apiKey);
+      return jsonResponse({ ok: true, quota });
+    } catch (err) {
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, status);
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/yehangshe/stream-token') {
+    const apiKey = getYehangsheApiKey(request);
+    if (!apiKey) {
+      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+    }
+    try {
+      const tokenInfo = await engine.yehangshe.fetchStreamToken(apiKey);
+      return jsonResponse({ ok: true, ...tokenInfo });
+    } catch (err) {
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, status);
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/ws/bars') {
+    const body = (await request.json().catch(() => null)) as Partial<WsIngestRequest> | null;
+    if (!body || !Array.isArray(body.bars)) {
+      return jsonResponse({ ok: false, error: 'Invalid WsIngestRequest body' }, 400);
+    }
+    const provider = parseProvider(body.provider);
+    const result = await engine.ingestWsBars(provider, body.bars.slice(0, 500));
+    return jsonResponse(result);
+  }
+
+  if (method === 'GET' && pathname === '/api/oauth/status') {
+    return jsonResponse(engine.getTransportStatus());
+  }
+
+  if (method === 'POST' && pathname === '/api/oauth/start') {
+    try {
+      const { authUrl } = await engine.oauth.startReadOnlyFlow(url.origin);
+      return jsonResponse({ ok: true, authUrl });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        500,
+      );
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/oauth/callback') {
+    const code = url.searchParams.get('code') ?? '';
+    const state = url.searchParams.get('state') ?? '';
+    const oauthErr = url.searchParams.get('error') ?? '';
+    if (oauthErr || !code) {
+      return htmlResponse(
+        `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px"><h2>授权未完成</h2><p>${oauthErr || '缺少授权码 code'}</p><p><a href="/">返回看板</a></p></body>`,
+        400,
+      );
+    }
+    try {
+      await engine.oauth.handleCallback(code, state);
+      hooks.onOAuthAuthorized?.();
+      return htmlResponse(
+        `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px;color:#131722">
+          <h2 style="color:#089981">✅ 富途只读授权成功 (scope: quote:read)</h2>
+          <p>已启用纯云端 <strong>WebSocket 实时推送 + HTTPS 历史直连</strong>（零本地客户端）。</p>
+          <p><a href="/" style="color:#2962ff">返回行情看板</a></p>
+          <script>if(window.opener){window.opener.postMessage('futu-oauth-ok','*');setTimeout(()=>window.close(),1200);}</script>
+        </body>`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return htmlResponse(
+        `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px"><h2>授权交换失败</h2><pre>${msg}</pre><p><a href="/">返回看板</a></p></body>`,
+        500,
+      );
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/oauth/logout') {
+    await engine.oauth.clearToken();
+    hooks.onOAuthLogout?.();
+    return jsonResponse({ ok: true, transport: engine.getTransportStatus() });
+  }
+
+  if (method === 'GET' && pathname === '/api/history') {
+    const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const yehangsheApiKey = getYehangsheApiKey(request);
+    const beforeSec = Number(url.searchParams.get('before'));
+    const numParam = Number(url.searchParams.get('num') ?? 1440);
+    const num = Math.max(60, Math.min(2880, Number.isFinite(numParam) ? Math.round(numParam) : 1440));
+    if (!Number.isFinite(beforeSec) || beforeSec <= 0) {
+      return jsonResponse({ error: 'Invalid before timestamp (seconds)' }, 400);
+    }
+    try {
+      const payload = await engine.fetchHistoryBefore(symbol, beforeSec, num, {
+        provider,
+        yehangsheApiKey,
+      });
+      return jsonResponse(payload);
+    } catch (err) {
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/daily') {
+    const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const yehangsheApiKey = getYehangsheApiKey(request);
+    try {
+      const payload = await engine.fetchDailyHistory(symbol, { provider, yehangsheApiKey });
+      return jsonResponse(payload);
+    } catch (err) {
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/storage/stats') {
+    return jsonResponse(await engine.getStorageStats());
+  }
+
+  if (method === 'POST' && pathname === '/api/storage/backfill') {
+    if (engine.isBackfillRunning()) {
+      return jsonResponse(
+        { ok: false, error: '回填任务正在运行中', stats: await engine.getStorageStats() },
+        409,
+      );
+    }
+    try {
+      const body = (await request.json().catch(() => ({}))) as BackfillRequest;
+      const yehangsheApiKey = getYehangsheApiKey(request);
+      const job = engine.runBackfillJob(body, yehangsheApiKey);
+      if (hooks.waitUntil) {
+        hooks.waitUntil(job);
+      } else {
+        void job;
+      }
+      return jsonResponse(
+        {
+          ok: true,
+          stats: {
+            ...(await engine.getStorageStats()),
+            backfillRunning: true,
+            backfillProgress: '正在启动历史回填...',
+          },
+        },
+        202,
+      );
+    } catch {
+      return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400);
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/storage/bars') {
+    const symbol = (url.searchParams.get('symbol') ?? 'US..SPX').trim();
+    const ktype = Number(url.searchParams.get('ktype') ?? 1) === 2 ? 2 : 1;
+    const startDate = url.searchParams.get('startDate') ?? undefined;
+    const endDate = url.searchParams.get('endDate') ?? undefined;
+    const startSecRaw = url.searchParams.get('startSec');
+    const endSecRaw = url.searchParams.get('endSec');
+    const limitRaw = Number(url.searchParams.get('limit') ?? 5000);
+    const resp = await engine.getStorageBars(symbol, ktype, {
+      startDate,
+      endDate,
+      startSec:
+        startSecRaw !== null && Number.isFinite(Number(startSecRaw)) ? Number(startSecRaw) : undefined,
+      endSec: endSecRaw !== null && Number.isFinite(Number(endSecRaw)) ? Number(endSecRaw) : undefined,
+      limit: Number.isFinite(limitRaw) ? limitRaw : 5000,
+    });
+    return jsonResponse(resp);
+  }
+
+  if (method === 'GET' && pathname === '/api/levels') {
+    const symbol = (url.searchParams.get('symbol') ?? 'US..SPX').trim() || 'US..SPX';
+    const startDate = url.searchParams.get('startDate') ?? undefined;
+    const endDate = url.searchParams.get('endDate') ?? undefined;
+    return jsonResponse(await engine.getKeyLevels(symbol, { startDate, endDate }));
+  }
+
+  if (method === 'POST' && pathname === '/api/levels') {
+    try {
+      const body = (await request.json().catch(() => ({}))) as SaveLevelsRequest;
+      const updated = await engine.saveKeyLevels(body);
+      return jsonResponse(updated);
+    } catch (err) {
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : 'Failed to save levels' },
+        400,
+      );
+    }
+  }
+
+  if (method === 'DELETE' && pathname === '/api/levels') {
+    const symbol = (url.searchParams.get('symbol') ?? 'US..SPX').trim() || 'US..SPX';
+    const date = url.searchParams.get('date') ?? undefined;
+    return jsonResponse(await engine.deleteKeyLevels(symbol, date));
+  }
+
+  if (method === 'POST' && pathname === '/api/config') {
+    try {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      if (typeof body.activeIntervalMs === 'number') {
+        engine.polling.activeIntervalMs = Math.max(
+          5000,
+          Math.min(60_000, Math.round(body.activeIntervalMs)),
+        );
+      }
+      engine.recomputePollingInterval();
+      hooks.onConfigChanged?.();
+      return jsonResponse({ ok: true, polling: engine.polling });
+    } catch {
+      return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400);
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/heatmap/stats') {
+    return jsonResponse(await engine.getHeatmapStats());
+  }
+
+  if (method === 'GET' && pathname === '/api/heatmap/range') {
+    const ticker = parseHeatmapTicker(url.searchParams.get('ticker'));
+    const fromSec = Number(url.searchParams.get('fromSec'));
+    const toSec = Number(url.searchParams.get('toSec'));
+    const dte = parseHeatmapDte(url.searchParams.get('dte'));
+    const preferRaw = Number(url.searchParams.get('preferInterval') ?? 300);
+    const preferInterval: HeatmapIntervalSec = preferRaw === 60 ? 60 : 300;
+    if (!Number.isFinite(fromSec) || !Number.isFinite(toSec) || fromSec > toSec) {
+      return jsonResponse({ error: 'Invalid fromSec / toSec' }, 400);
+    }
+    return jsonResponse(
+      await engine.getHeatmapRange(ticker, Math.floor(fromSec), Math.ceil(toSec), dte, preferInterval),
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/heatmap/poll-snapshot') {
+    const apiKey = getYehangsheApiKey(request);
+    if (!apiKey) {
+      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+    }
+    const body = (await request.json().catch(() => null)) as Partial<HeatmapPollSnapshotRequest> | null;
+    if (!body?.ticker) {
+      return jsonResponse({ ok: false, error: 'Missing ticker' }, 400);
+    }
+    try {
+      const res = await engine.pollHeatmapSnapshot(apiKey, {
+        ticker: parseHeatmapTicker(body.ticker),
+        targetBucketSec: typeof body.targetBucketSec === 'number' ? body.targetBucketSec : undefined,
+        etag: typeof body.etag === 'string' ? body.etag : null,
+      });
+      return jsonResponse(res);
+    } catch (err) {
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, status);
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/heatmap/backfill/estimate') {
+    const body = (await request.json().catch(() => null)) as Partial<HeatmapBackfillEstimateRequest> | null;
+    if (!body?.startDate || !body?.endDate || !Array.isArray(body.tickers)) {
+      return jsonResponse({ error: 'Invalid estimate request' }, 400);
+    }
+    const tickers = body.tickers
+      .map((t) => (typeof t === 'string' ? t.trim().toUpperCase() : ''))
+      .filter((t): t is HeatmapTicker => t === 'SPX' || t === 'SPY' || t === 'QQQ');
+    return jsonResponse(
+      await engine.estimateHeatmapBackfill({
+        tickers: tickers.length > 0 ? tickers : ['SPX'],
+        startDate: body.startDate,
+        endDate: body.endDate,
+        dteMode: body.dteMode === '0dte' ? '0dte' : 'nearest3',
+      }),
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/heatmap/backfill') {
+    const apiKey = getYehangsheApiKey(request);
+    if (!apiKey) {
+      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+    }
+    if (engine.isHeatmapBackfillRunning()) {
+      return jsonResponse(
+        { ok: false, error: 'Heatmap 历史补录正在进行中', stats: await engine.getHeatmapStats() },
+        409,
+      );
+    }
+    const body = (await request.json().catch(() => null)) as Partial<HeatmapBackfillRunRequest> | null;
+    if (!body?.startDate || !body?.endDate || !Array.isArray(body.tickers)) {
+      return jsonResponse({ ok: false, error: 'Invalid backfill request' }, 400);
+    }
+    const tickers = body.tickers
+      .map((t) => (typeof t === 'string' ? t.trim().toUpperCase() : ''))
+      .filter((t): t is HeatmapTicker => t === 'SPX' || t === 'SPY' || t === 'QQQ');
+    const job = engine.runHeatmapBackfill(apiKey, {
+      tickers: tickers.length > 0 ? tickers : ['SPX'],
+      startDate: body.startDate,
+      endDate: body.endDate,
+      dteMode: body.dteMode === '0dte' ? '0dte' : 'nearest3',
+    });
+    if (hooks.waitUntil) hooks.waitUntil(job);
+    else void job;
+    return jsonResponse(
+      {
+        ok: true,
+        stats: {
+          ...(await engine.getHeatmapStats()),
+          backfillRunning: true,
+          backfillProgress: '正在启动 Heatmap 历史补录...',
+        },
+      },
+      202,
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/refresh') {
+    const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
+    const provider = parseProvider(url.searchParams.get('provider'));
+    if (provider === 'yehangshe') {
+      const apiKey = getYehangsheApiKey(request);
+      if (!apiKey) {
+        return jsonResponse({ error: '请先输入夜航社 API Key' }, 401);
+      }
+      try {
+        return jsonResponse(await engine.refreshYehangsheRecent(symbol, apiKey));
+      } catch (err) {
+        const status = err instanceof YehangsheApiError ? err.status : 502;
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
+      }
+    }
+    await engine.syncMarketStates();
+    await engine.runBackgroundSync(true);
+    await engine.repairZeroVolumeIndexBarsFromFutu(true);
+    return jsonResponse(engine.getSnapshot(symbol, 'futu'));
+  }
+
+  return jsonResponse({ error: 'Not found' }, 404);
+}

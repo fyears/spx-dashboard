@@ -1,0 +1,17 @@
+node_modules/
+dist/
+data/
+backtest/
+reports/
+report/
+.futu-dashboard-auth.json
+*.log
+extensions/
+__pycache__/
+*.pyc
+.env
+.env.*
+.wrangler/
+wrangler.toml
+.DS_Store
+Thumbs.db

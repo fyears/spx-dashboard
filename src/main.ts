@@ -1,0 +1,1950 @@
+import './style.css';
+import type {
+  DashboardSnapshot,
+  DataProvider,
+  HeatmapBackfillEstimateResponse,
+  HeatmapDteFilter,
+  HeatmapStatsResponse,
+  HeatmapTicker,
+  LevelsApiResponse,
+  StorageStatsResponse,
+  TickEvent,
+  TimeframeKey,
+  TrackedSymbol,
+  TransportStatus,
+  VolumeSourceMode,
+  YehangsheQuotaInfo,
+} from '../shared/types.ts';
+import { YEHANGSHE_SYMBOLS } from '../shared/types.ts';
+import { UnifiedSpxChartPanel } from './chartPanel.ts';
+import type {
+  ChartMode,
+  DataFilterMode,
+  HeatmapOverlayOptions,
+  SessionFilterMode,
+  TimezoneId,
+} from './chartPanel.ts';
+import { HeatmapLivePoller } from './heatmapPoller.ts';
+import type { HeatmapPollSelection, HeatmapPollerStatus } from './heatmapPoller.ts';
+import {
+  formatLevelPrice,
+  formatLevelTag,
+  indexLevelsByDate,
+  parseKeyLevelsInput,
+  roundEsTick,
+  roundSpyStrike,
+} from './keyLevels.ts';
+import type { KeyLevel } from './keyLevels.ts';
+import { YehangsheBrowserWsClient } from './yehangsheWs.ts';
+import type { YehangsheWsState } from './yehangsheWs.ts';
+import { YehangsheWsPersister } from './yehangsheWsPersister.ts';
+
+const STORAGE_KEY_PROVIDER = 'spx-dashboard.provider.v3';
+const STORAGE_KEY_YHS_API_KEY = 'spx-dashboard.yehangsheApiKey.v1';
+const STORAGE_KEY_YHS_HEATMAP_KEY = 'spx-dashboard.yehangsheHeatmapKey.v1';
+const STORAGE_KEY_HEATMAP_OPTS = 'spx-dashboard.heatmapOverlay.v2';
+const STORAGE_KEY_HEATMAP_POLL = 'spx-dashboard.heatmapPoll.v1';
+const STORAGE_KEY_SYMBOL = 'spx-dashboard.symbol.v3';
+const STORAGE_KEY_TIMEFRAME = 'spx-dashboard.timeframe.v3';
+const STORAGE_KEY_TZ = 'spx-dashboard.tz.v3';
+const STORAGE_KEY_SESSION_FILTER = 'spx-dashboard.sessionFilter.v3';
+const STORAGE_KEY_DATA_FILTER = 'spx-dashboard.dataFilter.v3';
+const STORAGE_KEY_VOL_FUTU = 'spx-dashboard.volSourceFutu.v1';
+const STORAGE_KEY_VOL_YHS = 'spx-dashboard.volSourceYhs.v1';
+const YHS_QUOTA_POLL_MS = 60 * 60 * 1000; // 1 hour (GET /v1/discover is 0 credits)
+
+const mainContainer = document.getElementById('panel-main')!;
+const connDot = document.getElementById('conn-dot')!;
+const providerGroup = document.getElementById('provider-group')!;
+const symGroup = document.getElementById('sym-group')!;
+const symFamilyDiv = document.getElementById('sym-family-div')!;
+const tfGroup = document.getElementById('tf-group')!;
+const toggleSessionsBtn = document.getElementById('toggle-sessions-btn') as HTMLButtonElement;
+const toggleLevelsBtn = document.getElementById('toggle-levels-btn') as HTMLButtonElement;
+const toggleVwapBtn = document.getElementById('toggle-vwap-btn') as HTMLButtonElement;
+const toggleHeatmapBtn = document.getElementById('toggle-heatmap-btn') as HTMLButtonElement;
+const toggleChartModeBtn = document.getElementById('toggle-chart-mode-btn') as HTMLButtonElement;
+const toggleSessionFilterBtn = document.getElementById(
+  'toggle-session-filter-btn',
+) as HTMLButtonElement;
+const toggleDataFilterBtn = document.getElementById('toggle-data-filter-btn') as HTMLButtonElement;
+const volSourceSelect = document.getElementById('vol-source-select') as HTMLSelectElement;
+const toggleAuxBtn = document.getElementById('toggle-aux-btn') as HTMLButtonElement;
+const tzToggleBtn = document.getElementById('tz-toggle-btn') as HTMLButtonElement;
+const levelsPopoverBtn = document.getElementById('levels-popover-btn') as HTMLButtonElement;
+const storagePopoverBtn = document.getElementById('storage-popover-btn') as HTMLButtonElement;
+const heatmapPopoverBtn = document.getElementById('heatmap-popover-btn') as HTMLButtonElement;
+const yehangsheCreditBtn = document.getElementById('yehangshe-credit-btn') as HTMLButtonElement;
+const oauthFastBtn = document.getElementById('oauth-fast-btn') as HTMLButtonElement;
+const refreshBtn = document.getElementById('refresh-btn') as HTMLButtonElement;
+
+// Mobile TV-style top pills, bottom bar & bottom sheets
+const mobileSymSheetBtn = document.getElementById('mobile-sym-sheet-btn') as HTMLButtonElement;
+const mobileSymLabel = document.getElementById('mobile-sym-label')!;
+const mobileProviderLabel = document.getElementById('mobile-provider-label')!;
+const mobileTfSheetBtn = document.getElementById('mobile-tf-sheet-btn') as HTMLButtonElement;
+const mobileTfLabel = document.getElementById('mobile-tf-label')!;
+const tvSheetBackdrop = document.getElementById('tv-sheet-backdrop')!;
+const mobileSymSheet = document.getElementById('mobile-sym-sheet')!;
+const mobileTfSheet = document.getElementById('mobile-tf-sheet')!;
+const mobileLayersSheet = document.getElementById('mobile-layers-sheet')!;
+const mobileMoreSheet = document.getElementById('mobile-more-sheet')!;
+const mobNavLayers = document.getElementById('mob-nav-layers') as HTMLButtonElement;
+const mobNavLevels = document.getElementById('mob-nav-levels') as HTMLButtonElement;
+const mobNavHeatmap = document.getElementById('mob-nav-heatmap') as HTMLButtonElement;
+const mobNavStorage = document.getElementById('mob-nav-storage') as HTMLButtonElement;
+const mobNavMore = document.getElementById('mob-nav-more') as HTMLButtonElement;
+const mobProviderGroup = document.getElementById('mob-provider-group')!;
+const mobSymGrid = document.getElementById('mob-sym-grid')!;
+const mobTfGrid = document.getElementById('mob-tf-grid')!;
+const mobToggleSessions = document.getElementById('mob-toggle-sessions') as HTMLButtonElement;
+const mobToggleLevels = document.getElementById('mob-toggle-levels') as HTMLButtonElement;
+const mobToggleVwap = document.getElementById('mob-toggle-vwap') as HTMLButtonElement;
+const mobToggleHeatmap = document.getElementById('mob-toggle-heatmap') as HTMLButtonElement;
+const mobToggleChartMode = document.getElementById('mob-toggle-chart-mode') as HTMLButtonElement;
+const mobChartModeVal = document.getElementById('mob-chart-mode-val')!;
+const mobToggleAux = document.getElementById('mob-toggle-aux') as HTMLButtonElement;
+const mobAuxVal = document.getElementById('mob-aux-val')!;
+const mobToggleSessionFilter = document.getElementById('mob-toggle-session-filter') as HTMLButtonElement;
+const mobSessionFilterVal = document.getElementById('mob-session-filter-val')!;
+const mobToggleDataFilter = document.getElementById('mob-toggle-data-filter') as HTMLButtonElement;
+const mobDataFilterVal = document.getElementById('mob-data-filter-val')!;
+const mobVolSourceSection = document.getElementById('mob-vol-source-section')!;
+const mobVolSourceGroup = document.getElementById('mob-vol-source-group')!;
+const mobTzToggleBtn = document.getElementById('mob-tz-toggle-btn') as HTMLButtonElement;
+const mobTzVal = document.getElementById('mob-tz-val')!;
+const mobYhsKeysBtn = document.getElementById('mob-yhs-keys-btn') as HTMLButtonElement;
+const mobYhsKeysVal = document.getElementById('mob-yhs-keys-val')!;
+const mobWsBtn = document.getElementById('mob-ws-btn') as HTMLButtonElement;
+const mobWsVal = document.getElementById('mob-ws-val')!;
+const mobRefreshBtn = document.getElementById('mob-refresh-btn') as HTMLButtonElement;
+
+const yehangshePopover = document.getElementById('yehangshe-popover')!;
+const yehangshePopoverClose = document.getElementById('yehangshe-popover-close') as HTMLButtonElement;
+const yehangsheKeyInput = document.getElementById('yehangshe-key-input') as HTMLInputElement;
+const yhsToggleVisBtn = document.getElementById('yhs-toggle-vis-btn') as HTMLButtonElement;
+const yhsSaveKeyBtn = document.getElementById('yhs-save-key-btn') as HTMLButtonElement;
+const yhsClearKeyBtn = document.getElementById('yhs-clear-key-btn') as HTMLButtonElement;
+const yhsCheckQuotaBtn = document.getElementById('yhs-check-quota-btn') as HTMLButtonElement;
+const yhsQuotaPill = document.getElementById('yhs-quota-pill')!;
+const yhsStatusLine = document.getElementById('yhs-status-line')!;
+const yehangsheHmKeyInput = document.getElementById('yehangshe-hm-key-input') as HTMLInputElement;
+const yhsHmToggleVisBtn = document.getElementById('yhs-hm-toggle-vis-btn') as HTMLButtonElement;
+const yhsHmCopyQuoteBtn = document.getElementById('yhs-hm-copy-quote-btn') as HTMLButtonElement;
+const yhsHmSaveKeyBtn = document.getElementById('yhs-hm-save-key-btn') as HTMLButtonElement;
+const yhsHmClearKeyBtn = document.getElementById('yhs-hm-clear-key-btn') as HTMLButtonElement;
+const yhsHmCheckQuotaBtn = document.getElementById('yhs-hm-check-quota-btn') as HTMLButtonElement;
+const yhsHmQuotaPill = document.getElementById('yhs-hm-quota-pill')!;
+const yhsHmStatusLine = document.getElementById('yhs-hm-status-line')!;
+
+const heatmapPopover = document.getElementById('heatmap-popover')!;
+const heatmapPopoverClose = document.getElementById('heatmap-popover-close') as HTMLButtonElement;
+const hmOpenKeysBtn = document.getElementById('hm-open-keys-btn') as HTMLButtonElement;
+const hmStatsRefreshBtn = document.getElementById('hm-stats-refresh-btn') as HTMLButtonElement;
+const hmDbInfoEl = document.getElementById('hm-db-info')!;
+const hmOverlayEnable = document.getElementById('hm-overlay-enable') as HTMLInputElement;
+const hmDteGroup = document.getElementById('hm-dte-group')!;
+const hmSignGroup = document.getElementById('hm-sign-group')!;
+const hmTopGroup = document.getElementById('hm-top-group')!;
+const hmOpacitySlider = document.getElementById('hm-opacity-slider') as HTMLInputElement;
+const hmOpacityVal = document.getElementById('hm-opacity-val')!;
+const hmPollCurrent = document.getElementById('hm-poll-current') as HTMLInputElement;
+const hmPollSpx = document.getElementById('hm-poll-spx') as HTMLInputElement;
+const hmPollSpy = document.getElementById('hm-poll-spy') as HTMLInputElement;
+const hmPollQqq = document.getElementById('hm-poll-qqq') as HTMLInputElement;
+const hmPollCreditEst = document.getElementById('hm-poll-credit-est')!;
+const hmPollNowBtn = document.getElementById('hm-poll-now-btn') as HTMLButtonElement;
+const hmPollStatusLine = document.getElementById('hm-poll-status-line')!;
+const hmDbTbody = document.getElementById('hm-db-tbody')!;
+const hmBfSpx = document.getElementById('hm-bf-spx') as HTMLInputElement;
+const hmBfSpy = document.getElementById('hm-bf-spy') as HTMLInputElement;
+const hmBfQqq = document.getElementById('hm-bf-qqq') as HTMLInputElement;
+const hmBfStart = document.getElementById('hm-bf-start') as HTMLInputElement;
+const hmBfEnd = document.getElementById('hm-bf-end') as HTMLInputElement;
+const hmBfDte = document.getElementById('hm-bf-dte') as HTMLSelectElement;
+const hmBfEstPill = document.getElementById('hm-bf-est-pill')!;
+const hmBfStartBtn = document.getElementById('hm-bf-start-btn') as HTMLButtonElement;
+const hmBfProgress = document.getElementById('hm-bf-progress')!;
+
+const levelsPopover = document.getElementById('levels-popover')!;
+const levelsPopoverClose = document.getElementById('levels-popover-close') as HTMLButtonElement;
+const levelsActiveDateEl = document.getElementById('levels-active-date')!;
+const levelsBasisPill = document.getElementById('levels-basis-pill')!;
+const levelsMultiTextCheckbox = document.getElementById(
+  'levels-multi-text-checkbox',
+) as HTMLInputElement;
+const levelsInput = document.getElementById('levels-input') as HTMLTextAreaElement;
+const levelsApplyBtn = document.getElementById('levels-apply-btn') as HTMLButtonElement;
+const levelsMergeBtn = document.getElementById('levels-merge-btn') as HTMLButtonElement;
+const levelsClearBtn = document.getElementById('levels-clear-btn') as HTMLButtonElement;
+const levelsSummaryEl = document.getElementById('levels-summary')!;
+const levelsPreviewEl = document.getElementById('levels-preview')!;
+
+const storagePopover = document.getElementById('storage-popover')!;
+const storagePopoverClose = document.getElementById('storage-popover-close') as HTMLButtonElement;
+const storageDbInfoEl = document.getElementById('storage-db-info')!;
+const storageProgressEl = document.getElementById('storage-progress')!;
+const backfillGroupSelect = document.getElementById('backfill-group-select') as HTMLSelectElement;
+const backfillDaysSelect = document.getElementById('backfill-days-select') as HTMLSelectElement;
+const backfillStartBtn = document.getElementById('backfill-start-btn') as HTMLButtonElement;
+const storageRefreshBtn = document.getElementById('storage-refresh-btn') as HTMLButtonElement;
+const storageTbody = document.getElementById('storage-tbody')!;
+
+let latestTransport: TransportStatus | null = null;
+let activeProvider: DataProvider = 'futu';
+let yehangsheApiKey = '';
+let yehangsheQuota: YehangsheQuotaInfo | null = null;
+let yehangsheHeatmapApiKey = '';
+let yehangsheHeatmapQuota: YehangsheQuotaInfo | null = null;
+let heatmapOpts: HeatmapOverlayOptions = {
+  enabled: true,
+  dte: '0',
+  sign: 'all',
+  topPerSide: 5,
+  opacity: 0.3,
+};
+let heatmapPollSel: HeatmapPollSelection = {
+  followCurrent: false,
+  spx: false,
+  spy: false,
+  qqq: false,
+};
+let heatmapBackfillTimer: number | null = null;
+let yehangsheWsState: YehangsheWsState = 'disconnected';
+let yehangsheWsDetail = '尚未连接';
+let yehangsheQuotaTimer: number | null = null;
+
+let activeSymbol: TrackedSymbol = 'US..SPX';
+let activeStream: EventSource | null = null;
+let liveTradingDate = '';
+let currentViewportDate: string | null = null;
+let levelsByDate = new Map<string, KeyLevel[]>();
+
+let sessionsOn = true;
+let levelsOn = true;
+let vwapOn = true;
+let chartMode: ChartMode = 'candlestick';
+let sessionFilter: SessionFilterMode = 'eth';
+let dataFilter: DataFilterMode = 'with-synth';
+let volSourceFutu: VolumeSourceMode = 'self';
+let volSourceYhs: VolumeSourceMode = 'none';
+let currentTz: TimezoneId = 'America/New_York';
+
+const panel = new UnifiedSpxChartPanel(mainContainer);
+
+panel.onVisibleDateChange((date) => {
+  currentViewportDate = date;
+  renderKeyLevels();
+});
+
+panel.onMappingsUpdated(() => {
+  renderKeyLevels();
+});
+
+panel.onYehangsheQuota((quota) => {
+  renderYehangsheQuota(quota);
+});
+
+const renderPollerStatus = (st: HeatmapPollerStatus): void => {
+  hmPollCreditEst.textContent = st.active
+    ? `已开启 · ${st.selectedTickers.join('/')} 预计 ${st.estimatedDailyCredits} credits/日`
+    : st.selectedTickers.length > 0
+      ? `未就绪 (${st.selectedTickers.join('/')}) · 预计 ${st.estimatedDailyCredits} credits/日`
+      : '未开启 · 预计 0 credits/日';
+  hmPollCreditEst.classList.toggle('warn', !st.active || st.estimatedDailyCredits > 0);
+  const details = (['SPX', 'SPY', 'QQQ'] as const)
+    .map((t) => `${t}: ${st.perTickerInfo[t]}`)
+    .join('  |  ');
+  hmPollStatusLine.textContent = `${st.stateLabel} — ${details}`;
+};
+
+const hmPoller = new HeatmapLivePoller({
+  onBucketsReceived: (ticker, buckets) => {
+    panel.ingestLiveHeatmapBuckets(ticker, buckets);
+    if (!heatmapPopover.classList.contains('hidden')) {
+      void fetchHeatmapStatsFn?.();
+    }
+  },
+  onQuotaUpdate: (quota) => {
+    renderHeatmapQuota(quota);
+  },
+  onStatusChange: (st) => {
+    renderPollerStatus(st);
+  },
+});
+let fetchHeatmapStatsFn: (() => Promise<void>) | null = null;
+
+const yhsWsPersister = new YehangsheWsPersister();
+yhsWsPersister.init();
+let prevYhsWsState: YehangsheWsState = 'disconnected';
+
+const yhsWsClient = new YehangsheBrowserWsClient({
+  onStatus: (state, detail) => {
+    const wasConnected = prevYhsWsState === 'connected';
+    prevYhsWsState = state;
+    yehangsheWsState = state;
+    yehangsheWsDetail = detail;
+    if (!wasConnected && state === 'connected') {
+      yhsWsPersister.onConnected();
+    } else if (wasConnected && state !== 'connected') {
+      yhsWsPersister.onDisconnected();
+    }
+    if (activeProvider === 'yehangshe') {
+      renderYehangsheConnectionStatus();
+    }
+  },
+  onTick: (tick) => {
+    if (activeProvider !== 'yehangshe') return;
+    yhsWsPersister.ingestTick(tick);
+    panel.applyLiveExternalTick(tick);
+  },
+});
+
+function formatCompactNum(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 10_000) return `${(n / 1000).toFixed(1)}K`;
+  return n.toLocaleString('en-US');
+}
+
+function syncTopCreditBtn(): void {
+  if (activeProvider === 'yehangshe') {
+    if (!yehangsheApiKey) {
+      yehangsheCreditBtn.textContent = '配置 Key';
+      yehangsheCreditBtn.classList.add('warn');
+      return;
+    }
+    if (!yehangsheQuota) {
+      yehangsheCreditBtn.textContent = '额度 --';
+      yehangsheCreditBtn.classList.remove('warn');
+      return;
+    }
+    if (yehangsheQuota.unlimited) {
+      yehangsheCreditBtn.textContent = '额度 不限';
+      yehangsheCreditBtn.classList.remove('warn');
+      return;
+    }
+    const rem = yehangsheQuota.monthlyRemaining ?? 0;
+    const lim = yehangsheQuota.monthlyLimit ?? 0;
+    const low = lim > 0 && rem / lim < 0.1;
+    yehangsheCreditBtn.textContent =
+      lim > 0 ? `额度 ${formatCompactNum(rem)}/${formatCompactNum(lim)}` : `额度 ${rem.toLocaleString()}`;
+    yehangsheCreditBtn.classList.toggle('warn', low);
+    return;
+  }
+
+  // Futu K-line mode: display independent Heatmap key status/quota cleanly
+  if (!yehangsheHeatmapApiKey) {
+    yehangsheCreditBtn.textContent = 'YHS Keys';
+    yehangsheCreditBtn.classList.remove('warn');
+    return;
+  }
+  if (!yehangsheHeatmapQuota) {
+    yehangsheCreditBtn.textContent = 'HM Key 已配';
+    yehangsheCreditBtn.classList.remove('warn');
+    return;
+  }
+  if (yehangsheHeatmapQuota.unlimited) {
+    yehangsheCreditBtn.textContent = 'HM 不限';
+    yehangsheCreditBtn.classList.remove('warn');
+    return;
+  }
+  const rem = yehangsheHeatmapQuota.monthlyRemaining ?? 0;
+  const lim = yehangsheHeatmapQuota.monthlyLimit ?? 0;
+  const low = lim > 0 && rem / lim < 0.1;
+  yehangsheCreditBtn.textContent =
+    lim > 0 ? `HM ${formatCompactNum(rem)}/${formatCompactNum(lim)}` : `HM ${rem.toLocaleString()}`;
+  yehangsheCreditBtn.classList.toggle('warn', low);
+}
+
+function renderYehangsheQuota(quota: YehangsheQuotaInfo | null, errMsg?: string): void {
+  yehangsheQuota = quota;
+  if (errMsg) {
+    yhsQuotaPill.textContent = `查询失败: ${errMsg.slice(0, 40)}`;
+    yhsQuotaPill.classList.add('warn');
+    syncTopCreditBtn();
+    return;
+  }
+  if (!yehangsheApiKey) {
+    yhsQuotaPill.textContent = '未配置 Key';
+    yhsQuotaPill.classList.add('warn');
+    syncTopCreditBtn();
+    return;
+  }
+  if (!quota) {
+    yhsQuotaPill.textContent = '待查询';
+    yhsQuotaPill.classList.remove('warn');
+    syncTopCreditBtn();
+    return;
+  }
+  if (quota.unlimited) {
+    yhsQuotaPill.textContent = `不限月度配额 (RPM ${quota.rpmLimit ?? 60})`;
+    yhsQuotaPill.classList.remove('warn');
+    syncTopCreditBtn();
+    return;
+  }
+  const rem = quota.monthlyRemaining ?? 0;
+  const lim = quota.monthlyLimit ?? 0;
+  const low = lim > 0 && rem / lim < 0.1;
+  const resetTxt = quota.monthlyResetAt ? ` · 重置 ${quota.monthlyResetAt.slice(0, 10)}` : '';
+  yhsQuotaPill.textContent = `剩余 ${rem.toLocaleString()} / ${lim.toLocaleString()} units${resetTxt}`;
+  yhsQuotaPill.classList.toggle('warn', low);
+  syncTopCreditBtn();
+}
+
+function renderHeatmapQuota(quota: YehangsheQuotaInfo | null, errMsg?: string): void {
+  yehangsheHeatmapQuota = quota;
+  if (errMsg) {
+    yhsHmQuotaPill.textContent = `查询失败: ${errMsg.slice(0, 40)}`;
+    yhsHmQuotaPill.classList.add('warn');
+    yhsHmStatusLine.textContent = `状态：额度查询异常 (${errMsg})`;
+    syncTopCreditBtn();
+    return;
+  }
+  if (!yehangsheHeatmapApiKey) {
+    yhsHmQuotaPill.textContent = '未配置 Key';
+    yhsHmQuotaPill.classList.add('warn');
+    yhsHmStatusLine.textContent = '状态：尚未配置 Heatmap 专用 API Key（本地已有历史可直接叠加查看）';
+    syncTopCreditBtn();
+    return;
+  }
+  yhsHmStatusLine.textContent =
+    '状态：Heatmap Key 已保存（仅存浏览器 localStorage，可与 Futu K线行情并行使用）';
+  if (!quota) {
+    yhsHmQuotaPill.textContent = '待查询';
+    yhsHmQuotaPill.classList.remove('warn');
+    syncTopCreditBtn();
+    return;
+  }
+  if (quota.unlimited) {
+    yhsHmQuotaPill.textContent = `不限月度配额 (RPM ${quota.rpmLimit ?? 60})`;
+    yhsHmQuotaPill.classList.remove('warn');
+    syncTopCreditBtn();
+    return;
+  }
+  const rem = quota.monthlyRemaining ?? 0;
+  const lim = quota.monthlyLimit ?? 0;
+  const low = lim > 0 && rem / lim < 0.1;
+  const resetTxt = quota.monthlyResetAt ? ` · 重置 ${quota.monthlyResetAt.slice(0, 10)}` : '';
+  yhsHmQuotaPill.textContent = `剩余 ${rem.toLocaleString()} / ${lim.toLocaleString()} units${resetTxt}`;
+  yhsHmQuotaPill.classList.toggle('warn', low);
+  syncTopCreditBtn();
+}
+
+function renderYehangsheConnectionStatus(): void {
+  if (activeProvider !== 'yehangshe') return;
+  yhsStatusLine.textContent = yehangsheApiKey
+    ? `状态：${yehangsheWsDetail}（API Key 仅保存在浏览器 localStorage）`
+    : '状态：尚未配置 API Key（本地 SQLite 已有历史可零消耗直接查看；输入 Key 后启用 WS 实时推流与按需 REST 补录）';
+
+  if (!yehangsheApiKey) {
+    connDot.className = 'dot';
+    oauthFastBtn.classList.remove('active');
+    oauthFastBtn.textContent = '输入 YHS Key';
+    oauthFastBtn.title = '输入夜航社 API Key（仅存浏览器 localStorage）';
+    return;
+  }
+
+  if (yehangsheWsState === 'connected') {
+    connDot.className = 'dot live';
+    oauthFastBtn.classList.add('active');
+    oauthFastBtn.textContent = 'YHS WS 实时';
+    oauthFastBtn.title = '夜航社 WebSocket 实时推流已连接（零额度消耗）；点击查看 Key 与额度';
+  } else if (yehangsheWsState === 'connecting') {
+    connDot.className = 'dot';
+    oauthFastBtn.classList.remove('active');
+    oauthFastBtn.textContent = 'YHS 连接中';
+    oauthFastBtn.title = yehangsheWsDetail;
+  } else {
+    connDot.className = 'dot offline';
+    oauthFastBtn.classList.remove('active');
+    oauthFastBtn.textContent = 'YHS WS 断开';
+    oauthFastBtn.title = yehangsheWsDetail;
+  }
+}
+
+async function fetchYehangsheQuota(silent = false): Promise<void> {
+  if (!yehangsheApiKey) {
+    renderYehangsheQuota(null);
+    return;
+  }
+  try {
+    const res = await fetch('/api/yehangshe/quota', {
+      headers: { 'X-Yehangshe-Api-Key': yehangsheApiKey },
+    });
+    const data = (await res.json()) as { ok?: boolean; quota?: YehangsheQuotaInfo; error?: string };
+    if (res.ok && data.quota) {
+      renderYehangsheQuota(data.quota);
+    } else if (!silent) {
+      renderYehangsheQuota(null, data.error ?? `HTTP ${res.status}`);
+    }
+  } catch (err) {
+    if (!silent) {
+      renderYehangsheQuota(null, err instanceof Error ? err.message : '网络异常');
+    }
+  }
+}
+
+async function fetchHeatmapKeyQuota(silent = false): Promise<void> {
+  if (!yehangsheHeatmapApiKey) {
+    renderHeatmapQuota(null);
+    return;
+  }
+  try {
+    const res = await fetch('/api/yehangshe/quota', {
+      headers: { 'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey },
+    });
+    const data = (await res.json()) as { ok?: boolean; quota?: YehangsheQuotaInfo; error?: string };
+    if (res.ok && data.quota) {
+      renderHeatmapQuota(data.quota);
+    } else if (!silent) {
+      renderHeatmapQuota(null, data.error ?? `HTTP ${res.status}`);
+    }
+  } catch (err) {
+    if (!silent) {
+      renderHeatmapQuota(null, err instanceof Error ? err.message : '网络异常');
+    }
+  }
+}
+
+function startYehangsheQuotaHourlyPolling(): void {
+  stopYehangsheQuotaHourlyPolling();
+  if (!yehangsheApiKey) return;
+  void fetchYehangsheQuota(false);
+  yehangsheQuotaTimer = window.setInterval(() => {
+    if (activeProvider === 'yehangshe' && yehangsheApiKey) {
+      void fetchYehangsheQuota(true);
+    }
+  }, YHS_QUOTA_POLL_MS);
+}
+
+function stopYehangsheQuotaHourlyPolling(): void {
+  if (yehangsheQuotaTimer !== null) {
+    window.clearInterval(yehangsheQuotaTimer);
+    yehangsheQuotaTimer = null;
+  }
+}
+
+async function loadYehangsheSnapshot(): Promise<void> {
+  try {
+    const headers: Record<string, string> = {};
+    if (yehangsheApiKey) {
+      headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
+    }
+    const includeSpy =
+      activeSymbol !== 'US..SPX' || volSourceYhs === 'etf' || dataFilter === 'with-synth';
+    const res = await fetch(
+      `/api/snapshot?symbol=${encodeURIComponent(activeSymbol)}&provider=yehangshe&includeSpy=${includeSpy ? '1' : '0'}`,
+      { headers },
+    );
+    if (!res.ok) return;
+    const snap = (await res.json()) as DashboardSnapshot;
+    if (activeProvider !== 'yehangshe') return;
+    liveTradingDate = snap.live.liveTradingDate;
+    if (snap.yehangsheQuota) {
+      renderYehangsheQuota(snap.yehangsheQuota);
+    }
+    panel.applySnapshot(snap);
+    void fetchStorageStats();
+  } catch (err) {
+    console.warn('[yehangshe:snapshot]', err);
+  }
+}
+
+function fmtSigned(val: number | null): string {
+  if (val === null) return '--';
+  const sign = val > 0 ? '+' : '';
+  return `${sign}${val.toFixed(2)}`;
+}
+
+function fmtBytes(bytes: number): string {
+  if (!bytes) return 'D1/云端';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fmtShortEt(sec: number | null): string {
+  if (!sec) return '--';
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(sec * 1000));
+}
+
+function renderKeyLevelsPreview(
+  date: string | null,
+  levels: readonly KeyLevel[] | undefined,
+  basis: number | null,
+  ratio: number | null,
+): void {
+  if (!levels || levels.length === 0) {
+    levelsPreviewEl.innerHTML = `<span style="font-size:11px;color:#787b86">${date ? `${date} 暂无点位（直接输入日期与价位即可自动画线，例如 ${date}）` : '暂无点位'}</span>`;
+    return;
+  }
+  levelsPreviewEl.innerHTML = levels
+    .map((lv) => {
+      const cls =
+        lv.direction === 'neutral'
+          ? 'pivot'
+          : lv.direction === 'upside'
+            ? 'upside'
+            : 'downside';
+      const esVal =
+        basis !== null ? formatLevelPrice(roundEsTick(lv.price + basis), true) : '--';
+      const spyVal = ratio !== null && ratio > 0 ? String(roundSpyStrike(lv.price, ratio)) : '--';
+      const tag = formatLevelTag(lv);
+      const fullDesc = [lv.role, lv.strength].filter(Boolean).join(' · ').replace(/"/g, '&quot;');
+      const titleAttr = fullDesc && fullDesc !== tag ? ` title="${fullDesc}"` : '';
+      return `<span class="level-chip ${cls}"${titleAttr}><strong>${lv.price}</strong><span>ES ${esVal}</span><span>SPY ${spyVal}</span>${tag ? `<span>${tag}</span>` : ''}</span>`;
+    })
+    .join('');
+}
+
+let levelsDbStatusNote = '';
+
+function renderKeyLevels(): void {
+  const dates = Array.from(levelsByDate.keys()).sort();
+  const baseSummary =
+    dates.length > 0 ? `${dates.length} 交易日 (${dates[0]} ~ ${dates[dates.length - 1]})` : '0 交易日';
+  levelsSummaryEl.textContent = levelsDbStatusNote ? `${baseSummary} · ${levelsDbStatusNote}` : baseSummary;
+
+  const activeDate = currentViewportDate ?? (liveTradingDate || dates[dates.length - 1] || null);
+  const activeLevels = activeDate ? levelsByDate.get(activeDate) : undefined;
+  const mapping = panel.resolveMappingForDate(activeDate);
+
+  levelsActiveDateEl.textContent = activeDate
+    ? `视野日: ${activeDate}${activeLevels ? ` (${activeLevels.length}条)` : ''}`
+    : '视野日: --';
+  levelsBasisPill.textContent =
+    `基差 ${fmtSigned(mapping.basis)} · 比率 ${mapping.ratio ? mapping.ratio.toFixed(3) + 'x' : '--'} (${mapping.source})`;
+
+  renderKeyLevelsPreview(activeDate, activeLevels, mapping.basis, mapping.ratio);
+  panel.setDailyLevels(levelsByDate, levelsOn, levelsMultiTextCheckbox.checked);
+}
+
+function applyLevelsFromApiResponse(data: LevelsApiResponse, note = '已存后端 DB'): void {
+  levelsInput.value = data.text;
+  const byDate = new Map<string, KeyLevel[]>();
+  for (const row of data.levels) {
+    let arr = byDate.get(row.tradeDate);
+    if (!arr) {
+      arr = [];
+      byDate.set(row.tradeDate, arr);
+    }
+    arr.push({
+      price: row.price,
+      role: row.role,
+      strength: row.strength,
+      direction: row.direction,
+      kind: row.kind,
+    });
+  }
+  levelsByDate = byDate;
+  levelsDbStatusNote = `${note} (${data.levelCount}条)`;
+  renderKeyLevels();
+}
+
+async function fetchLevelsFromBackend(): Promise<void> {
+  try {
+    const res = await fetch('/api/levels?symbol=US..SPX');
+    if (res.ok) {
+      applyLevelsFromApiResponse((await res.json()) as LevelsApiResponse, '后端 DB');
+    }
+  } catch (err) {
+    console.warn('[levels:fetch]', err);
+  }
+}
+
+async function saveLevelsToBackend(mode: 'merge' | 'replace'): Promise<void> {
+  levelsApplyBtn.disabled = true;
+  levelsMergeBtn.disabled = true;
+  try {
+    const res = await fetch('/api/levels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: 'US..SPX',
+        rawText: levelsInput.value,
+        mode,
+      }),
+    });
+    if (res.ok) {
+      applyLevelsFromApiResponse(
+        (await res.json()) as LevelsApiResponse,
+        mode === 'merge' ? '已合并入库' : '已保存入库',
+      );
+    }
+  } finally {
+    levelsApplyBtn.disabled = false;
+    levelsMergeBtn.disabled = false;
+  }
+}
+
+function initToolbarControls(): void {
+  // Load browser-only Yehangshe API Keys (Quote Key & Heatmap Key saved independently in localStorage)
+  try {
+    yehangsheApiKey = (localStorage.getItem(STORAGE_KEY_YHS_API_KEY) ?? '').trim();
+    yehangsheHeatmapApiKey = (localStorage.getItem(STORAGE_KEY_YHS_HEATMAP_KEY) ?? '').trim();
+    const savedProvider = localStorage.getItem(STORAGE_KEY_PROVIDER) as DataProvider | null;
+    if (savedProvider === 'futu' || savedProvider === 'yehangshe') {
+      activeProvider = savedProvider;
+    }
+  } catch {
+    yehangsheApiKey = '';
+    yehangsheHeatmapApiKey = '';
+    activeProvider = 'futu';
+  }
+  yehangsheKeyInput.value = yehangsheApiKey;
+  yehangsheHmKeyInput.value = yehangsheHeatmapApiKey;
+  panel.setYehangsheApiKey(yehangsheApiKey);
+  renderHeatmapQuota(null);
+  if (yehangsheHeatmapApiKey) {
+    void fetchHeatmapKeyQuota(true);
+  }
+
+  // Symbol switcher (Futu: SPX/ES/SPY | NDX/NQ/QQQ; Yehangshe: SPX/SPY/QQQ only)
+  const validSyms: TrackedSymbol[] = [
+    'US..SPX',
+    'US.ESmain',
+    'US.SPY',
+    'US..NDX',
+    'US.NQmain',
+    'US.QQQ',
+  ];
+  try {
+    const savedSym = localStorage.getItem(STORAGE_KEY_SYMBOL) as TrackedSymbol | null;
+    if (savedSym && validSyms.includes(savedSym)) {
+      activeSymbol = savedSym;
+    }
+    const savedVolFutu = localStorage.getItem(STORAGE_KEY_VOL_FUTU) as VolumeSourceMode | null;
+    if (savedVolFutu === 'self' || savedVolFutu === 'future' || savedVolFutu === 'etf') {
+      volSourceFutu = savedVolFutu;
+    }
+    const savedVolYhs = localStorage.getItem(STORAGE_KEY_VOL_YHS) as VolumeSourceMode | null;
+    if (savedVolYhs === 'none' || savedVolYhs === 'etf') {
+      volSourceYhs = savedVolYhs;
+    }
+  } catch {
+    activeSymbol = 'US..SPX';
+    volSourceFutu = 'self';
+    volSourceYhs = 'none';
+  }
+
+  const providerButtons = Array.from(
+    providerGroup.querySelectorAll<HTMLButtonElement>('.provider-btn'),
+  );
+  const symButtons = Array.from(symGroup.querySelectorAll<HTMLButtonElement>('.sym-btn'));
+
+  const syncVolSourceControl = () => {
+    const isIdx = activeSymbol === 'US..SPX' || activeSymbol === 'US..NDX';
+    if (!isIdx) {
+      volSourceSelect.classList.add('hidden');
+      mobVolSourceSection.classList.add('hidden');
+      panel.setVolumeSource('self');
+      return;
+    }
+    volSourceSelect.classList.remove('hidden');
+    mobVolSourceSection.classList.remove('hidden');
+    if (activeProvider === 'yehangshe') {
+      volSourceSelect.innerHTML =
+        '<option value="none">量:无</option><option value="etf">量:SPY</option>';
+      volSourceSelect.value = volSourceYhs;
+      volSourceSelect.classList.toggle('muted', volSourceYhs === 'none');
+      volSourceSelect.classList.toggle('alt', volSourceYhs === 'etf');
+      mobVolSourceGroup.innerHTML =
+        `<button type="button" class="tv-sheet-seg-btn${volSourceYhs === 'none' ? ' active' : ''}" data-vol="none">无成交量</button>` +
+        `<button type="button" class="tv-sheet-seg-btn${volSourceYhs === 'etf' ? ' active' : ''}" data-vol="etf">SPY 代理</button>`;
+      panel.setVolumeSource(volSourceYhs);
+    } else {
+      const idx = activeSymbol === 'US..NDX' ? 'NDX' : 'SPX';
+      const fut = activeSymbol === 'US..NDX' ? 'NQ' : 'ES';
+      const etf = activeSymbol === 'US..NDX' ? 'QQQ' : 'SPY';
+      volSourceSelect.innerHTML =
+        `<option value="self">量:${idx}</option>` +
+        `<option value="future">量:${fut}</option>` +
+        `<option value="etf">量:${etf}</option>`;
+      volSourceSelect.value = volSourceFutu;
+      volSourceSelect.classList.remove('muted');
+      volSourceSelect.classList.toggle('alt', volSourceFutu !== 'self');
+      mobVolSourceGroup.innerHTML =
+        `<button type="button" class="tv-sheet-seg-btn${volSourceFutu === 'self' ? ' active' : ''}" data-vol="self">${idx}</button>` +
+        `<button type="button" class="tv-sheet-seg-btn${volSourceFutu === 'future' ? ' active' : ''}" data-vol="future">${fut}</button>` +
+        `<button type="button" class="tv-sheet-seg-btn${volSourceFutu === 'etf' ? ' active' : ''}" data-vol="etf">${etf}</button>`;
+      panel.setVolumeSource(volSourceFutu);
+    }
+  };
+
+  const applyVolSourceValue = (val: VolumeSourceMode) => {
+    if (activeProvider === 'yehangshe') {
+      volSourceYhs = val === 'etf' ? 'etf' : 'none';
+      try {
+        localStorage.setItem(STORAGE_KEY_VOL_YHS, volSourceYhs);
+      } catch {
+        // ignore
+      }
+      syncVolSourceControl();
+      if (volSourceYhs === 'etf') {
+        void loadYehangsheSnapshot();
+      }
+    } else {
+      volSourceFutu = val === 'future' || val === 'etf' ? val : 'self';
+      try {
+        localStorage.setItem(STORAGE_KEY_VOL_FUTU, volSourceFutu);
+      } catch {
+        // ignore
+      }
+      syncVolSourceControl();
+    }
+  };
+
+  volSourceSelect.addEventListener('change', () => {
+    applyVolSourceValue(volSourceSelect.value as VolumeSourceMode);
+  });
+
+  mobVolSourceGroup.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-vol]');
+    const val = btn?.dataset.vol as VolumeSourceMode | undefined;
+    if (val) applyVolSourceValue(val);
+  });
+
+  const mobSymCards = Array.from(mobSymGrid.querySelectorAll<HTMLButtonElement>('[data-sym]'));
+  const mobProviderBtns = Array.from(
+    mobProviderGroup.querySelectorAll<HTMLButtonElement>('[data-provider]'),
+  );
+  const SYMBOL_SHORT_LABELS: Record<TrackedSymbol, string> = {
+    'US..SPX': 'SPX',
+    'US.ESmain': 'ES',
+    'US.SPY': 'SPY',
+    'US..NDX': 'NDX',
+    'US.NQmain': 'NQ',
+    'US.QQQ': 'QQQ',
+  };
+
+  const syncSymbolButtonsForProvider = () => {
+    const isYhs = activeProvider === 'yehangshe';
+    symFamilyDiv.classList.toggle('hidden', isYhs);
+    for (const btn of symButtons) {
+      const sym = btn.dataset.sym as TrackedSymbol | undefined;
+      const supported = !isYhs || (sym !== undefined && YEHANGSHE_SYMBOLS.includes(sym));
+      btn.classList.toggle('hidden', !supported);
+    }
+    for (const card of mobSymCards) {
+      const sym = card.dataset.sym as TrackedSymbol | undefined;
+      const supported = !isYhs || (sym !== undefined && YEHANGSHE_SYMBOLS.includes(sym));
+      card.classList.toggle('hidden', !supported);
+    }
+    mobileProviderLabel.textContent = isYhs ? '夜航社' : 'Futu';
+    for (const btn of mobProviderBtns) {
+      btn.classList.toggle('active', btn.dataset.provider === activeProvider);
+    }
+  };
+
+  const applySymbol = (sym: TrackedSymbol, reconnect: boolean) => {
+    const target =
+      activeProvider === 'yehangshe' && !YEHANGSHE_SYMBOLS.includes(sym)
+        ? sym === 'US..NDX' || sym === 'US.NQmain'
+          ? 'US.QQQ'
+          : 'US..SPX'
+        : sym;
+    activeSymbol = target;
+    for (const btn of symButtons) {
+      btn.classList.toggle('active', btn.dataset.sym === target);
+    }
+    for (const card of mobSymCards) {
+      card.classList.toggle('active', card.dataset.sym === target);
+    }
+    mobileSymLabel.textContent = SYMBOL_SHORT_LABELS[target] ?? target;
+    panel.setActiveSymbol(target);
+    hmPoller.configure({ activeSymbol: target });
+    syncVolSourceControl();
+    try {
+      localStorage.setItem(STORAGE_KEY_SYMBOL, target);
+    } catch {
+      // ignore
+    }
+    renderKeyLevels();
+    if (reconnect) {
+      if (activeProvider === 'yehangshe') {
+        void loadYehangsheSnapshot();
+      } else {
+        connectStream();
+      }
+    }
+  };
+
+  const applyProvider = (provider: DataProvider, interactive: boolean) => {
+    activeProvider = provider;
+    for (const btn of providerButtons) {
+      btn.classList.toggle('active', btn.dataset.provider === provider);
+    }
+    try {
+      localStorage.setItem(STORAGE_KEY_PROVIDER, provider);
+    } catch {
+      // ignore
+    }
+
+    syncSymbolButtonsForProvider();
+    panel.setDataProvider(provider);
+    syncVolSourceControl();
+    syncTopCreditBtn();
+
+    if (provider === 'yehangshe') {
+      if (activeStream) {
+        activeStream.close();
+        activeStream = null;
+      }
+      if (!YEHANGSHE_SYMBOLS.includes(activeSymbol)) {
+        applySymbol(
+          activeSymbol === 'US..NDX' || activeSymbol === 'US.NQmain' ? 'US.QQQ' : 'US..SPX',
+          false,
+        );
+      }
+      renderYehangsheQuota(yehangsheQuota);
+      renderYehangsheConnectionStatus();
+      void loadYehangsheSnapshot();
+      if (yehangsheApiKey) {
+        yhsWsClient.start(yehangsheApiKey);
+        startYehangsheQuotaHourlyPolling();
+      } else if (interactive) {
+        levelsPopover.classList.add('hidden');
+        storagePopover.classList.add('hidden');
+        heatmapPopover.classList.add('hidden');
+        yehangshePopover.classList.remove('hidden');
+        yehangsheKeyInput.focus();
+      }
+    } else {
+      yhsWsClient.stop('已切换至 Futu');
+      stopYehangsheQuotaHourlyPolling();
+      if (latestTransport) {
+        renderTransportStatus(latestTransport, liveTradingDate);
+      }
+      connectStream();
+    }
+  };
+
+  syncSymbolButtonsForProvider();
+  applySymbol(activeSymbol, false);
+  for (const btn of symButtons) {
+    btn.addEventListener('click', () => {
+      const sym = btn.dataset.sym as TrackedSymbol | undefined;
+      if (sym && sym !== activeSymbol) {
+        applySymbol(sym, true);
+      }
+    });
+  }
+  for (const card of mobSymCards) {
+    card.addEventListener('click', () => {
+      const sym = card.dataset.sym as TrackedSymbol | undefined;
+      if (sym && sym !== activeSymbol) {
+        applySymbol(sym, true);
+      }
+      mobileSymSheet.classList.add('hidden');
+    });
+  }
+
+  for (const btn of providerButtons) {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.provider as DataProvider | undefined;
+      if (p && p !== activeProvider) {
+        applyProvider(p, true);
+      }
+    });
+  }
+  for (const btn of mobProviderBtns) {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.provider as DataProvider | undefined;
+      if (p && p !== activeProvider) {
+        applyProvider(p, true);
+      }
+    });
+  }
+
+  // Yehangshe Dual API Keys Popover wiring (browser localStorage ONLY)
+  yehangsheCreditBtn.addEventListener('click', () => {
+    levelsPopover.classList.add('hidden');
+    storagePopover.classList.add('hidden');
+    heatmapPopover.classList.add('hidden');
+    yehangshePopover.classList.toggle('hidden');
+  });
+  yehangshePopoverClose.addEventListener('click', () => {
+    yehangshePopover.classList.add('hidden');
+  });
+  yhsToggleVisBtn.addEventListener('click', () => {
+    const showing = yehangsheKeyInput.type === 'text';
+    yehangsheKeyInput.type = showing ? 'password' : 'text';
+    yhsToggleVisBtn.textContent = showing ? '显示' : '隐藏';
+  });
+  yhsSaveKeyBtn.addEventListener('click', () => {
+    const val = yehangsheKeyInput.value.trim();
+    yehangsheApiKey = val;
+    panel.setYehangsheApiKey(val);
+    try {
+      if (val) localStorage.setItem(STORAGE_KEY_YHS_API_KEY, val);
+      else localStorage.removeItem(STORAGE_KEY_YHS_API_KEY);
+    } catch {
+      // ignore
+    }
+    if (!val) {
+      yhsWsClient.stop('未配置 API Key');
+      stopYehangsheQuotaHourlyPolling();
+      renderYehangsheQuota(null);
+      renderYehangsheConnectionStatus();
+      return;
+    }
+    renderYehangsheConnectionStatus();
+    if (activeProvider === 'yehangshe') {
+      yhsWsClient.start(val);
+      startYehangsheQuotaHourlyPolling();
+      void loadYehangsheSnapshot();
+    } else {
+      void fetchYehangsheQuota(false);
+    }
+  });
+  yhsClearKeyBtn.addEventListener('click', () => {
+    yehangsheKeyInput.value = '';
+    yehangsheApiKey = '';
+    panel.setYehangsheApiKey('');
+    try {
+      localStorage.removeItem(STORAGE_KEY_YHS_API_KEY);
+    } catch {
+      // ignore
+    }
+    yhsWsClient.stop('已清除 API Key');
+    stopYehangsheQuotaHourlyPolling();
+    renderYehangsheQuota(null);
+    renderYehangsheConnectionStatus();
+  });
+  yhsCheckQuotaBtn.addEventListener('click', () => {
+    void fetchYehangsheQuota(false);
+  });
+
+  // Independent Heatmap API Key controls
+  yhsHmToggleVisBtn.addEventListener('click', () => {
+    const showing = yehangsheHmKeyInput.type === 'text';
+    yehangsheHmKeyInput.type = showing ? 'password' : 'text';
+    yhsHmToggleVisBtn.textContent = showing ? '显示' : '隐藏';
+  });
+  yhsHmCopyQuoteBtn.addEventListener('click', () => {
+    const q = yehangsheKeyInput.value.trim() || yehangsheApiKey;
+    if (!q) {
+      window.alert('请先在上方填写行情 API Key');
+      return;
+    }
+    yehangsheHmKeyInput.value = q;
+    yhsHmSaveKeyBtn.click();
+  });
+  yhsHmSaveKeyBtn.addEventListener('click', () => {
+    const val = yehangsheHmKeyInput.value.trim();
+    yehangsheHeatmapApiKey = val;
+    try {
+      if (val) localStorage.setItem(STORAGE_KEY_YHS_HEATMAP_KEY, val);
+      else localStorage.removeItem(STORAGE_KEY_YHS_HEATMAP_KEY);
+    } catch {
+      // ignore
+    }
+    renderHeatmapQuota(null);
+    if (val) void fetchHeatmapKeyQuota(false);
+    hmPoller.configure({ apiKey: val });
+  });
+  yhsHmClearKeyBtn.addEventListener('click', () => {
+    yehangsheHmKeyInput.value = '';
+    yehangsheHeatmapApiKey = '';
+    try {
+      localStorage.removeItem(STORAGE_KEY_YHS_HEATMAP_KEY);
+    } catch {
+      // ignore
+    }
+    renderHeatmapQuota(null);
+    hmPoller.configure({ apiKey: '' });
+  });
+  yhsHmCheckQuotaBtn.addEventListener('click', () => {
+    void fetchHeatmapKeyQuota(false);
+  });
+
+  // Apply initial provider after controls are wired (deferred to end of initToolbarControls)
+  (window as unknown as { __applyInitialProvider?: () => void }).__applyInitialProvider = () => {
+    applyProvider(activeProvider, false);
+  };
+
+  // Timeframes (default 5m for clean 24h overview matching TradingView)
+  const validTfs: TimeframeKey[] = ['1m', '2m', '5m', '10m', '15m', '1h', '1D', '1W', '1M', '1Y'];
+  let savedTf: TimeframeKey = '5m';
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_TIMEFRAME) as TimeframeKey | null;
+    if (raw && validTfs.includes(raw)) {
+      savedTf = raw;
+    }
+  } catch {
+    savedTf = '5m';
+  }
+  const tfButtons = Array.from(tfGroup.querySelectorAll<HTMLButtonElement>('.tf-btn'));
+  const mobTfCards = Array.from(mobTfGrid.querySelectorAll<HTMLButtonElement>('[data-tf]'));
+  const applyTf = (tf: TimeframeKey) => {
+    for (const btn of tfButtons) {
+      btn.classList.toggle('active', btn.dataset.tf === tf);
+    }
+    for (const card of mobTfCards) {
+      card.classList.toggle('active', card.dataset.tf === tf);
+    }
+    mobileTfLabel.textContent = tf;
+    panel.setTimeframe(tf);
+    try {
+      localStorage.setItem(STORAGE_KEY_TIMEFRAME, tf);
+    } catch {
+      // ignore
+    }
+  };
+  applyTf(savedTf);
+  for (const btn of tfButtons) {
+    btn.addEventListener('click', () => {
+      const tf = btn.dataset.tf as TimeframeKey | undefined;
+      if (tf) applyTf(tf);
+    });
+  }
+  for (const card of mobTfCards) {
+    card.addEventListener('click', () => {
+      const tf = card.dataset.tf as TimeframeKey | undefined;
+      if (tf) applyTf(tf);
+      mobileTfSheet.classList.add('hidden');
+    });
+  }
+
+  // Timezone (default America/New_York ET!)
+  try {
+    const savedTz = localStorage.getItem(STORAGE_KEY_TZ) as TimezoneId | null;
+    if (savedTz === 'America/New_York' || savedTz === 'Asia/Shanghai') {
+      currentTz = savedTz;
+    }
+  } catch {
+    currentTz = 'America/New_York';
+  }
+  const applyTz = (tz: TimezoneId) => {
+    currentTz = tz;
+    const label = tz === 'America/New_York' ? 'ET (美东)' : 'UTC+8 (北京)';
+    tzToggleBtn.textContent = label;
+    mobTzVal.textContent = label;
+    panel.setTimezone(tz);
+    try {
+      localStorage.setItem(STORAGE_KEY_TZ, tz);
+    } catch {
+      // ignore
+    }
+  };
+  applyTz(currentTz);
+  const toggleTz = () => {
+    applyTz(currentTz === 'America/New_York' ? 'Asia/Shanghai' : 'America/New_York');
+  };
+  tzToggleBtn.addEventListener('click', toggleTz);
+  mobTzToggleBtn.addEventListener('click', toggleTz);
+
+  // Responsive Auxiliary Price Axes (auto-hidden on mobile <= 680px to maximize candle width; user-toggleable anytime)
+  let auxUserOverride: boolean | null = null;
+  let auxOn = window.innerWidth > 680;
+  const applyAuxVisible = (visible: boolean) => {
+    auxOn = visible;
+    toggleAuxBtn.classList.toggle('active', visible);
+    mobToggleAux.classList.toggle('active', visible);
+    mobAuxVal.textContent = visible ? '开' : '关';
+    panel.setAuxAxisVisible(visible);
+  };
+  applyAuxVisible(auxOn);
+  const handleToggleAux = () => {
+    auxUserOverride = !auxOn;
+    applyAuxVisible(!auxOn);
+  };
+  toggleAuxBtn.addEventListener('click', handleToggleAux);
+  mobToggleAux.addEventListener('click', handleToggleAux);
+  window.addEventListener('resize', () => {
+    if (auxUserOverride === null) {
+      const shouldShow = window.innerWidth > 680;
+      if (shouldShow !== auxOn) applyAuxVisible(shouldShow);
+    }
+  });
+
+  const syncToggleCard = (el: HTMLButtonElement, active: boolean) => {
+    el.classList.toggle('active', active);
+    const pill = el.querySelector('.tv-sheet-pill');
+    if (pill) pill.textContent = active ? '开' : '关';
+  };
+
+  const handleToggleSessions = () => {
+    sessionsOn = !sessionsOn;
+    toggleSessionsBtn.classList.toggle('active', sessionsOn);
+    syncToggleCard(mobToggleSessions, sessionsOn);
+    panel.setSessionsVisible(sessionsOn);
+  };
+  toggleSessionsBtn.addEventListener('click', handleToggleSessions);
+  mobToggleSessions.addEventListener('click', handleToggleSessions);
+
+  const handleToggleLevels = () => {
+    levelsOn = !levelsOn;
+    toggleLevelsBtn.classList.toggle('active', levelsOn);
+    syncToggleCard(mobToggleLevels, levelsOn);
+    renderKeyLevels();
+  };
+  toggleLevelsBtn.addEventListener('click', handleToggleLevels);
+  mobToggleLevels.addEventListener('click', handleToggleLevels);
+
+  const handleToggleVwap = () => {
+    vwapOn = !vwapOn;
+    toggleVwapBtn.classList.toggle('active', vwapOn);
+    syncToggleCard(mobToggleVwap, vwapOn);
+    panel.setVwapVisible(vwapOn);
+  };
+  toggleVwapBtn.addEventListener('click', handleToggleVwap);
+  mobToggleVwap.addEventListener('click', handleToggleVwap);
+
+  const handleToggleChartMode = () => {
+    chartMode = chartMode === 'candlestick' ? 'area' : 'candlestick';
+    const label = chartMode === 'candlestick' ? 'K线' : '面积';
+    toggleChartModeBtn.textContent = label;
+    mobChartModeVal.textContent = label;
+    mobToggleChartMode.classList.toggle('active', chartMode === 'area');
+    panel.setChartMode(chartMode);
+  };
+  toggleChartModeBtn.addEventListener('click', handleToggleChartMode);
+  mobToggleChartMode.addEventListener('click', handleToggleChartMode);
+
+  // Session filter: ETH (全时段 24h) vs RTH (仅常规盘 09:30-16:00 ET)
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_SESSION_FILTER) as SessionFilterMode | null;
+    if (saved === 'eth' || saved === 'rth') sessionFilter = saved;
+  } catch {
+    sessionFilter = 'eth';
+  }
+  const applySessionFilter = (mode: SessionFilterMode) => {
+    sessionFilter = mode;
+    const label = mode === 'rth' ? '常规盘' : '全时段';
+    toggleSessionFilterBtn.textContent = label;
+    toggleSessionFilterBtn.classList.toggle('active', mode === 'eth');
+    toggleSessionFilterBtn.classList.toggle('filtered', mode === 'rth');
+    mobSessionFilterVal.textContent = label;
+    mobToggleSessionFilter.classList.toggle('active', mode === 'eth');
+    mobToggleSessionFilter.classList.toggle('filtered', mode === 'rth');
+    panel.setSessionFilter(mode);
+    try {
+      localStorage.setItem(STORAGE_KEY_SESSION_FILTER, mode);
+    } catch {
+      // ignore
+    }
+  };
+  applySessionFilter(sessionFilter);
+  const handleToggleSessionFilter = () => {
+    applySessionFilter(sessionFilter === 'eth' ? 'rth' : 'eth');
+  };
+  toggleSessionFilterBtn.addEventListener('click', handleToggleSessionFilter);
+  mobToggleSessionFilter.addEventListener('click', handleToggleSessionFilter);
+
+  // Data filter: with-synth (含拟合) vs real-only (仅真实)
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_DATA_FILTER) as DataFilterMode | null;
+    if (saved === 'with-synth' || saved === 'real-only') dataFilter = saved;
+  } catch {
+    dataFilter = 'with-synth';
+  }
+  const applyDataFilter = (mode: DataFilterMode) => {
+    dataFilter = mode;
+    const label = mode === 'real-only' ? '仅真实' : '含拟合';
+    toggleDataFilterBtn.textContent = label;
+    toggleDataFilterBtn.classList.toggle('active', mode === 'with-synth');
+    toggleDataFilterBtn.classList.toggle('filtered', mode === 'real-only');
+    mobDataFilterVal.textContent = label;
+    mobToggleDataFilter.classList.toggle('active', mode === 'with-synth');
+    mobToggleDataFilter.classList.toggle('filtered', mode === 'real-only');
+    panel.setDataFilter(mode);
+    try {
+      localStorage.setItem(STORAGE_KEY_DATA_FILTER, mode);
+    } catch {
+      // ignore
+    }
+  };
+  applyDataFilter(dataFilter);
+  const handleToggleDataFilter = () => {
+    const next: DataFilterMode = dataFilter === 'with-synth' ? 'real-only' : 'with-synth';
+    applyDataFilter(next);
+    if (activeProvider === 'yehangshe' && activeSymbol === 'US..SPX' && next === 'with-synth') {
+      void loadYehangsheSnapshot();
+    }
+  };
+  toggleDataFilterBtn.addEventListener('click', handleToggleDataFilter);
+  mobToggleDataFilter.addEventListener('click', handleToggleDataFilter);
+
+  // Popover & Mobile Sheet toggles (mutually exclusive)
+  const mobileSheets = [mobileSymSheet, mobileTfSheet, mobileLayersSheet, mobileMoreSheet];
+  const allOverlays = [
+    levelsPopover,
+    storagePopover,
+    yehangshePopover,
+    heatmapPopover,
+    ...mobileSheets,
+  ];
+
+  const closeAllPopovers = () => {
+    for (const el of allOverlays) el.classList.add('hidden');
+  };
+
+  const syncOverlayChrome = () => {
+    const anyOpen = allOverlays.some((el) => !el.classList.contains('hidden'));
+    const isMobile = window.innerWidth <= 680;
+    tvSheetBackdrop.classList.toggle('hidden', !(anyOpen && isMobile));
+    mobNavLayers.classList.toggle('active', !mobileLayersSheet.classList.contains('hidden'));
+    mobNavLevels.classList.toggle('active', !levelsPopover.classList.contains('hidden'));
+    mobNavHeatmap.classList.toggle('active', !heatmapPopover.classList.contains('hidden'));
+    mobNavStorage.classList.toggle('active', !storagePopover.classList.contains('hidden'));
+    mobNavMore.classList.toggle(
+      'active',
+      !mobileMoreSheet.classList.contains('hidden') ||
+        !yehangshePopover.classList.contains('hidden'),
+    );
+  };
+
+  const overlayObserver = new MutationObserver(syncOverlayChrome);
+  for (const el of allOverlays) {
+    overlayObserver.observe(el, { attributes: true, attributeFilter: ['class'] });
+  }
+  window.addEventListener('resize', syncOverlayChrome);
+
+  tvSheetBackdrop.addEventListener('click', closeAllPopovers);
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-close-sheet]')) {
+    btn.addEventListener('click', closeAllPopovers);
+  }
+
+  const toggleSheet = (sheet: HTMLElement) => {
+    const wasHidden = sheet.classList.contains('hidden');
+    closeAllPopovers();
+    if (wasHidden) sheet.classList.remove('hidden');
+  };
+
+  mobileSymSheetBtn.addEventListener('click', () => toggleSheet(mobileSymSheet));
+  mobileTfSheetBtn.addEventListener('click', () => toggleSheet(mobileTfSheet));
+  mobNavLayers.addEventListener('click', () => toggleSheet(mobileLayersSheet));
+  mobNavMore.addEventListener('click', () => {
+    mobYhsKeysVal.textContent = yehangsheCreditBtn.textContent || 'YHS Keys';
+    mobWsVal.textContent = oauthFastBtn.textContent || '连接 WS';
+    toggleSheet(mobileMoreSheet);
+  });
+
+  mobToggleHeatmap.addEventListener('click', () => toggleHeatmapBtn.click());
+  mobYhsKeysBtn.addEventListener('click', () => {
+    closeAllPopovers();
+    yehangshePopover.classList.remove('hidden');
+  });
+  mobWsBtn.addEventListener('click', () => {
+    closeAllPopovers();
+    oauthFastBtn.click();
+  });
+  mobRefreshBtn.addEventListener('click', () => {
+    closeAllPopovers();
+    refreshBtn.click();
+  });
+
+  const toggleLevelsPopover = () => {
+    const wasHidden = levelsPopover.classList.contains('hidden');
+    closeAllPopovers();
+    if (wasHidden) levelsPopover.classList.remove('hidden');
+  };
+  levelsPopoverBtn.addEventListener('click', toggleLevelsPopover);
+  mobNavLevels.addEventListener('click', toggleLevelsPopover);
+  levelsPopoverClose.addEventListener('click', () => {
+    levelsPopover.classList.add('hidden');
+  });
+
+  const toggleStoragePopover = () => {
+    const wasHidden = storagePopover.classList.contains('hidden');
+    closeAllPopovers();
+    if (wasHidden) {
+      storagePopover.classList.remove('hidden');
+      void fetchStorageStats();
+    }
+  };
+  storagePopoverBtn.addEventListener('click', toggleStoragePopover);
+  mobNavStorage.addEventListener('click', toggleStoragePopover);
+  storagePopoverClose.addEventListener('click', () => {
+    storagePopover.classList.add('hidden');
+  });
+
+  const toggleHeatmapPopover = () => {
+    const wasHidden = heatmapPopover.classList.contains('hidden');
+    closeAllPopovers();
+    if (wasHidden) {
+      heatmapPopover.classList.remove('hidden');
+      void fetchHeatmapStatsFn?.();
+    }
+  };
+  heatmapPopoverBtn.addEventListener('click', toggleHeatmapPopover);
+  mobNavHeatmap.addEventListener('click', toggleHeatmapPopover);
+  heatmapPopoverClose.addEventListener('click', () => {
+    heatmapPopover.classList.add('hidden');
+  });
+  hmOpenKeysBtn.addEventListener('click', () => {
+    closeAllPopovers();
+    yehangshePopover.classList.remove('hidden');
+    yehangsheHmKeyInput.focus();
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      closeAllPopovers();
+    }
+  });
+}
+
+function initKeyLevels(): void {
+  void fetchLevelsFromBackend();
+
+  levelsMultiTextCheckbox.addEventListener('change', () => {
+    renderKeyLevels();
+  });
+
+  levelsApplyBtn.addEventListener('click', () => void saveLevelsToBackend('replace'));
+  levelsMergeBtn.addEventListener('click', () => void saveLevelsToBackend('merge'));
+
+  let inputDebounce: number | null = null;
+  levelsInput.addEventListener('input', () => {
+    if (inputDebounce !== null) window.clearTimeout(inputDebounce);
+    inputDebounce = window.setTimeout(() => {
+      levelsByDate = indexLevelsByDate(parseKeyLevelsInput(levelsInput.value));
+      levelsDbStatusNote = '未保存草稿';
+      renderKeyLevels();
+    }, 300);
+  });
+
+  levelsClearBtn.addEventListener('click', async () => {
+    if (!window.confirm('确定清空后端数据库中的 US..SPX Key Levels 吗？')) return;
+    levelsInput.value = '';
+    await saveLevelsToBackend('replace');
+  });
+}
+
+function renderStorageStats(stats: StorageStatsResponse): void {
+  const total1m = stats.instruments.reduce((acc, i) => acc + i.bar1mCount, 0);
+  const total1d = stats.instruments.reduce((acc, i) => acc + i.bar1dCount, 0);
+  storageDbInfoEl.textContent = `${fmtBytes(stats.dbSizeBytes)} · 1m ${total1m.toLocaleString()} · 1d ${total1d}`;
+
+  if (stats.backfillProgress) {
+    storageProgressEl.textContent = stats.backfillProgress;
+    storageProgressEl.classList.remove('hidden');
+  } else {
+    storageProgressEl.classList.add('hidden');
+  }
+
+  backfillStartBtn.disabled = stats.backfillRunning;
+  backfillStartBtn.textContent = stats.backfillRunning ? '回填中...' : '回填历史';
+
+  storageTbody.innerHTML = stats.instruments
+    .map((inst) => {
+      const range =
+        inst.earliest1mSec && inst.latest1mSec
+          ? `${fmtShortEt(inst.earliest1mSec)} ~ ${fmtShortEt(inst.latest1mSec)}`
+          : '暂无数据';
+      return `
+        <tr>
+          <td><strong>${inst.symbol}</strong></td>
+          <td>${inst.name}</td>
+          <td>${inst.bar1mCount.toLocaleString()}</td>
+          <td>${inst.bar1dCount.toLocaleString()}</td>
+          <td>${range}</td>
+          <td><button type="button" class="mini-btn" data-backfill-sym="${inst.symbol}" ${stats.backfillRunning ? 'disabled' : ''}>回填</button></td>
+        </tr>
+      `;
+    })
+    .join('');
+}
+
+async function fetchStorageStats(): Promise<void> {
+  try {
+    const res = await fetch('/api/storage/stats');
+    if (res.ok) {
+      renderStorageStats((await res.json()) as StorageStatsResponse);
+    }
+  } catch (err) {
+    console.warn('[storage:stats]', err);
+  }
+}
+
+async function triggerBackfill(symbols: string[], days: number): Promise<void> {
+  if (activeProvider === 'yehangshe' && !yehangsheApiKey) {
+    storagePopover.classList.add('hidden');
+    yehangshePopover.classList.remove('hidden');
+    yehangsheKeyInput.focus();
+    return;
+  }
+  backfillStartBtn.disabled = true;
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (activeProvider === 'yehangshe' && yehangsheApiKey) {
+      headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
+    }
+    const targetSymbols =
+      activeProvider === 'yehangshe'
+        ? symbols.filter((s) => YEHANGSHE_SYMBOLS.includes(s as TrackedSymbol))
+        : symbols;
+    const res = await fetch('/api/storage/backfill', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        provider: activeProvider,
+        symbols: targetSymbols.length > 0 ? targetSymbols : ['US..SPX', 'US.SPY', 'US.QQQ'],
+        days,
+        includeDaily: true,
+      }),
+    });
+    const data = (await res.json()) as { stats?: StorageStatsResponse; error?: string };
+    if (data.stats) renderStorageStats(data.stats);
+    else if (!res.ok) window.alert(data.error ?? '回填启动失败');
+  } finally {
+    await fetchStorageStats();
+    if (activeProvider === 'yehangshe' && yehangsheApiKey) {
+      void fetchYehangsheQuota(true);
+    }
+  }
+}
+
+function initStoragePanel(): void {
+  storageRefreshBtn.addEventListener('click', () => void fetchStorageStats());
+
+  backfillStartBtn.addEventListener('click', () => {
+    const group = backfillGroupSelect.value;
+    const days = Number(backfillDaysSelect.value) || 7;
+    const symbols =
+      group === 'spx'
+        ? ['US..SPX', 'US.ESmain', 'US.SPY']
+        : group === 'ndx'
+          ? ['US..NDX', 'US.NQmain', 'US.QQQ']
+          : ['US..SPX', 'US.ESmain', 'US.SPY', 'US..NDX', 'US.NQmain', 'US.QQQ'];
+    void triggerBackfill(symbols, days);
+  });
+
+  storageTbody.addEventListener('click', (ev) => {
+    const sym = (ev.target as HTMLElement | null)?.getAttribute('data-backfill-sym');
+    if (!sym) return;
+    void triggerBackfill([sym], Number(backfillDaysSelect.value) || 7);
+  });
+
+  void fetchStorageStats();
+}
+
+function renderTransportStatus(transport: TransportStatus, tradingDate: string): void {
+  latestTransport = transport;
+  liveTradingDate = tradingDate;
+
+  if (transport.oauthAuthorized) {
+    oauthFastBtn.classList.add('active');
+    const wsTxt = transport.wsState === 'connected' ? 'WS 实时' : `云端(${transport.wsState})`;
+    oauthFastBtn.textContent = wsTxt;
+    oauthFastBtn.title = `纯云端只读 (${transport.oauthScope}) · 零本地客户端；点击断开`;
+  } else {
+    oauthFastBtn.classList.remove('active');
+    oauthFastBtn.textContent = '授权云端 WS';
+    oauthFastBtn.title = '授权富途纯只读 quote:read 以启用云端 WebSocket 实时推流';
+  }
+}
+
+function connectStream(): void {
+  if (activeStream) {
+    activeStream.close();
+    activeStream = null;
+  }
+  const streamSymbol = activeSymbol;
+  const es = new EventSource(`/api/stream?symbol=${encodeURIComponent(streamSymbol)}`);
+  activeStream = es;
+
+  es.onopen = () => {
+    if (activeStream !== es) return;
+    connDot.className = 'dot live';
+  };
+
+  es.addEventListener('snapshot', (ev: MessageEvent<string>) => {
+    if (activeStream !== es) return;
+    const snap = JSON.parse(ev.data) as DashboardSnapshot;
+    connDot.className = 'dot live';
+    renderTransportStatus(snap.transport, snap.live.liveTradingDate);
+    panel.applySnapshot(snap);
+  });
+
+  es.addEventListener('tick', (ev: MessageEvent<string>) => {
+    if (activeStream !== es) return;
+    const tick = JSON.parse(ev.data) as TickEvent;
+    connDot.className = 'dot live';
+    renderTransportStatus(tick.transport, tick.live.liveTradingDate);
+    panel.applyTick(tick);
+  });
+
+  es.addEventListener('storage', (ev: MessageEvent<string>) => {
+    if (activeStream !== es) return;
+    renderStorageStats(JSON.parse(ev.data) as StorageStatsResponse);
+  });
+
+  es.addEventListener('levels', (ev: MessageEvent<string>) => {
+    if (activeStream !== es) return;
+    applyLevelsFromApiResponse(JSON.parse(ev.data) as LevelsApiResponse, '后端同步');
+  });
+
+  es.onerror = () => {
+    if (activeStream !== es) return;
+    connDot.className = 'dot offline';
+  };
+}
+
+refreshBtn.addEventListener('click', async () => {
+  if (activeProvider === 'yehangshe' && !yehangsheApiKey) {
+    levelsPopover.classList.add('hidden');
+    storagePopover.classList.add('hidden');
+    heatmapPopover.classList.add('hidden');
+    yehangshePopover.classList.remove('hidden');
+    yehangsheKeyInput.focus();
+    return;
+  }
+  refreshBtn.disabled = true;
+  try {
+    const headers: Record<string, string> = {};
+    if (activeProvider === 'yehangshe' && yehangsheApiKey) {
+      headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
+    }
+    const res = await fetch(
+      `/api/refresh?symbol=${encodeURIComponent(activeSymbol)}&provider=${encodeURIComponent(activeProvider)}`,
+      { method: 'POST', headers },
+    );
+    if (res.ok) {
+      const snap = (await res.json()) as DashboardSnapshot;
+      if (activeProvider === 'futu') {
+        renderTransportStatus(snap.transport, snap.live.liveTradingDate);
+      } else {
+        liveTradingDate = snap.live.liveTradingDate;
+        if (snap.yehangsheQuota) renderYehangsheQuota(snap.yehangsheQuota);
+      }
+      panel.applySnapshot(snap);
+      void fetchStorageStats();
+    } else if (activeProvider === 'yehangshe') {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      window.alert(`夜航社刷新失败: ${err.error ?? `HTTP ${res.status}`}`);
+    }
+  } finally {
+    refreshBtn.disabled = false;
+  }
+});
+
+oauthFastBtn.addEventListener('click', async () => {
+  if (activeProvider === 'yehangshe') {
+    levelsPopover.classList.add('hidden');
+    storagePopover.classList.add('hidden');
+    heatmapPopover.classList.add('hidden');
+    yehangshePopover.classList.toggle('hidden');
+    return;
+  }
+  if (latestTransport?.oauthAuthorized) {
+    if (!window.confirm('确定断开富途云端只读 OAuth 授权吗？')) return;
+    await fetch('/api/oauth/logout', { method: 'POST' });
+    return;
+  }
+  oauthFastBtn.disabled = true;
+  try {
+    const res = await fetch('/api/oauth/start', { method: 'POST' });
+    const data = (await res.json()) as { ok: boolean; authUrl?: string; error?: string };
+    if (data.ok && data.authUrl) {
+      window.open(data.authUrl, '_blank', 'noopener');
+    } else {
+      window.alert(`发起授权失败: ${data.error ?? '未知错误'}`);
+    }
+  } finally {
+    oauthFastBtn.disabled = false;
+  }
+});
+
+window.addEventListener('message', (ev) => {
+  if (ev.data === 'futu-oauth-ok') {
+    void fetch('/api/refresh', { method: 'POST' });
+  }
+});
+
+function initHeatmapControls(): void {
+  try {
+    const rawOpts = localStorage.getItem(STORAGE_KEY_HEATMAP_OPTS);
+    if (rawOpts) {
+      const p = JSON.parse(rawOpts) as Partial<HeatmapOverlayOptions>;
+      if (typeof p.enabled === 'boolean') heatmapOpts.enabled = p.enabled;
+      if (p.dte === '0' || p.dte === '1' || p.dte === '2' || p.dte === '012' || p.dte === 'all') {
+        heatmapOpts.dte = p.dte;
+      }
+      if (p.sign === 'all' || p.sign === 'pos' || p.sign === 'neg') heatmapOpts.sign = p.sign;
+      if (p.topPerSide === 5 || p.topPerSide === 10 || p.topPerSide === 20) {
+        heatmapOpts.topPerSide = p.topPerSide;
+      }
+      if (typeof p.opacity === 'number' && p.opacity >= 0.1 && p.opacity <= 1) {
+        heatmapOpts.opacity = p.opacity;
+      }
+    }
+    const rawPoll = localStorage.getItem(STORAGE_KEY_HEATMAP_POLL);
+    if (rawPoll) {
+      const p = JSON.parse(rawPoll) as Partial<HeatmapPollSelection>;
+      heatmapPollSel = {
+        followCurrent: Boolean(p.followCurrent),
+        spx: Boolean(p.spx),
+        spy: Boolean(p.spy),
+        qqq: Boolean(p.qqq),
+      };
+    }
+  } catch {
+    // keep defaults
+  }
+
+  const syncHeatmapOverlayUi = () => {
+    toggleHeatmapBtn.classList.toggle('active', heatmapOpts.enabled);
+    mobToggleHeatmap.classList.toggle('active', heatmapOpts.enabled);
+    const hmPill = mobToggleHeatmap.querySelector('.tv-sheet-pill');
+    if (hmPill) hmPill.textContent = heatmapOpts.enabled ? '开' : '关';
+    mobNavHeatmap.classList.toggle('has-dot', heatmapOpts.enabled);
+    hmOverlayEnable.checked = heatmapOpts.enabled;
+    for (const btn of hmDteGroup.querySelectorAll<HTMLButtonElement>('.hm-seg-btn')) {
+      btn.classList.toggle('active', btn.dataset.dte === heatmapOpts.dte);
+    }
+    for (const btn of hmSignGroup.querySelectorAll<HTMLButtonElement>('.hm-seg-btn')) {
+      btn.classList.toggle('active', btn.dataset.sign === heatmapOpts.sign);
+    }
+    for (const btn of hmTopGroup.querySelectorAll<HTMLButtonElement>('.hm-seg-btn')) {
+      btn.classList.toggle('active', Number(btn.dataset.top) === heatmapOpts.topPerSide);
+    }
+    hmOpacitySlider.value = String(Math.round(heatmapOpts.opacity * 100));
+    hmOpacityVal.textContent = `${Math.round(heatmapOpts.opacity * 100)}%`;
+    panel.setHeatmapConfig(heatmapOpts);
+    try {
+      localStorage.setItem(STORAGE_KEY_HEATMAP_OPTS, JSON.stringify(heatmapOpts));
+    } catch {
+      // ignore
+    }
+  };
+
+  syncHeatmapOverlayUi();
+
+  toggleHeatmapBtn.addEventListener('click', () => {
+    heatmapOpts.enabled = !heatmapOpts.enabled;
+    syncHeatmapOverlayUi();
+  });
+  hmOverlayEnable.addEventListener('change', () => {
+    heatmapOpts.enabled = hmOverlayEnable.checked;
+    syncHeatmapOverlayUi();
+  });
+  hmDteGroup.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('.hm-seg-btn');
+    const next = btn?.dataset.dte as HeatmapDteFilter | undefined;
+    if (next && next !== heatmapOpts.dte) {
+      heatmapOpts.dte = next;
+      syncHeatmapOverlayUi();
+    }
+  });
+  hmSignGroup.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('.hm-seg-btn');
+    const next = btn?.dataset.sign as HeatmapOverlayOptions['sign'] | undefined;
+    if (next && next !== heatmapOpts.sign) {
+      heatmapOpts.sign = next;
+      syncHeatmapOverlayUi();
+    }
+  });
+  hmTopGroup.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('.hm-seg-btn');
+    const next = Number(btn?.dataset.top);
+    if ((next === 5 || next === 10 || next === 20) && next !== heatmapOpts.topPerSide) {
+      heatmapOpts.topPerSide = next;
+      syncHeatmapOverlayUi();
+    }
+  });
+  hmOpacitySlider.addEventListener('input', () => {
+    heatmapOpts.opacity = Math.max(0.1, Math.min(1, Number(hmOpacitySlider.value) / 100));
+    syncHeatmapOverlayUi();
+  });
+
+  // Live 5m REST Poller checkboxes
+  hmPollCurrent.checked = heatmapPollSel.followCurrent;
+  hmPollSpx.checked = heatmapPollSel.spx;
+  hmPollSpy.checked = heatmapPollSel.spy;
+  hmPollQqq.checked = heatmapPollSel.qqq;
+
+  const applyPollSel = () => {
+    heatmapPollSel = {
+      followCurrent: hmPollCurrent.checked,
+      spx: hmPollSpx.checked,
+      spy: hmPollSpy.checked,
+      qqq: hmPollQqq.checked,
+    };
+    try {
+      localStorage.setItem(STORAGE_KEY_HEATMAP_POLL, JSON.stringify(heatmapPollSel));
+    } catch {
+      // ignore
+    }
+    hmPoller.configure({
+      selection: heatmapPollSel,
+      activeSymbol,
+      apiKey: yehangsheHeatmapApiKey,
+    });
+  };
+  for (const el of [hmPollCurrent, hmPollSpx, hmPollSpy, hmPollQqq]) {
+    el.addEventListener('change', applyPollSel);
+  }
+  hmPoller.configure({
+    selection: heatmapPollSel,
+    activeSymbol,
+    apiKey: yehangsheHeatmapApiKey,
+  });
+
+  hmPollNowBtn.addEventListener('click', () => {
+    if (!yehangsheHeatmapApiKey) {
+      heatmapPopover.classList.add('hidden');
+      yehangshePopover.classList.remove('hidden');
+      yehangsheHmKeyInput.focus();
+      return;
+    }
+    hmPoller.triggerImmediatePoll();
+  });
+
+  // Heatmap DB stats + Manual range backfill
+  const etToday = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+  hmBfStart.min = '2026-08-31';
+  hmBfEnd.min = '2026-08-31';
+  hmBfEnd.max = etToday;
+  hmBfStart.value = etToday;
+  hmBfEnd.value = etToday;
+
+  const getBackfillTickers = (): HeatmapTicker[] => {
+    const out: HeatmapTicker[] = [];
+    if (hmBfSpx.checked) out.push('SPX');
+    if (hmBfSpy.checked) out.push('SPY');
+    if (hmBfQqq.checked) out.push('QQQ');
+    return out.length > 0 ? out : ['SPX'];
+  };
+
+  const refreshBackfillEstimate = async () => {
+    const start = hmBfStart.value;
+    const end = hmBfEnd.value;
+    if (!start || !end || start > end) {
+      hmBfEstPill.textContent = '日期无效';
+      return;
+    }
+    try {
+      const res = await fetch('/api/heatmap/backfill/estimate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tickers: getBackfillTickers(),
+          startDate: start,
+          endDate: end,
+          dteMode: hmBfDte.value === '0dte' ? '0dte' : 'nearest3',
+        }),
+      });
+      if (!res.ok) return;
+      const est = (await res.json()) as HeatmapBackfillEstimateResponse;
+      hmBfEstPill.textContent =
+        est.estimatedCredits === 0
+          ? `已完整覆盖 (跳过 ${est.skipExistingCount} 天 · 0 credits)`
+          : `跳过 ${est.skipExistingCount} 天 · 约 ${est.totalPagesEstimate} 页 · 预计 ${est.estimatedCredits.toLocaleString()} credits`;
+      hmBfEstPill.classList.toggle('warn', est.estimatedCredits > 0);
+    } catch {
+      hmBfEstPill.textContent = '预估失败';
+    }
+  };
+
+  for (const el of [hmBfSpx, hmBfSpy, hmBfQqq, hmBfStart, hmBfEnd, hmBfDte]) {
+    el.addEventListener('change', () => void refreshBackfillEstimate());
+  }
+
+  const fetchHeatmapStats = async () => {
+    try {
+      const res = await fetch('/api/heatmap/stats');
+      if (!res.ok) return;
+      const stats = (await res.json()) as HeatmapStatsResponse;
+      const total5m = stats.tickers.reduce((a, t) => a + t.bucket5mCount, 0);
+      const total1m = stats.tickers.reduce((a, t) => a + t.bucket1mCount, 0);
+      hmDbInfoEl.textContent = `${fmtBytes(stats.dbSizeBytes)} · 5m ${total5m.toLocaleString()} · 1m ${total1m.toLocaleString()}`;
+      hmDbTbody.innerHTML = stats.tickers
+        .map(
+          (t) =>
+            `<tr><td><strong>${t.ticker}</strong></td><td>${t.bucket5mCount.toLocaleString()} (${t.dateCount5m}天)</td><td>${t.bucket1mCount.toLocaleString()} (${t.dateCount1m}天)</td><td>${t.minDate && t.maxDate ? `${t.minDate} ~ ${t.maxDate}` : '暂无'}</td></tr>`,
+        )
+        .join('');
+
+      if (stats.backfillProgress) {
+        hmBfProgress.textContent = stats.backfillProgress;
+        hmBfProgress.classList.remove('hidden');
+      } else {
+        hmBfProgress.classList.add('hidden');
+      }
+      hmBfStartBtn.disabled = stats.backfillRunning;
+      hmBfStartBtn.textContent = stats.backfillRunning ? '补录中...' : '确认补录 (扣Credit)';
+
+      if (stats.backfillRunning && heatmapBackfillTimer === null) {
+        heatmapBackfillTimer = window.setInterval(() => void fetchHeatmapStats(), 2500);
+      } else if (!stats.backfillRunning && heatmapBackfillTimer !== null) {
+        window.clearInterval(heatmapBackfillTimer);
+        heatmapBackfillTimer = null;
+        panel.invalidateHeatmapCache();
+        void refreshBackfillEstimate();
+        if (yehangsheHeatmapApiKey) void fetchHeatmapKeyQuota(true);
+      }
+    } catch (err) {
+      console.warn('[heatmap:stats]', err);
+    }
+  };
+  fetchHeatmapStatsFn = async () => {
+    await fetchHeatmapStats();
+    await refreshBackfillEstimate();
+  };
+
+  hmStatsRefreshBtn.addEventListener('click', () => void fetchHeatmapStatsFn?.());
+
+  hmBfStartBtn.addEventListener('click', async () => {
+    if (!yehangsheHeatmapApiKey) {
+      heatmapPopover.classList.add('hidden');
+      yehangshePopover.classList.remove('hidden');
+      yehangsheHmKeyInput.focus();
+      return;
+    }
+    const tickers = getBackfillTickers();
+    const startDate = hmBfStart.value;
+    const endDate = hmBfEnd.value;
+    const dteMode = hmBfDte.value === '0dte' ? '0dte' : 'nearest3';
+    if (!startDate || !endDate || startDate > endDate) {
+      window.alert('请选择有效的起止日期');
+      return;
+    }
+    if (!window.confirm(`确认手动补录 ${tickers.join(', ')} (${startDate} ~ ${endDate}, ${dteMode})?\n预估参考: ${hmBfEstPill.textContent}`)) {
+      return;
+    }
+    hmBfStartBtn.disabled = true;
+    try {
+      const res = await fetch('/api/heatmap/backfill', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
+        },
+        body: JSON.stringify({ tickers, startDate, endDate, dteMode }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        window.alert(err.error ?? `启动补录失败 (HTTP ${res.status})`);
+      }
+    } finally {
+      await fetchHeatmapStats();
+    }
+  });
+}
+
+initToolbarControls();
+initKeyLevels();
+initStoragePanel();
+initHeatmapControls();
+const applyInitProvider = (window as unknown as { __applyInitialProvider?: () => void })
+  .__applyInitialProvider;
+if (applyInitProvider) {
+  applyInitProvider();
+} else {
+  connectStream();
+}

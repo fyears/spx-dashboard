@@ -1,0 +1,65 @@
+-- SPX Dashboard Schema (Compatible with Cloudflare D1 & Node node:sqlite)
+
+CREATE TABLE IF NOT EXISTS instruments (
+  symbol TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  asset_class TEXT NOT NULL,
+  underlying TEXT,
+  extended_time INTEGER NOT NULL DEFAULT 0,
+  tick_size REAL NOT NULL DEFAULT 0.01,
+  created_at INTEGER NOT NULL
+);
+
+-- Stores ONLY official real exchange bars (never synthesized/fitted bars)
+CREATE TABLE IF NOT EXISTS bars (
+  symbol TEXT NOT NULL,
+  ktype INTEGER NOT NULL,
+  time_sec INTEGER NOT NULL,
+  trade_date TEXT NOT NULL,
+  open REAL NOT NULL,
+  high REAL NOT NULL,
+  low REAL NOT NULL,
+  close REAL NOT NULL,
+  volume REAL NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'futu',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (symbol, ktype, time_sec)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bars_sym_ktype_date
+  ON bars(symbol, ktype, trade_date);
+
+CREATE TABLE IF NOT EXISTS daily_mappings (
+  index_symbol TEXT NOT NULL,
+  trade_date TEXT NOT NULL,
+  future_symbol TEXT,
+  etf_symbol TEXT,
+  basis REAL,
+  ratio REAL,
+  basis_source TEXT NOT NULL DEFAULT 'carried',
+  ratio_source TEXT NOT NULL DEFAULT 'carried',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (index_symbol, trade_date)
+);
+
+CREATE TABLE IF NOT EXISTS kv_store (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- Structured daily key levels per symbol & trading date (generic schema shared by core & optional extensions)
+CREATE TABLE IF NOT EXISTS key_levels (
+  symbol TEXT NOT NULL DEFAULT 'US..SPX',
+  trade_date TEXT NOT NULL,
+  price REAL NOT NULL,
+  role TEXT NOT NULL,
+  strength TEXT,
+  direction TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (symbol, trade_date, price)
+);
+
+CREATE INDEX IF NOT EXISTS idx_key_levels_sym_date
+  ON key_levels(symbol, trade_date);

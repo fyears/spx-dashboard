@@ -1,0 +1,2859 @@
+import {
+  AreaSeries,
+  CandlestickSeries,
+  ColorType,
+  CrosshairMode,
+  HistogramSeries,
+  LineSeries,
+  TickMarkType,
+  createChart,
+} from 'lightweight-charts';
+import type {
+  AreaData,
+  CandlestickData,
+  HistogramData,
+  IChartApi,
+  ISeriesApi,
+  LineData,
+  Time,
+  UTCTimestamp,
+  WhitespaceData,
+} from 'lightweight-charts';
+import type {
+  CandleBar,
+  DailyHistoryResponse,
+  DailyMapping,
+  DashboardSnapshot,
+  DataProvider,
+  HeatmapBucketRecord,
+  HeatmapDteFilter,
+  HeatmapIntervalSec,
+  HeatmapRangeResponse,
+  HeatmapTicker,
+  HistoryPageResponse,
+  LiveFeedSummary,
+  MarketPhase,
+  TickEvent,
+  TimeframeKey,
+  TrackedSymbol,
+  VolumeSourceMode,
+  YehangsheQuotaInfo,
+} from '../shared/types.ts';
+import {
+  TIMEFRAME_SECONDS,
+  getEtCalendarDateKey,
+  getTradingDayKey,
+  isHigherTimeframe,
+  resampleBars,
+  resampleDailyBars,
+} from '../shared/resample.ts';
+import { LevelsPrimitive } from './levelsPrimitive.ts';
+import type { DayLevelsSegment } from './levelsPrimitive.ts';
+import { NonCashRegionPrimitive } from './nonCashPrimitive.ts';
+import type { NonCashSpan } from './nonCashPrimitive.ts';
+import { SessionsPrimitive, computeSessionBoxes } from './sessionsPrimitive.ts';
+import { GexHeatmapPrimitive } from './heatmapPrimitive.ts';
+import type { RenderedHeatmapBucket } from './heatmapPrimitive.ts';
+import { symbolToHeatmapTicker } from './heatmapPoller.ts';
+import { buildLevelPriceLines, roundEsTick } from './keyLevels.ts';
+import type { KeyLevel } from './keyLevels.ts';
+import {
+  captureTimeViewport,
+  findClosestBarIndex,
+  resolveTimeViewportRange,
+} from './chartViewport.ts';
+import type { SavedTimeViewport } from './chartViewport.ts';
+
+export type ChartMode = 'candlestick' | 'area';
+export type TimezoneId = 'America/New_York' | 'Asia/Shanghai';
+export type SessionFilterMode = 'eth' | 'rth';
+export type DataFilterMode = 'with-synth' | 'real-only';
+export interface HeatmapOverlayOptions {
+  enabled: boolean;
+  dte: HeatmapDteFilter;
+  sign: 'all' | 'pos' | 'neg';
+  topPerSide: 5 | 10 | 20;
+  opacity: number;
+}
+type AxisRole = 'index' | 'future' | 'etf';
+
+const etHmFmt = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/New_York',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+/** US Regular Trading Hours (RTH): 09:30 - 16:00 ET (inclusive of 16:00 close bar). */
+function isRegularTradingHourBar(timeSec: number): boolean {
+  const parts = etHmFmt.formatToParts(new Date(timeSec * 1000));
+  let h = 0;
+  let m = 0;
+  for (const p of parts) {
+    if (p.type === 'hour') h = Number(p.value) % 24;
+    if (p.type === 'minute') m = Number(p.value);
+  }
+  const mins = h * 60 + m;
+  return mins >= 9 * 60 + 30 && mins <= 16 * 60;
+}
+
+const SYMBOL_LABELS: Record<TrackedSymbol, { title: string; short: string; role: AxisRole; family: 'spx' | 'ndx' }> = {
+  'US..SPX': { title: 'SPX 500', short: 'SPX', role: 'index', family: 'spx' },
+  'US.ESmain': { title: 'ESmain', short: 'ES', role: 'future', family: 'spx' },
+  'US.SPY': { title: 'SPY', short: 'SPY', role: 'etf', family: 'spx' },
+  'US..NDX': { title: 'NDX 100', short: 'NDX', role: 'index', family: 'ndx' },
+  'US.NQmain': { title: 'NQmain', short: 'NQ', role: 'future', family: 'ndx' },
+  'US.QQQ': { title: 'QQQ', short: 'QQQ', role: 'etf', family: 'ndx' },
+};
+
+function getAxisRotation(
+  sym: TrackedSymbol,
+  provider: DataProvider = 'futu',
+): {
+  mainRole: AxisRole;
+  auxRoles: AxisRole[];
+  labels: Record<AxisRole, string>;
+} {
+  const info = SYMBOL_LABELS[sym];
+  const labels: Record<AxisRole, string> =
+    info.family === 'ndx'
+      ? { index: 'NDX', future: 'NQ', etf: 'QQQ' }
+      : { index: 'SPX', future: 'ES', etf: 'SPY' };
+
+  if (provider === 'yehangshe') {
+    if (sym === 'US..SPX') {
+      return { mainRole: 'index', auxRoles: ['etf'], labels };
+    }
+    if (sym === 'US.SPY') {
+      return { mainRole: 'etf', auxRoles: ['index'], labels };
+    }
+    // US.QQQ under Yehangshe: single QQQ axis (no NDX/NQ)
+    return { mainRole: 'etf', auxRoles: [], labels };
+  }
+
+  if (info.role === 'index') {
+    return { mainRole: 'index', auxRoles: ['future', 'etf'], labels };
+  }
+  if (info.role === 'future') {
+    return { mainRole: 'future', auxRoles: ['index', 'etf'], labels };
+  }
+  return { mainRole: 'etf', auxRoles: ['index', 'future'], labels };
+}
+
+function toIndexCoordinate(
+  price: number,
+  role: AxisRole,
+  basis: number | null,
+  ratio: number | null,
+): number | null {
+  if (role === 'index') return price;
+  if (role === 'future') return basis !== null ? price - basis : null;
+  return ratio !== null && ratio > 0 ? price * ratio : null;
+}
+
+function fromIndexCoordinate(
+  idxPrice: number,
+  role: AxisRole,
+  basis: number | null,
+  ratio: number | null,
+  roundFutureTick = false,
+): number | null {
+  if (role === 'index') return idxPrice;
+  if (role === 'future') {
+    if (basis === null) return null;
+    const raw = idxPrice + basis;
+    return roundFutureTick ? roundEsTick(raw) : raw;
+  }
+  return ratio !== null && ratio > 0 ? idxPrice / ratio : null;
+}
+
+function convertRolePrice(
+  price: number,
+  fromRole: AxisRole,
+  toRole: AxisRole,
+  basis: number | null,
+  ratio: number | null,
+  roundFutureTick = false,
+): number | null {
+  if (fromRole === toRole) return price;
+  const idx = toIndexCoordinate(price, fromRole, basis, ratio);
+  if (idx === null) return null;
+  return fromIndexCoordinate(idx, toRole, basis, ratio, roundFutureTick);
+}
+
+// TradingView-style right whitespace margin so level tags sit cleanly right of the last candle
+const RIGHT_OFFSET_BARS = 18;
+const AUX_COL1_WIDTH = 68;
+const AUX_COL2_WIDTH = 64;
+const AUX_TOTAL_WIDTH = AUX_COL1_WIDTH + AUX_COL2_WIDTH;
+
+function getBarSelectedVolume(bar: CandleBar, mode: VolumeSourceMode): number {
+  if (mode === 'none') return 0;
+  if (mode === 'future') return bar.volFuture ?? 0;
+  if (mode === 'etf') return bar.volEtf ?? 0;
+  return bar.volume ?? 0;
+}
+
+function computeVwapOn1m(
+  bars1m: readonly CandleBar[],
+  volMode: VolumeSourceMode,
+): Map<number, number> {
+  const out = new Map<number, number>();
+  if (volMode === 'none') return out;
+  let currentDay = '';
+  let cumPV = 0;
+  let cumVol = 0;
+
+  for (const b of bars1m) {
+    const day = getTradingDayKey(b.time);
+    if (day !== currentDay) {
+      currentDay = day;
+      cumPV = 0;
+      cumVol = 0;
+    }
+    const vol = getBarSelectedVolume(b, volMode);
+    // Strict rule: ONLY emit VWAP on bars that actually have positive volume in the chosen source.
+    // Bars with 0 volume (after-hours SPX, CME 17:00-18:00 halt, early close, delayed tail, etc.)
+    // emit NO VWAP point so no flat/erroneous line is ever drawn across zero-volume intervals.
+    if (vol > 0) {
+      const typical = (b.high + b.low + b.close) / 3;
+      cumPV += typical * vol;
+      cumVol += vol;
+      out.set(b.time, +(cumPV / cumVol).toFixed(2));
+    }
+  }
+  return out;
+}
+
+function mapVwapToResampled(
+  bars1m: readonly CandleBar[],
+  displayBars: readonly CandleBar[],
+  timeframe: TimeframeKey,
+  volMode: VolumeSourceMode,
+): {
+  points: (LineData<UTCTimestamp> | WhitespaceData<UTCTimestamp>)[];
+  byTime: Map<number, number>;
+  lastValue: number | null;
+  lastBarHasVwap: boolean;
+} {
+  const byTime = new Map<number, number>();
+  if (volMode === 'none' || bars1m.length === 0 || displayBars.length === 0) {
+    return { points: [], byTime, lastValue: null, lastBarHasVwap: false };
+  }
+  const vwap1m = computeVwapOn1m(bars1m, volMode);
+  const points: (LineData<UTCTimestamp> | WhitespaceData<UTCTimestamp>)[] = [];
+  let lastValue: number | null = null;
+  let lastBarHasVwap = false;
+
+  const valuesByIndex: Array<number | undefined> = new Array(displayBars.length);
+  if (timeframe === '1m') {
+    for (let i = 0; i < displayBars.length; i++) {
+      const b = displayBars[i]!;
+      valuesByIndex[i] = getBarSelectedVolume(b, volMode) > 0 ? vwap1m.get(b.time) : undefined;
+    }
+  } else {
+    const bucketSec = TIMEFRAME_SECONDS[timeframe];
+    const bucketLastVwap = new Map<number, number>();
+    for (const b of bars1m) {
+      const v = vwap1m.get(b.time);
+      if (v !== undefined) {
+        const bt = Math.floor(b.time / bucketSec) * bucketSec;
+        bucketLastVwap.set(bt, v);
+      }
+    }
+    for (let i = 0; i < displayBars.length; i++) {
+      const b = displayBars[i]!;
+      valuesByIndex[i] =
+        getBarSelectedVolume(b, volMode) > 0 ? bucketLastVwap.get(b.time) : undefined;
+    }
+  }
+
+  for (let i = 0; i < displayBars.length; i++) {
+    const b = displayBars[i]!;
+    const v = valuesByIndex[i];
+    if (v !== undefined) {
+      const hasNextContiguousSameDay =
+        i + 1 < displayBars.length &&
+        valuesByIndex[i + 1] !== undefined &&
+        getTradingDayKey(displayBars[i + 1]!.time) === getTradingDayKey(b.time);
+      // In lightweight-charts v5 LineSeries, point[k].color styles the outgoing segment k -> nextNonWhitespace.
+      // Setting transparent on the last point before any zero-volume gap or trading-day reset prevents
+      // diagonal bridges across 0-volume intervals and vertical jumps across day resets!
+      const segColor =
+        i === displayBars.length - 1 || hasNextContiguousSameDay ? '#eab308' : 'rgba(0, 0, 0, 0)';
+      points.push({ time: b.time as UTCTimestamp, value: v, color: segColor });
+      byTime.set(b.time, v);
+      lastValue = v;
+      lastBarHasVwap = true;
+    } else {
+      points.push({ time: b.time as UTCTimestamp });
+      lastBarHasVwap = false;
+    }
+  }
+  return { points, byTime, lastValue, lastBarHasVwap };
+}
+
+function computeNonCashSpans(bars: readonly CandleBar[]): NonCashSpan[] {
+  const spans: NonCashSpan[] = [];
+  let cur: NonCashSpan | null = null;
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i]!;
+    if (b.synthetic) {
+      const src: 'es-synth' | 'spy-synth' = b.source === 'spy-synth' ? 'spy-synth' : 'es-synth';
+      if (cur && cur.source === src && cur.endLogical === i - 1) {
+        cur.endLogical = i;
+      } else {
+        cur = { startLogical: i, endLogical: i, source: src };
+        spans.push(cur);
+      }
+    } else {
+      cur = null;
+    }
+  }
+  return spans;
+}
+
+function computeNiceStep(range: number, maxTicks: number): number {
+  if (!Number.isFinite(range) || range <= 0 || maxTicks <= 0) return 1;
+  const raw = range / maxTicks;
+  const pow10 = Math.pow(10, Math.floor(Math.log10(raw)));
+  const frac = raw / pow10;
+  let niceFrac = 1;
+  if (frac <= 1) niceFrac = 1;
+  else if (frac <= 2) niceFrac = 2;
+  else if (frac <= 2.5) niceFrac = 2.5;
+  else if (frac <= 5) niceFrac = 5;
+  else niceFrac = 10;
+  return niceFrac * pow10;
+}
+
+function fmtNum(n: number | null | undefined, digits = 2): string {
+  if (n === null || n === undefined || Number.isNaN(n)) return '--';
+  return n.toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+function fmtSigned(n: number | null | undefined, digits = 2): string {
+  if (n === null || n === undefined || Number.isNaN(n)) return '--';
+  const sign = n > 0 ? '+' : '';
+  return `${sign}${n.toFixed(digits)}`;
+}
+
+function fmtVol(v: number | null | undefined): string {
+  if (!v) return '0';
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K`;
+  return String(Math.round(v));
+}
+
+function formatEpoch(ms: number, timeZone: TimezoneId, timeframe: TimeframeKey = '5m'): string {
+  if (!ms) return '--';
+  const d = new Date(ms);
+  if (timeframe === '1Y') {
+    return new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric' }).format(d);
+  }
+  if (timeframe === '1M') {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      month: 'short',
+      year: 'numeric',
+    }).format(d);
+  }
+  if (timeframe === '1D' || timeframe === '1W') {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    }).format(d);
+  }
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(d);
+}
+
+function formatTickMark(
+  time: Time,
+  tickMarkType: TickMarkType,
+  timeZone: TimezoneId,
+  timeframe: TimeframeKey = '5m',
+): string {
+  if (typeof time !== 'number') return String(time);
+  const d = new Date(time * 1000);
+  if (timeframe === '1Y' || tickMarkType === TickMarkType.Year) {
+    return new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric' }).format(d);
+  }
+  if (timeframe === '1M' || tickMarkType === TickMarkType.Month) {
+    return new Intl.DateTimeFormat('en-US', { timeZone, month: 'short' }).format(d);
+  }
+  if (timeframe === '1D' || timeframe === '1W' || tickMarkType === TickMarkType.DayOfMonth) {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      month: 'short',
+      day: 'numeric',
+    }).format(d);
+  }
+  const hm = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(d);
+  if (hm === '00:00' || hm === '24:00') {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      month: 'short',
+      day: 'numeric',
+    }).format(d);
+  }
+  return hm;
+}
+
+function phaseBadge(phase: MarketPhase): { text: string; cls: string } {
+  switch (phase) {
+    case 'CASH':
+      return { text: 'CASH', cls: 'tv-leg-phase' };
+    case 'PRE_MARKET':
+      return { text: 'PRE', cls: 'tv-leg-phase synth' };
+    case 'AFTER_HOURS':
+      return { text: 'AFTER', cls: 'tv-leg-phase synth' };
+    case 'OVERNIGHT':
+      return { text: 'OVERNIGHT', cls: 'tv-leg-phase synth' };
+    default:
+      return { text: 'CLOSED', cls: 'tv-leg-phase idle' };
+  }
+}
+
+export class UnifiedSpxChartPanel {
+  private readonly root: HTMLElement;
+  private readonly auxWrap: HTMLElement;
+  private readonly auxCanvas: HTMLCanvasElement;
+  private readonly chart: IChartApi;
+  private readonly candleSeries: ISeriesApi<'Candlestick'>;
+  private readonly areaSeries: ISeriesApi<'Area'>;
+  private readonly vwapSeries: ISeriesApi<'Line'>;
+  private readonly volumeSeries: ISeriesApi<'Histogram'>;
+  private readonly nonCashPrimitive: NonCashRegionPrimitive;
+  private readonly sessionsPrimitive: SessionsPrimitive;
+  private readonly heatmapPrimitive: GexHeatmapPrimitive;
+  private readonly levelsPrimitive: LevelsPrimitive;
+
+  private readonly elLegTitle: HTMLElement;
+  private readonly elLegPhase: HTMLElement;
+  private readonly elLegOhlc: HTMLElement;
+  private readonly elLegSub: HTMLElement;
+  private readonly elHistoryPill: HTMLElement;
+  private readonly elResetBtn: HTMLButtonElement;
+  private readonly elLatestBtn: HTMLButtonElement;
+
+  private bars1mCache: CandleBar[] = [];
+  private barsDailyCache: CandleBar[] = [];
+  private dailyLoadedForSymbol: TrackedSymbol | null = null;
+  private isLoadingDaily = false;
+  private displayBars: CandleBar[] = [];
+  private vwapByDisplayTime = new Map<number, number>();
+  private dailyMappings: Record<string, DailyMapping> = {};
+  private latestLive: LiveFeedSummary | null = null;
+  private latestVwapSpx: number | null = null;
+  private lastBarHasVwap = false;
+
+  private activeSymbol: TrackedSymbol = 'US..SPX';
+  private dataProvider: DataProvider = 'futu';
+  private yehangsheApiKey = '';
+  private timeframe: TimeframeKey = '5m';
+  private chartMode: ChartMode = 'candlestick';
+  private timeZone: TimezoneId = 'America/New_York';
+  private sessionFilter: SessionFilterMode = 'eth';
+  private dataFilter: DataFilterMode = 'with-synth';
+  private volumeSource: VolumeSourceMode = 'self';
+  private vwapVisible = true;
+  private sessionsVisible = true;
+  private nonCashVisible = false;
+  private levelsVisible = true;
+  private levelsMultiAssetText = false;
+  private auxAxisVisible = true;
+  private heatmapOpts: HeatmapOverlayOptions = {
+    enabled: false,
+    dte: '0',
+    sign: 'all',
+    topPerSide: 5,
+    opacity: 0.3,
+  };
+  private heatmapCache = new Map<
+    string,
+    { fromSec: number; toSec: number; buckets: HeatmapBucketRecord[] }
+  >();
+  private renderedHeatmapBuckets: RenderedHeatmapBucket[] = [];
+  private heatmapActiveBucketDurSec = 300;
+  private heatmapFetchTimer: number | null = null;
+  private heatmapReqSeq = 0;
+
+  private levelsByDate = new Map<string, KeyLevel[]>();
+  private levelSegmentsSignature = '';
+  private activeVisibleDate: string | null = null;
+  private visibleDateHandler: ((date: string | null) => void) | null = null;
+  private mappingsUpdatedHandler: (() => void) | null = null;
+  private yehangsheQuotaHandler: ((quota: YehangsheQuotaInfo) => void) | null = null;
+
+  private hasFittedOnce = false;
+  private lastDefaultSpan = 0;
+  private isAtRightEdge = true;
+  private isProgrammaticScroll = false;
+  private isLoadingHistory = false;
+  private hasMoreHistory = true;
+  private lastLoadAttemptAt = 0;
+  private loadDebounceTimer: number | null = null;
+  private pendingSymbolView: SavedTimeViewport | null = null;
+  private symbolSwitchSeq = 0;
+  private historyLoadReqId = 0;
+  private dailyLoadReqId = 0;
+
+  private crosshairX: number | null = null;
+  private crosshairY: number | null = null;
+  private crosshairTimeSec: number | null = null;
+  private hoveredBar: CandleBar | null = null;
+  private isDraggingChart = false;
+  private auxRafPending = false;
+  private resizeObserver: ResizeObserver;
+  private readonly keyDownHandler: (ev: KeyboardEvent) => void;
+  private readonly pointerUpHandler: () => void;
+
+  constructor(container: HTMLElement) {
+    this.root = container;
+    this.root.innerHTML = `
+      <div class="chart-stage" data-role="chart-stage">
+        <div class="tv-legend">
+          <div class="tv-legend-row">
+            <span class="tv-leg-title" data-role="leg-title">SPX 500 · 5m</span>
+            <span class="tv-leg-phase idle" data-role="leg-phase">--</span>
+            <span class="tv-leg-ohlc" data-role="leg-ohlc"></span>
+          </div>
+          <div class="tv-legend-row sub" data-role="leg-sub">加载行情中...</div>
+        </div>
+        <div class="chart-canvas" data-role="chart"></div>
+        <div class="history-pill hidden" data-role="history-pill">⏳ 加载更早历史...</div>
+        <div class="chart-nav-pills">
+          <button class="nav-pill-btn hidden" type="button" data-role="reset-btn" title="重置至最新默认比例（双击图表/时间轴 或 Alt+R）">↺ 重置</button>
+          <button class="nav-pill-btn hidden" type="button" data-role="latest-btn" title="跳回最新 K 线（保持当前缩放，快捷键 End）">回到最新 →</button>
+        </div>
+      </div>
+      <div class="aux-axis-wrap" data-role="aux-wrap">
+        <canvas class="aux-axis-canvas" data-role="aux-axis"></canvas>
+      </div>
+    `;
+
+    this.elLegTitle = this.q('leg-title');
+    this.elLegPhase = this.q('leg-phase');
+    this.elLegOhlc = this.q('leg-ohlc');
+    this.elLegSub = this.q('leg-sub');
+    this.elHistoryPill = this.q('history-pill');
+    this.elResetBtn = this.q('reset-btn') as HTMLButtonElement;
+    this.elLatestBtn = this.q('latest-btn') as HTMLButtonElement;
+    this.auxWrap = this.q('aux-wrap');
+    this.auxCanvas = this.q('aux-axis') as HTMLCanvasElement;
+
+    const chartEl = this.q('chart');
+    this.chart = createChart(chartEl, {
+      autoSize: true,
+      layout: {
+        background: { type: ColorType.Solid, color: '#ffffff' },
+        textColor: '#131722',
+        fontSize: 11,
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', 'Segoe UI', sans-serif",
+      },
+      grid: {
+        vertLines: { color: '#f2f4f8' },
+        horzLines: { color: '#f2f4f8' },
+      },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: { color: '#9598a1', style: 2, labelBackgroundColor: '#131722' },
+        horzLine: { color: '#9598a1', style: 2, labelBackgroundColor: '#131722' },
+      },
+      rightPriceScale: {
+        borderColor: '#e0e3eb',
+        scaleMargins: { top: 0.07, bottom: 0.17 },
+      },
+      handleScale: {
+        axisDoubleClickReset: {
+          time: false,
+          price: true,
+        },
+      },
+      timeScale: {
+        borderColor: '#e0e3eb',
+        rightOffset: RIGHT_OFFSET_BARS,
+        timeVisible: true,
+        secondsVisible: false,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
+          formatTickMark(time, tickMarkType, this.timeZone, this.timeframe),
+      },
+      localization: {
+        timeFormatter: (time: Time) =>
+          typeof time === 'number'
+            ? formatEpoch(time * 1000, this.timeZone, this.timeframe)
+            : String(time),
+      },
+    });
+
+    this.candleSeries = this.chart.addSeries(CandlestickSeries, {
+      upColor: '#089981',
+      downColor: '#f23645',
+      borderVisible: false,
+      wickUpColor: '#089981',
+      wickDownColor: '#f23645',
+    });
+
+    this.areaSeries = this.chart.addSeries(AreaSeries, {
+      lineColor: '#2962ff',
+      topColor: 'rgba(41, 98, 255, 0.16)',
+      bottomColor: 'rgba(41, 98, 255, 0.01)',
+      lineWidth: 2,
+      visible: false,
+    });
+
+    this.vwapSeries = this.chart.addSeries(LineSeries, {
+      color: '#eab308',
+      lineWidth: 1,
+      crosshairMarkerBackgroundColor: '#eab308',
+      priceLineVisible: false,
+      lastValueVisible: true,
+      title: 'VWAP',
+      visible: this.vwapVisible,
+    });
+
+    // Volume overlaid directly on the bottom 22% of the main price pane (TradingView official style)
+    this.volumeSeries = this.chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: 'volume',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+    this.chart.priceScale('volume').applyOptions({
+      visible: false,
+      scaleMargins: { top: 0.78, bottom: 0 },
+    });
+
+    this.nonCashPrimitive = new NonCashRegionPrimitive();
+    this.sessionsPrimitive = new SessionsPrimitive();
+    this.heatmapPrimitive = new GexHeatmapPrimitive();
+    this.levelsPrimitive = new LevelsPrimitive();
+
+    this.candleSeries.attachPrimitive(this.nonCashPrimitive);
+    this.candleSeries.attachPrimitive(this.sessionsPrimitive);
+    this.candleSeries.attachPrimitive(this.heatmapPrimitive);
+    this.candleSeries.attachPrimitive(this.levelsPrimitive);
+
+    this.elResetBtn.addEventListener('click', () => {
+      this.resetToDefaultView();
+    });
+
+    this.elLatestBtn.addEventListener('click', () => {
+      this.scrollToLatestKeepZoom();
+    });
+
+    this.chart.timeScale().subscribeVisibleLogicalRangeChange((logicalRange) => {
+      if (!logicalRange || this.displayBars.length === 0) return;
+
+      const barsInfo = this.candleSeries.barsInLogicalRange(logicalRange);
+      if (barsInfo !== null) {
+        if (!this.isProgrammaticScroll) {
+          const atRight = barsInfo.barsAfter <= 2;
+          if (atRight !== this.isAtRightEdge) {
+            this.isAtRightEdge = atRight;
+          }
+          this.syncFloatingResetButtons(logicalRange);
+        }
+
+        if (
+          !isHigherTimeframe(this.timeframe) &&
+          !this.pendingSymbolView &&
+          barsInfo.barsBefore < 25 &&
+          this.hasMoreHistory &&
+          !this.isLoadingHistory &&
+          Date.now() - this.lastLoadAttemptAt > 600
+        ) {
+          this.scheduleLoadMoreHistory();
+        }
+      }
+
+      const crosshairChanged = this.syncCrosshairToVisibleRange();
+      this.updateActiveVisibleDate(logicalRange);
+      if (crosshairChanged) {
+        this.renderLegend();
+      }
+      this.scheduleAuxAxisRender();
+    });
+
+    this.chart.subscribeCrosshairMove((param) => {
+      if (param.point && Number.isFinite(param.point.y)) {
+        this.crosshairX = Number.isFinite(param.point.x) ? param.point.x : null;
+        this.crosshairY = param.point.y;
+        if (this.isDraggingChart) {
+          this.crosshairTimeSec = null;
+          this.hoveredBar = null;
+        } else {
+          this.crosshairTimeSec = typeof param.time === 'number' ? param.time : null;
+          if (this.crosshairTimeSec !== null && this.displayBars.length > 0) {
+            const idx = this.findClosestDisplayBarIndex(this.crosshairTimeSec);
+            const candidate = this.displayBars[idx];
+            this.hoveredBar =
+              candidate && candidate.time === this.crosshairTimeSec ? candidate : null;
+          } else {
+            this.hoveredBar = null;
+          }
+        }
+      } else {
+        this.crosshairX = null;
+        this.crosshairY = null;
+        this.crosshairTimeSec = null;
+        this.hoveredBar = null;
+      }
+      this.renderLegend();
+      this.syncHeatmapHoverOnly();
+      this.scheduleAuxAxisRender();
+    });
+
+    const syncInteraction = () => {
+      this.syncFloatingResetButtons();
+      this.scheduleAuxAxisRender();
+    };
+    chartEl.addEventListener(
+      'wheel',
+      () => {
+        this.pendingSymbolView = null;
+        syncInteraction();
+      },
+      { passive: true },
+    );
+    chartEl.addEventListener(
+      'pointerdown',
+      () => {
+        this.isDraggingChart = true;
+        this.pendingSymbolView = null;
+        if (this.crosshairTimeSec !== null || this.hoveredBar !== null) {
+          this.crosshairTimeSec = null;
+          this.hoveredBar = null;
+          this.renderLegend();
+        }
+        this.scheduleAuxAxisRender();
+      },
+      { passive: true },
+    );
+    chartEl.addEventListener('pointermove', () => this.scheduleAuxAxisRender(), { passive: true });
+    chartEl.addEventListener('pointerup', syncInteraction, { passive: true });
+    this.pointerUpHandler = () => {
+      if (!this.isDraggingChart) return;
+      this.isDraggingChart = false;
+      this.syncCrosshairToVisibleRange();
+      this.renderLegend();
+      this.scheduleAuxAxisRender();
+    };
+    window.addEventListener('pointerup', this.pointerUpHandler, { passive: true });
+    window.addEventListener('pointercancel', this.pointerUpHandler, { passive: true });
+
+    // Industry-standard TradingView / Futu double-click reset:
+    // - Double-click right price scale -> reset Y-axis autoScale only (keep X zoom/scroll)
+    // - Double-click main plot area OR bottom time axis -> reset BOTH X scale (ideal default span at latest bar) & Y autoScale
+    const handleCanvasDoubleAction = (clientX: number) => {
+      const rect = chartEl.getBoundingClientRect();
+      const priceScaleW = Math.max(52, this.chart.priceScale('right').width() || 60);
+      const localX = clientX - rect.left;
+      if (localX >= rect.width - priceScaleW) {
+        this.resetPriceAutoScale();
+      } else {
+        this.resetToDefaultView();
+      }
+    };
+
+    chartEl.addEventListener('dblclick', (ev) => {
+      handleCanvasDoubleAction(ev.clientX);
+    });
+
+    // Mobile touch double-tap support (iOS/Android browsers often suppress native dblclick on canvas)
+    let lastTapAt = 0;
+    let lastTapX = 0;
+    let lastTapY = 0;
+    chartEl.addEventListener(
+      'touchend',
+      (ev) => {
+        if (ev.touches.length > 0 || ev.changedTouches.length !== 1) {
+          lastTapAt = 0;
+          return;
+        }
+        const touch = ev.changedTouches[0]!;
+        const now = Date.now();
+        const dist = Math.hypot(touch.clientX - lastTapX, touch.clientY - lastTapY);
+        if (now - lastTapAt < 300 && dist < 26) {
+          lastTapAt = 0;
+          handleCanvasDoubleAction(touch.clientX);
+        } else {
+          lastTapAt = now;
+          lastTapX = touch.clientX;
+          lastTapY = touch.clientY;
+        }
+      },
+      { passive: true },
+    );
+
+    // Double-clicking auxiliary price axes (ES / SPY) also resets Y auto-scale just like TradingView
+    this.auxWrap.addEventListener('dblclick', () => {
+      this.resetPriceAutoScale();
+    });
+
+    // Official TradingView keyboard shortcuts: Alt+R (Reset Chart View), End (Jump to Latest)
+    this.keyDownHandler = (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 'r') {
+        ev.preventDefault();
+        this.resetToDefaultView();
+      } else if (!ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key === 'End') {
+        ev.preventDefault();
+        this.scrollToLatestKeepZoom();
+      }
+    };
+    window.addEventListener('keydown', this.keyDownHandler);
+
+    this.resizeObserver = new ResizeObserver(() => {
+      this.syncAuxWrapWidth();
+      this.scheduleAuxAxisRender();
+    });
+    this.resizeObserver.observe(this.root);
+  }
+
+  private q(role: string): HTMLElement {
+    const el = this.root.querySelector<HTMLElement>(`[data-role="${role}"]`);
+    if (!el) throw new Error(`Missing role ${role}`);
+    return el;
+  }
+
+  onVisibleDateChange(handler: (date: string | null) => void): void {
+    this.visibleDateHandler = handler;
+  }
+
+  onMappingsUpdated(handler: () => void): void {
+    this.mappingsUpdatedHandler = handler;
+  }
+
+  onYehangsheQuota(handler: (quota: YehangsheQuotaInfo) => void): void {
+    this.yehangsheQuotaHandler = handler;
+  }
+
+  setYehangsheApiKey(apiKey: string): void {
+    this.yehangsheApiKey = apiKey.trim();
+  }
+
+  setDataProvider(provider: DataProvider): void {
+    if (this.dataProvider === provider) return;
+    if (
+      isHigherTimeframe(this.timeframe) &&
+      !this.pendingSymbolView &&
+      this.hasFittedOnce &&
+      this.displayBars.length > 0
+    ) {
+      this.pendingSymbolView = captureTimeViewport(
+        this.displayBars,
+        this.chart.timeScale().getVisibleLogicalRange(),
+        this.isAtRightEdge,
+        this.timeframe,
+      );
+    }
+    this.dataProvider = provider;
+    this.hasMoreHistory = true;
+    this.dailyLoadedForSymbol = null;
+    this.syncAuxWrapWidth();
+    this.syncSeriesVisibilityForVolumeMode();
+    this.renderLegend();
+    this.scheduleAuxAxisRender();
+  }
+
+  private getEffectiveVolumeMode(): VolumeSourceMode {
+    const isIdx = this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US..NDX';
+    if (!isIdx) return 'self';
+    if (this.dataProvider === 'yehangshe') {
+      return this.volumeSource === 'etf' ? 'etf' : 'none';
+    }
+    return this.volumeSource === 'future' || this.volumeSource === 'etf' ? this.volumeSource : 'self';
+  }
+
+  private getVolumeLabel(mode: VolumeSourceMode): string | null {
+    if (mode === 'none') return null;
+    const { labels } = getAxisRotation(this.activeSymbol, this.dataProvider);
+    if (mode === 'future') return `Vol(${labels.future})`;
+    if (mode === 'etf') return `Vol(${labels.etf})`;
+    return 'Vol';
+  }
+
+  private getVwapLabel(mode: VolumeSourceMode): string {
+    const { labels } = getAxisRotation(this.activeSymbol, this.dataProvider);
+    if (mode === 'future') return `VWAP(${labels.future})`;
+    if (mode === 'etf') return `VWAP(${labels.etf})`;
+    return 'VWAP';
+  }
+
+  private formatBarProvenanceBadge(bar: CandleBar): string {
+    if (isHigherTimeframe(this.timeframe) || (!bar.synthetic && !bar.mixedSynthSource)) {
+      return '<span class="tv-leg-src real">真实</span>';
+    }
+    const { labels } = getAxisRotation(this.activeSymbol, this.dataProvider);
+    const resolveFrom = (src: CandleBar['source'] | CandleBar['mixedSynthSource']): string => {
+      if (src === 'spx-synth') return labels.index;
+      if (src === 'es-synth') return labels.future;
+      if (src === 'spy-synth') return labels.etf;
+      return labels.etf;
+    };
+    if (bar.synthetic) {
+      return `<span class="tv-leg-src synth">拟合 from ${resolveFrom(bar.source)}</span>`;
+    }
+    return `<span class="tv-leg-src mixed">真实+拟合 from ${resolveFrom(bar.mixedSynthSource)}</span>`;
+  }
+
+  private syncSeriesVisibilityForVolumeMode(): void {
+    const mode = this.getEffectiveVolumeMode();
+    const hasVol = mode !== 'none';
+    this.volumeSeries.applyOptions({ visible: hasVol });
+    const showVwap = this.vwapVisible && hasVol;
+    const showLast = showVwap && this.lastBarHasVwap;
+    this.vwapSeries.applyOptions({
+      visible: showVwap,
+      lastValueVisible: showLast,
+      title: showLast ? 'VWAP' : '',
+    });
+  }
+
+  setAuxAxisVisible(visible: boolean): void {
+    if (this.auxAxisVisible === visible) return;
+    this.auxAxisVisible = visible;
+    this.syncAuxWrapWidth();
+    this.scheduleAuxAxisRender();
+  }
+
+  setVolumeSource(mode: VolumeSourceMode): void {
+    if (this.volumeSource === mode) {
+      this.syncSeriesVisibilityForVolumeMode();
+      return;
+    }
+    this.volumeSource = mode;
+    this.syncSeriesVisibilityForVolumeMode();
+    if (this.displayBars.length > 0 || this.bars1mCache.length > 0 || this.barsDailyCache.length > 0) {
+      this.rebuildDisplaySeries();
+    }
+    this.renderLegend();
+    this.scheduleAuxAxisRender();
+  }
+
+  private getProviderHeaders(): Record<string, string> {
+    if (this.dataProvider === 'yehangshe' && this.yehangsheApiKey) {
+      return { 'X-Yehangshe-Api-Key': this.yehangsheApiKey };
+    }
+    return {};
+  }
+
+  private getAuxColWidths(): { col1: number; col2: number } {
+    const vw = this.root.clientWidth || window.innerWidth;
+    if (vw <= 680) return { col1: 52, col2: 50 };
+    if (vw <= 900) return { col1: 58, col2: 54 };
+    return { col1: AUX_COL1_WIDTH, col2: AUX_COL2_WIDTH };
+  }
+
+  private syncAuxWrapWidth(): void {
+    const { auxRoles } = getAxisRotation(this.activeSymbol, this.dataProvider);
+    const { col1, col2 } = this.getAuxColWidths();
+    const width = !this.auxAxisVisible
+      ? 0
+      : auxRoles.length === 2
+        ? col1 + col2
+        : auxRoles.length === 1
+          ? col1
+          : 0;
+    this.auxWrap.style.width = `${width}px`;
+    this.auxWrap.style.flexBasis = `${width}px`;
+    this.auxWrap.style.display = width > 0 ? '' : 'none';
+  }
+
+  getVisibleDate(): string | null {
+    return this.activeVisibleDate;
+  }
+
+  resolveMappingForDate(date: string | null): { basis: number | null; ratio: number | null; source: string } {
+    if (!date) {
+      return {
+        basis: this.latestLive?.liveBasis ?? null,
+        ratio: this.latestLive?.liveRatio ?? null,
+        source: '实时',
+      };
+    }
+
+    const sortedDates = Object.keys(this.dailyMappings).sort();
+    const findLatestOnOrBefore = (
+      field: 'basis' | 'ratio',
+    ): { date: string; val: number; src: DailyMapping['basisSource'] } | null => {
+      for (let i = sortedDates.length - 1; i >= 0; i--) {
+        const d = sortedDates[i]!;
+        if (d > date) continue;
+        const m = this.dailyMappings[d]!;
+        const v = field === 'basis' ? m.basis : m.ratio;
+        if (v !== null) {
+          return {
+            date: d,
+            val: v,
+            src: field === 'basis' ? m.basisSource : m.ratioSource,
+          };
+        }
+      }
+      return null;
+    };
+
+    const direct = this.dailyMappings[date];
+    const basisHit =
+      direct && direct.basis !== null
+        ? { date, val: direct.basis, src: direct.basisSource }
+        : findLatestOnOrBefore('basis');
+    const ratioHit =
+      direct && direct.ratio !== null
+        ? { date, val: direct.ratio, src: direct.ratioSource }
+        : findLatestOnOrBefore('ratio');
+
+    const primaryHit = basisHit ?? ratioHit;
+    let source = '无基差';
+    if (primaryHit) {
+      if (primaryHit.date === date) {
+        source =
+          primaryHit.src === 'live-aligned'
+            ? `${date} 对齐`
+            : primaryHit.src === 'daily-close'
+              ? `${date} 收盘`
+              : `${date} 结转`;
+      } else {
+        source = `沿用 ${primaryHit.date}`;
+      }
+    }
+
+    return {
+      basis: basisHit?.val ?? null,
+      ratio: ratioHit?.val ?? null,
+      source,
+    };
+  }
+
+  getActiveSymbol(): TrackedSymbol {
+    return this.activeSymbol;
+  }
+
+  setActiveSymbol(symbol: TrackedSymbol): void {
+    if (this.activeSymbol === symbol) return;
+    if (!this.pendingSymbolView && this.hasFittedOnce && this.displayBars.length > 0) {
+      this.pendingSymbolView = captureTimeViewport(
+        this.displayBars,
+        this.chart.timeScale().getVisibleLogicalRange(),
+        this.isAtRightEdge,
+        this.timeframe,
+      );
+    }
+    this.symbolSwitchSeq++;
+    this.historyLoadReqId++;
+    this.dailyLoadReqId++;
+    if (this.loadDebounceTimer !== null) {
+      window.clearTimeout(this.loadDebounceTimer);
+      this.loadDebounceTimer = null;
+    }
+    this.isLoadingHistory = false;
+    this.isLoadingDaily = false;
+    this.elHistoryPill.classList.add('hidden');
+
+    this.activeSymbol = symbol;
+    this.bars1mCache = [];
+    this.barsDailyCache = [];
+    this.dailyLoadedForSymbol = null;
+    this.displayBars = [];
+    this.vwapByDisplayTime.clear();
+    this.dailyMappings = {};
+    this.latestLive = null;
+    this.latestVwapSpx = null;
+    this.hoveredBar = null;
+    this.crosshairX = null;
+    this.crosshairY = null;
+    this.crosshairTimeSec = null;
+    this.isDraggingChart = false;
+    this.hasFittedOnce = false;
+    this.isAtRightEdge = true;
+    this.hasMoreHistory = true;
+    this.activeVisibleDate = null;
+    this.levelSegmentsSignature = '';
+    this.candleSeries.setData([]);
+    this.areaSeries.setData([]);
+    this.vwapSeries.setData([]);
+    this.clearHeatmapPrimitive();
+    this.volumeSeries.setData([]);
+    this.levelsPrimitive.setSegments([]);
+    this.sessionsPrimitive.setSessions([]);
+    this.nonCashPrimitive.setSpans([]);
+    this.chart.priceScale('right').applyOptions({ autoScale: true });
+    this.chart.priceScale('volume').applyOptions({ autoScale: true });
+    this.elResetBtn.classList.add('hidden');
+    this.elLatestBtn.classList.add('hidden');
+    this.syncAuxWrapWidth();
+    this.syncSeriesVisibilityForVolumeMode();
+    this.renderLegend();
+    this.scheduleAuxAxisRender();
+    if (isHigherTimeframe(this.timeframe)) {
+      void this.loadDailyBarsForActiveSymbol();
+    }
+  }
+
+  private getRightOffsetBars(): number {
+    const w = this.root.clientWidth || window.innerWidth;
+    return w <= 680 ? 8 : RIGHT_OFFSET_BARS;
+  }
+
+  private getDefaultSpanForTimeframe(tf: TimeframeKey, total: number): number {
+    const chartEl = this.root.querySelector<HTMLElement>('[data-role="chart"]');
+    const plotW = Math.max(240, (chartEl?.clientWidth || window.innerWidth) - 64);
+    const idealBarPx = plotW <= 420 ? 6.5 : 8.2;
+    const maxComfortBars = Math.max(40, Math.min(165, Math.round(plotW / idealBarPx)));
+    const rightPad = this.getRightOffsetBars();
+    if (tf === '1Y') return Math.min(total + rightPad, Math.max(total + 4, 24));
+    if (tf === '1M' || tf === '1W') return Math.min(total + rightPad, Math.min(120, maxComfortBars));
+    if (tf === '1D') return Math.min(total + rightPad, Math.min(150, maxComfortBars));
+    return Math.min(total + rightPad, maxComfortBars);
+  }
+
+  private applySavedTimeViewport(saved: SavedTimeViewport): boolean {
+    if (this.displayBars.length === 0) return false;
+    this.lastDefaultSpan = this.getDefaultSpanForTimeframe(this.timeframe, this.displayBars.length);
+    const resolved = resolveTimeViewportRange(
+      this.displayBars,
+      saved,
+      this.timeframe,
+      this.getRightOffsetBars(),
+    );
+    if (!resolved) return false;
+    this.isAtRightEdge = resolved.isAtRightEdge;
+    this.runProgrammaticScroll(() => {
+      this.chart.timeScale().setVisibleLogicalRange({
+        from: resolved.from,
+        to: resolved.to,
+      });
+    });
+    this.syncFloatingResetButtons({ from: resolved.from, to: resolved.to });
+    this.updateActiveVisibleDate({ from: resolved.from, to: resolved.to });
+    return true;
+  }
+
+  resetPriceAutoScale(): void {
+    this.chart.priceScale('right').applyOptions({ autoScale: true });
+    this.chart.priceScale('volume').applyOptions({ autoScale: true });
+    this.syncFloatingResetButtons();
+    this.scheduleAuxAxisRender();
+  }
+
+  scrollToLatestKeepZoom(): void {
+    this.pendingSymbolView = null;
+    this.isAtRightEdge = true;
+    this.chart.priceScale('right').applyOptions({ autoScale: true });
+    this.runProgrammaticScroll(() => {
+      this.chart.timeScale().scrollToRealTime();
+    });
+    this.syncFloatingResetButtons();
+    this.updateActiveVisibleDate();
+    this.scheduleAuxAxisRender();
+  }
+
+  resetToDefaultView(): void {
+    this.pendingSymbolView = null;
+    if (this.displayBars.length === 0) return;
+    const rightPad = this.getRightOffsetBars();
+    this.isAtRightEdge = true;
+    this.chart.applyOptions({
+      timeScale: { rightOffset: rightPad },
+      rightPriceScale: { autoScale: true },
+    });
+    this.chart.priceScale('right').applyOptions({ autoScale: true });
+    this.chart.priceScale('volume').applyOptions({ autoScale: true });
+    this.scrollToInitialRange();
+    this.elResetBtn.classList.add('hidden');
+    this.elLatestBtn.classList.add('hidden');
+    this.updateActiveVisibleDate();
+    this.scheduleAuxAxisRender();
+  }
+
+  private syncFloatingResetButtons(logicalRange?: { from: number; to: number } | null): void {
+    const total = this.displayBars.length;
+    if (total === 0) {
+      this.elResetBtn.classList.add('hidden');
+      this.elLatestBtn.classList.add('hidden');
+      return;
+    }
+    const range = logicalRange ?? this.chart.timeScale().getVisibleLogicalRange();
+    if (!range) return;
+    const defaultSpan = this.lastDefaultSpan > 0
+      ? this.lastDefaultSpan
+      : this.getDefaultSpanForTimeframe(this.timeframe, total);
+    const currentSpan = Math.max(1, range.to - range.from);
+    const zoomedOffDefault = Math.abs(currentSpan - defaultSpan) / Math.max(1, defaultSpan) > 0.22;
+    const yManual = !this.chart.priceScale('right').options().autoScale;
+    const pannedAway = !this.isAtRightEdge;
+
+    this.elLatestBtn.classList.toggle('hidden', !pannedAway);
+    this.elResetBtn.classList.toggle('hidden', !(pannedAway || zoomedOffDefault || yManual));
+  }
+
+  private async loadDailyBarsForActiveSymbol(): Promise<void> {
+    const reqSymbol = this.activeSymbol;
+    if (this.isLoadingDaily) return;
+    const reqId = ++this.dailyLoadReqId;
+    this.isLoadingDaily = true;
+    const pillTimer = window.setTimeout(() => {
+      this.elHistoryPill.textContent = `⏳ 加载 ${SYMBOL_LABELS[reqSymbol].short} 多年日线数据...`;
+      this.elHistoryPill.classList.remove('hidden');
+    }, 220);
+
+    try {
+      const res = await fetch(
+        `/api/daily?symbol=${encodeURIComponent(reqSymbol)}&provider=${encodeURIComponent(this.dataProvider)}`,
+        { headers: this.getProviderHeaders() },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as DailyHistoryResponse;
+      if (data.yehangsheQuota) {
+        this.yehangsheQuotaHandler?.(data.yehangsheQuota);
+      }
+      if (this.dailyLoadReqId !== reqId || this.activeSymbol !== reqSymbol) return;
+      this.barsDailyCache = data.bars;
+      this.dailyLoadedForSymbol = reqSymbol;
+      this.dailyMappings = { ...this.dailyMappings, ...data.dailyMappings };
+
+      if (isHigherTimeframe(this.timeframe)) {
+        this.rebuildDisplaySeries();
+        if (this.pendingSymbolView && this.displayBars.length > 0) {
+          this.applySavedTimeViewport(this.pendingSymbolView);
+          this.pendingSymbolView = null;
+        } else {
+          this.isAtRightEdge = true;
+          this.scrollToInitialRange();
+        }
+        this.hasFittedOnce = true;
+        this.renderLegend();
+        this.mappingsUpdatedHandler?.();
+        this.scheduleAuxAxisRender();
+      }
+    } catch (err) {
+      console.warn('[daily]', err);
+    } finally {
+      window.clearTimeout(pillTimer);
+      if (this.dailyLoadReqId === reqId) {
+        this.isLoadingDaily = false;
+        this.elHistoryPill.classList.add('hidden');
+      }
+    }
+  }
+
+  setTimeframe(tf: TimeframeKey): void {
+    if (this.timeframe === tf) return;
+    this.pendingSymbolView = null;
+    const prevHigher = isHigherTimeframe(this.timeframe);
+    const nextHigher = isHigherTimeframe(tf);
+    const prevRange = this.hasFittedOnce
+      ? this.chart.timeScale().getVisibleLogicalRange()
+      : null;
+    const wasAtRight = this.isAtRightEdge;
+    let anchorTime: number | null = null;
+    let prevTimeSpanSec = 0;
+
+    if (prevRange && this.displayBars.length > 0) {
+      const lastIdx = this.displayBars.length - 1;
+      const fromIdx = Math.max(0, Math.min(lastIdx, Math.round(prevRange.from)));
+      const toIdx = Math.max(0, Math.min(lastIdx, Math.round(prevRange.to)));
+      const midIdx = Math.max(0, Math.min(lastIdx, Math.round((prevRange.from + prevRange.to) / 2)));
+      anchorTime = this.displayBars[midIdx]?.time ?? null;
+      prevTimeSpanSec = Math.max(
+        TIMEFRAME_SECONDS[tf] * 25,
+        (this.displayBars[toIdx]!.time - this.displayBars[fromIdx]!.time) ||
+          TIMEFRAME_SECONDS[this.timeframe] * 120,
+      );
+    }
+
+    this.timeframe = tf;
+    this.chart.applyOptions({
+      timeScale: {
+        timeVisible: !nextHigher,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
+          formatTickMark(time, tickMarkType, this.timeZone, this.timeframe),
+      },
+      localization: {
+        timeFormatter: (time: Time) =>
+          typeof time === 'number'
+            ? formatEpoch(time * 1000, this.timeZone, this.timeframe)
+            : String(time),
+      },
+    });
+
+    if (nextHigher && this.dailyLoadedForSymbol !== this.activeSymbol) {
+      this.renderLegend();
+      void this.loadDailyBarsForActiveSymbol();
+      return;
+    }
+
+    this.rebuildDisplaySeries();
+
+    if (this.displayBars.length > 0) {
+      if (nextHigher !== prevHigher || nextHigher) {
+        const span = this.getDefaultSpanForTimeframe(tf, this.displayBars.length);
+        if (wasAtRight || anchorTime === null || nextHigher !== prevHigher) {
+          const targetTo = this.displayBars.length - 1 + RIGHT_OFFSET_BARS;
+          this.isAtRightEdge = true;
+          this.elLatestBtn.classList.add('hidden');
+          this.runProgrammaticScroll(() => {
+            this.chart.timeScale().setVisibleLogicalRange({
+              from: targetTo - span,
+              to: targetTo,
+            });
+          });
+        } else {
+          const idx = this.findClosestDisplayBarIndex(anchorTime);
+          this.runProgrammaticScroll(() => {
+            this.chart.timeScale().setVisibleLogicalRange({
+              from: idx - span / 2,
+              to: idx + span / 2,
+            });
+          });
+        }
+      } else {
+        const targetSpanBars = Math.max(
+          35,
+          Math.min(
+            this.displayBars.length + RIGHT_OFFSET_BARS,
+            Math.round(prevTimeSpanSec / TIMEFRAME_SECONDS[tf]) || 130,
+          ),
+        );
+        if (wasAtRight || anchorTime === null) {
+          const targetTo = this.displayBars.length - 1 + RIGHT_OFFSET_BARS;
+          this.runProgrammaticScroll(() => {
+            this.chart.timeScale().setVisibleLogicalRange({
+              from: targetTo - targetSpanBars,
+              to: targetTo,
+            });
+          });
+        } else {
+          const idx = this.findClosestDisplayBarIndex(anchorTime);
+          this.runProgrammaticScroll(() => {
+            this.chart.timeScale().setVisibleLogicalRange({
+              from: idx - targetSpanBars / 2,
+              to: idx + targetSpanBars / 2,
+            });
+          });
+        }
+      }
+      this.hasFittedOnce = true;
+    }
+    this.renderLegend();
+    this.scheduleAuxAxisRender();
+  }
+
+  setChartMode(mode: ChartMode): void {
+    this.chartMode = mode;
+    this.candleSeries.applyOptions({ visible: mode === 'candlestick' });
+    this.areaSeries.applyOptions({ visible: mode === 'area' });
+    this.scheduleAuxAxisRender();
+  }
+
+  setSessionFilter(mode: SessionFilterMode): void {
+    if (this.sessionFilter === mode) return;
+    this.pendingSymbolView = null;
+    this.sessionFilter = mode;
+    this.refilterAndPreserveView();
+  }
+
+  setDataFilter(mode: DataFilterMode): void {
+    if (this.dataFilter === mode) return;
+    this.pendingSymbolView = null;
+    this.dataFilter = mode;
+    this.refilterAndPreserveView();
+  }
+
+  private getFiltered1mBars(): CandleBar[] {
+    let list = this.bars1mCache;
+    if (this.dataFilter === 'real-only') {
+      list = list.filter((b) => !b.synthetic);
+    }
+    if (this.sessionFilter === 'rth') {
+      list = list.filter((b) => isRegularTradingHourBar(b.time));
+    }
+    return list;
+  }
+
+  private refilterAndPreserveView(): void {
+    const wasAtRight = this.isAtRightEdge;
+    const prevRange = this.hasFittedOnce
+      ? this.chart.timeScale().getVisibleLogicalRange()
+      : null;
+    let anchorTime: number | null = null;
+    const prevSpan = prevRange ? Math.max(30, prevRange.to - prevRange.from) : 140;
+
+    if (prevRange && this.displayBars.length > 0) {
+      const lastIdx = this.displayBars.length - 1;
+      const midIdx = Math.max(0, Math.min(lastIdx, Math.round((prevRange.from + prevRange.to) / 2)));
+      anchorTime = this.displayBars[midIdx]?.time ?? null;
+    }
+
+    this.rebuildDisplaySeries();
+
+    if (this.displayBars.length > 0) {
+      const span = Math.min(this.displayBars.length + RIGHT_OFFSET_BARS, prevSpan);
+      if (wasAtRight || anchorTime === null) {
+        const targetTo = this.displayBars.length - 1 + RIGHT_OFFSET_BARS;
+        this.runProgrammaticScroll(() => {
+          this.chart.timeScale().setVisibleLogicalRange({
+            from: targetTo - span,
+            to: targetTo,
+          });
+        });
+      } else {
+        const idx = this.findClosestDisplayBarIndex(anchorTime);
+        this.runProgrammaticScroll(() => {
+          this.chart.timeScale().setVisibleLogicalRange({
+            from: idx - span / 2,
+            to: idx + span / 2,
+          });
+        });
+      }
+    }
+    this.renderLegend();
+    this.scheduleAuxAxisRender();
+  }
+
+  setVwapVisible(visible: boolean): void {
+    this.vwapVisible = visible;
+    this.syncSeriesVisibilityForVolumeMode();
+    this.renderLegend();
+    this.scheduleAuxAxisRender();
+  }
+
+  setSessionsVisible(visible: boolean): void {
+    this.sessionsVisible = visible;
+    this.sessionsPrimitive.setVisible(visible);
+  }
+
+  setNonCashVisible(visible: boolean): void {
+    this.nonCashVisible = visible;
+    this.nonCashPrimitive.setVisible(visible);
+  }
+
+  setTimezone(tz: TimezoneId): void {
+    this.timeZone = tz;
+    this.chart.applyOptions({
+      timeScale: {
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
+          formatTickMark(time, tickMarkType, this.timeZone, this.timeframe),
+      },
+      localization: {
+        timeFormatter: (time: Time) =>
+          typeof time === 'number'
+            ? formatEpoch(time * 1000, this.timeZone, this.timeframe)
+            : String(time),
+      },
+    });
+  }
+
+  setDailyLevels(
+    levelsByDate: Map<string, KeyLevel[]>,
+    visible: boolean,
+    includeMultiAssetText = false,
+  ): void {
+    this.levelsByDate = levelsByDate;
+    this.levelsVisible = visible;
+    this.levelsMultiAssetText = includeMultiAssetText;
+    if (visible) {
+      this.levelSegmentsSignature = '';
+    }
+    this.recomputeDayLevelSegments();
+  }
+
+  setHeatmapConfig(opts: Partial<HeatmapOverlayOptions>): void {
+    const next = { ...this.heatmapOpts, ...opts };
+    const needRefetch =
+      next.enabled !== this.heatmapOpts.enabled || next.dte !== this.heatmapOpts.dte;
+    this.heatmapOpts = next;
+    if (!next.enabled) {
+      this.clearHeatmapPrimitive();
+      this.renderLegend();
+      return;
+    }
+    if (needRefetch) {
+      this.scheduleHeatmapRefresh(true);
+    } else {
+      this.renderHeatmapFromCacheOrFetch();
+    }
+  }
+
+  ingestLiveHeatmapBuckets(ticker: HeatmapTicker, incoming: readonly HeatmapBucketRecord[]): void {
+    if (incoming.length === 0) return;
+    // Update all cached entries for this ticker
+    for (const [key, entry] of this.heatmapCache.entries()) {
+      if (!key.startsWith(`${ticker}|`)) continue;
+      const dteKey = key.split('|')[2] ?? '0';
+      const byUnique = new Map<string, HeatmapBucketRecord>();
+      for (const b of entry.buckets) {
+        byUnique.set(`${b.intervalSec}|${b.timeSec}|${b.expiration}`, b);
+      }
+      for (const b of incoming) {
+        if (dteKey === '0' && b.dteTd !== 0) continue;
+        if (dteKey === '1' && b.dteTd !== 1) continue;
+        if (dteKey === '2' && b.dteTd !== 2) continue;
+        if (dteKey === '012' && (b.dteTd < 0 || b.dteTd > 2)) continue;
+        byUnique.set(`${b.intervalSec}|${b.timeSec}|${b.expiration}`, b);
+        if (b.timeSec < entry.fromSec) entry.fromSec = b.timeSec;
+        if (b.timeSec > entry.toSec) entry.toSec = b.timeSec;
+      }
+      entry.buckets = Array.from(byUnique.values()).sort((a, b) => a.timeSec - b.timeSec);
+    }
+    if (this.heatmapOpts.enabled && symbolToHeatmapTicker(this.activeSymbol) === ticker) {
+      this.renderHeatmapFromCacheOrFetch();
+    }
+  }
+
+  invalidateHeatmapCache(): void {
+    this.heatmapCache.clear();
+    if (this.heatmapOpts.enabled) {
+      this.scheduleHeatmapRefresh(true);
+    }
+  }
+
+  private clearHeatmapPrimitive(): void {
+    this.renderedHeatmapBuckets = [];
+    this.heatmapPrimitive.setData({
+      visible: false,
+      showCallouts: false,
+      buckets: [],
+      candleTimesSec: [],
+      timeframeSec: 300,
+      strikeStep: 5,
+      opacity: this.heatmapOpts.opacity,
+      dayP50AbsGex: 1,
+      dayP90AbsGex: 1,
+      autoscaleRange: null,
+      hoveredBucketTimeSec: null,
+    });
+  }
+
+  private getHeatmapStrikeStep(ticker: HeatmapTicker): number {
+    return ticker === 'SPX' ? 5 : 1;
+  }
+
+  private getHoveredHeatmapBucketSec(): number | null {
+    if (this.renderedHeatmapBuckets.length === 0) return null;
+    const bar = this.hoveredBar ?? this.displayBars[this.displayBars.length - 1] ?? null;
+    const targetSec = bar?.time ?? null;
+    if (targetSec === null) return null;
+    const dur = Math.max(60, this.heatmapActiveBucketDurSec);
+    const cand = Math.floor(targetSec / dur) * dur;
+    for (let i = this.renderedHeatmapBuckets.length - 1; i >= 0; i--) {
+      if (this.renderedHeatmapBuckets[i]!.timeSec <= cand) {
+        return this.renderedHeatmapBuckets[i]!.timeSec;
+      }
+    }
+    return this.renderedHeatmapBuckets[0]!.timeSec;
+  }
+
+  private syncHeatmapHoverOnly(): void {
+    if (!this.heatmapOpts.enabled || this.renderedHeatmapBuckets.length === 0) return;
+    this.heatmapPrimitive.setHoveredBucket(this.getHoveredHeatmapBucketSec());
+  }
+
+  private scheduleHeatmapRefresh(immediate = false): void {
+    if (this.heatmapFetchTimer !== null) {
+      window.clearTimeout(this.heatmapFetchTimer);
+      this.heatmapFetchTimer = null;
+    }
+    if (!this.heatmapOpts.enabled || isHigherTimeframe(this.timeframe) || this.displayBars.length === 0) {
+      this.clearHeatmapPrimitive();
+      return;
+    }
+    if (!symbolToHeatmapTicker(this.activeSymbol)) {
+      this.clearHeatmapPrimitive();
+      return;
+    }
+    if (immediate) {
+      this.renderHeatmapFromCacheOrFetch();
+      return;
+    }
+    this.heatmapFetchTimer = window.setTimeout(() => {
+      this.heatmapFetchTimer = null;
+      this.renderHeatmapFromCacheOrFetch();
+    }, 90);
+  }
+
+  private renderHeatmapFromCacheOrFetch(): void {
+    const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
+    if (!this.heatmapOpts.enabled || !hmTicker || isHigherTimeframe(this.timeframe) || this.displayBars.length === 0) {
+      this.clearHeatmapPrimitive();
+      this.renderLegend();
+      return;
+    }
+    const preferInterval: HeatmapIntervalSec = this.timeframe === '1m' ? 60 : 300;
+    const cacheKey = `${hmTicker}|${preferInterval}|${this.heatmapOpts.dte}`;
+    const minT = this.displayBars[0]!.time - 86400;
+    const maxT = this.displayBars[this.displayBars.length - 1]!.time + 3600;
+
+    const cached = this.heatmapCache.get(cacheKey);
+    if (cached && cached.fromSec <= minT && cached.toSec >= maxT - 3600) {
+      this.applyHeatmapBucketsToPrimitive(hmTicker, cached.buckets);
+      return;
+    }
+
+    const reqId = ++this.heatmapReqSeq;
+    const reqSym = this.activeSymbol;
+    const reqDte = this.heatmapOpts.dte;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/heatmap/range?ticker=${encodeURIComponent(hmTicker)}&fromSec=${minT}&toSec=${maxT}&dte=${encodeURIComponent(reqDte)}&preferInterval=${preferInterval}`,
+        );
+        if (!res.ok) return;
+        const payload = (await res.json()) as HeatmapRangeResponse;
+        if (
+          this.heatmapReqSeq !== reqId ||
+          this.activeSymbol !== reqSym ||
+          !this.heatmapOpts.enabled ||
+          this.heatmapOpts.dte !== reqDte
+        ) {
+          return;
+        }
+        this.heatmapCache.set(cacheKey, {
+          fromSec: minT,
+          toSec: maxT,
+          buckets: payload.buckets,
+        });
+        this.applyHeatmapBucketsToPrimitive(hmTicker, payload.buckets);
+      } catch (err) {
+        console.warn('[heatmap:range]', err);
+      }
+    })();
+  }
+
+  private applyHeatmapBucketsToPrimitive(
+    hmTicker: HeatmapTicker,
+    rawRecords: readonly HeatmapBucketRecord[],
+  ): void {
+    if (!this.heatmapOpts.enabled || isHigherTimeframe(this.timeframe) || this.displayBars.length === 0) {
+      this.clearHeatmapPrimitive();
+      return;
+    }
+
+    const tfSec = TIMEFRAME_SECONDS[this.timeframe] ?? 300;
+    const firstRecordInterval = rawRecords[0]?.intervalSec ?? 300;
+    const targetDurSec = Math.max(firstRecordInterval, tfSec > 300 ? tfSec : firstRecordInterval);
+    this.heatmapActiveBucketDurSec = targetDurSec;
+
+    // Group raw expiration rows into target time buckets (takes latest snapshot per candle bucket if aggregated to 10m/15m/1h)
+    const byTargetTime = new Map<
+      number,
+      { spotUsd: number | null; sessionDate: string; latestRawTime: number; strikes: Map<number, number> }
+    >();
+
+    for (const rec of rawRecords) {
+      const targetTime = targetDurSec > rec.intervalSec ? Math.floor(rec.timeSec / targetDurSec) * targetDurSec : rec.timeSec;
+      let grp = byTargetTime.get(targetTime);
+      if (!grp) {
+        grp = {
+          spotUsd: rec.spotUsd,
+          sessionDate: rec.sessionDate,
+          latestRawTime: rec.timeSec,
+          strikes: new Map<number, number>(),
+        };
+        byTargetTime.set(targetTime, grp);
+      } else if (targetDurSec > rec.intervalSec && rec.timeSec > grp.latestRawTime) {
+        // Newer 5m snapshot replaces older 5m snapshot inside the same 10m/15m/1h candle
+        grp.latestRawTime = rec.timeSec;
+        grp.spotUsd = rec.spotUsd ?? grp.spotUsd;
+        grp.strikes.clear();
+      }
+      for (const c of rec.cells) {
+        grp.strikes.set(c.strike, (grp.strikes.get(c.strike) ?? 0) + c.gex);
+      }
+    }
+
+    const isEsFuture = this.activeSymbol === 'US.ESmain';
+    const topN = this.heatmapOpts.topPerSide;
+    const signMode = this.heatmapOpts.sign;
+    const absVals: number[] = [];
+    const renderedBuckets: RenderedHeatmapBucket[] = [];
+
+    const sortedTimes = Array.from(byTargetTime.keys()).sort((a, b) => a - b);
+    for (const tSec of sortedTimes) {
+      const grp = byTargetTime.get(tSec)!;
+      const basisOffset = isEsFuture ? this.resolveMappingForDate(grp.sessionDate).basis ?? 0 : 0;
+
+      const posList: Array<{ strike: number; gex: number }> = [];
+      const negList: Array<{ strike: number; gex: number }> = [];
+      for (const [strike, gex] of grp.strikes.entries()) {
+        if (gex === 0) continue;
+        const mappedStrike = isEsFuture ? roundEsTick(strike + basisOffset) : strike;
+        if (gex > 0) posList.push({ strike: mappedStrike, gex });
+        else negList.push({ strike: mappedStrike, gex });
+      }
+      posList.sort((a, b) => b.gex - a.gex);
+      negList.sort((a, b) => a.gex - b.gex);
+
+      const keptPos = posList.slice(0, topN);
+      const keptNeg = negList.slice(0, topN);
+      const cells =
+        signMode === 'pos'
+          ? keptPos
+          : signMode === 'neg'
+            ? keptNeg
+            : [...keptPos, ...keptNeg];
+
+      for (const c of cells) absVals.push(Math.abs(c.gex));
+      cells.sort((a, b) => b.strike - a.strike);
+
+      renderedBuckets.push({
+        timeSec: tSec,
+        durationSec: targetDurSec,
+        spotUsd: grp.spotUsd,
+        cells,
+      });
+    }
+
+    absVals.sort((a, b) => a - b);
+    const p50 = absVals.length > 0 ? Math.max(1, absVals[Math.floor(absVals.length * 0.5)]!) : 1;
+    const p90 = absVals.length > 0 ? Math.max(p50, absVals[Math.floor(absVals.length * 0.9)]!) : 1;
+
+    this.renderedHeatmapBuckets = renderedBuckets;
+    this.heatmapPrimitive.setData({
+      visible: true,
+      showCallouts: true,
+      buckets: renderedBuckets,
+      candleTimesSec: this.displayBars.map((b) => b.time),
+      timeframeSec: tfSec,
+      strikeStep: this.getHeatmapStrikeStep(hmTicker),
+      opacity: this.heatmapOpts.opacity,
+      dayP50AbsGex: p50,
+      dayP90AbsGex: p90,
+      autoscaleRange: null,
+      hoveredBucketTimeSec: this.getHoveredHeatmapBucketSec(),
+    });
+    window.requestAnimationFrame(() => this.heatmapPrimitive.refresh());
+    this.renderLegend();
+  }
+
+  applySnapshot(snap: DashboardSnapshot): void {
+    if (snap.activeSymbol && snap.activeSymbol !== this.activeSymbol) {
+      return;
+    }
+    this.dailyMappings = { ...this.dailyMappings, ...snap.dailyMappings };
+    this.latestLive = snap.live;
+
+    if (snap.bars.length > 0) {
+      const incomingFirstTime = snap.bars[0]!.time;
+      const preservedOlder = this.bars1mCache.filter((b) => b.time < incomingFirstTime);
+      this.bars1mCache = [...preservedOlder, ...snap.bars];
+
+      if (isHigherTimeframe(this.timeframe)) {
+        if (this.dailyLoadedForSymbol !== this.activeSymbol) {
+          void this.loadDailyBarsForActiveSymbol();
+        } else {
+          const prevRange = this.hasFittedOnce
+            ? this.chart.timeScale().getVisibleLogicalRange()
+            : null;
+          const wasAtRightEdge = this.isAtRightEdge;
+          const prevDisplayLen = this.displayBars.length;
+          this.rebuildDisplaySeries();
+          if (this.pendingSymbolView && this.displayBars.length > 0) {
+            this.applySavedTimeViewport(this.pendingSymbolView);
+            this.pendingSymbolView = null;
+            this.hasFittedOnce = true;
+          } else if (prevRange && this.displayBars.length > 0) {
+            this.shiftVisibleRangeBy(
+              prevRange,
+              wasAtRightEdge ? this.displayBars.length - prevDisplayLen : 0,
+            );
+          }
+        }
+      } else {
+        const prevRange = this.hasFittedOnce
+          ? this.chart.timeScale().getVisibleLogicalRange()
+          : null;
+        const wasAtRightEdge = this.isAtRightEdge;
+        const prevDisplay = this.displayBars;
+        const prevLastBar = prevDisplay[prevDisplay.length - 1] ?? null;
+        const prevLastIdx = prevDisplay.length - 1;
+
+        this.rebuildDisplaySeries();
+
+        if (this.pendingSymbolView && this.displayBars.length > 0) {
+          this.applySavedTimeViewport(this.pendingSymbolView);
+          this.hasFittedOnce = true;
+          const earliest1mSec = this.bars1mCache[0]?.time ?? Infinity;
+          if (this.hasMoreHistory && this.pendingSymbolView.fromTime < earliest1mSec) {
+            void this.fetchHistoryUntilPendingViewReached();
+          } else {
+            this.pendingSymbolView = null;
+          }
+        } else if (!this.hasFittedOnce) {
+          this.isAtRightEdge = true;
+          this.scrollToInitialRange();
+          this.hasFittedOnce = true;
+        } else if (prevRange && prevLastBar) {
+          const newIdxOfPrevLast = this.displayBars.findIndex((b) => b.time === prevLastBar.time);
+          if (newIdxOfPrevLast >= 0) {
+            const leftShift = newIdxOfPrevLast - prevLastIdx;
+            const addedRight = this.displayBars.length - 1 - newIdxOfPrevLast;
+            const totalShift = wasAtRightEdge ? leftShift + addedRight : leftShift;
+            this.shiftVisibleRangeBy(prevRange, totalShift);
+          } else {
+            this.shiftVisibleRangeBy(prevRange, 0);
+          }
+        } else if (prevRange) {
+          this.shiftVisibleRangeBy(prevRange, 0);
+        }
+      }
+    }
+
+    this.renderLegend();
+    this.mappingsUpdatedHandler?.();
+    this.scheduleAuxAxisRender();
+  }
+
+  applyTick(tick: TickEvent): void {
+    if (tick.activeSymbol && tick.activeSymbol !== this.activeSymbol) {
+      return;
+    }
+    this.dailyMappings = { ...this.dailyMappings, ...tick.dailyMappings };
+    this.latestLive = tick.live;
+    if (tick.lastBar) {
+      this.upsert1mBar(tick.lastBar);
+    }
+    this.renderLegend();
+    this.scheduleAuxAxisRender();
+  }
+
+  /**
+   * Applies a direct live trade/index tick from Yehangshe browser WebSocket
+   * into the active chart's 1m cache, Legend, and dual price axes with zero server round-trips.
+   */
+  applyLiveExternalTick(tick: {
+    symbol: TrackedSymbol;
+    price: number;
+    size: number;
+    timeMs: number;
+  }): void {
+    if (!Number.isFinite(tick.price) || tick.price <= 0) return;
+
+    if (this.latestLive) {
+      if (tick.symbol === 'US..SPX') {
+        this.latestLive.spxPrice = tick.price;
+        this.latestLive.spxDataTimeMs = tick.timeMs;
+        if (this.latestLive.spxPrevClose && this.latestLive.spxPrevClose > 0) {
+          this.latestLive.spxChangeVal = +(tick.price - this.latestLive.spxPrevClose).toFixed(2);
+          this.latestLive.spxChangeRate = +(
+            (this.latestLive.spxChangeVal / this.latestLive.spxPrevClose) *
+            100
+          ).toFixed(2);
+        }
+      } else if (tick.symbol === 'US.SPY' || tick.symbol === 'US.QQQ') {
+        if (
+          (this.latestLive.family === 'spx' && tick.symbol === 'US.SPY') ||
+          (this.latestLive.family === 'ndx' && tick.symbol === 'US.QQQ')
+        ) {
+          this.latestLive.spyPrice = tick.price;
+          if (this.latestLive.spyPrevClose && this.latestLive.spyPrevClose > 0) {
+            this.latestLive.spyChangeVal = +(tick.price - this.latestLive.spyPrevClose).toFixed(2);
+            this.latestLive.spyChangeRate = +(
+              (this.latestLive.spyChangeVal / this.latestLive.spyPrevClose) *
+              100
+            ).toFixed(2);
+          }
+        }
+      }
+    }
+
+    const minuteSec = Math.floor(tick.timeMs / 60_000) * 60;
+    const last = this.bars1mCache[this.bars1mCache.length - 1];
+
+    if (tick.symbol === this.activeSymbol) {
+      const targetPrice = tick.price;
+      // Yehangshe SPX index has no volume; SPY/QQQ use their own real native trade volume.
+      const isIndex = this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US..NDX';
+      const nativeSize = isIndex ? 0 : Math.max(0, tick.size);
+      if (last && last.time === minuteSec) {
+        this.upsert1mBar({
+          time: minuteSec,
+          open: last.open,
+          high: Math.max(last.high, targetPrice),
+          low: Math.min(last.low, targetPrice),
+          close: targetPrice,
+          volume: last.volume + nativeSize,
+          volFuture: last.volFuture,
+          volEtf: last.volEtf,
+          source: last.synthetic ? 'spx' : last.source ?? 'spx',
+          synthetic: false,
+        });
+      } else if (!last || minuteSec > last.time) {
+        this.upsert1mBar({
+          time: minuteSec,
+          open: targetPrice,
+          high: targetPrice,
+          low: targetPrice,
+          close: targetPrice,
+          volume: nativeSize,
+          volFuture: 0,
+          volEtf: 0,
+          source: 'spx',
+          synthetic: false,
+        });
+      }
+    } else if (this.activeSymbol === 'US..SPX' && tick.symbol === 'US.SPY') {
+      const spySize = Math.max(0, tick.size);
+      const ratio = this.resolveMappingForDate(getTradingDayKey(minuteSec)).ratio;
+      if (isRegularTradingHourBar(minuteSec)) {
+        // Cash hours: never alter real SPX price or native volume; only update the pure SPY volume channel.
+        if (last && last.time === minuteSec && spySize > 0) {
+          this.upsert1mBar({
+            ...last,
+            volEtf: (last.volEtf ?? 0) + spySize,
+          });
+        }
+      } else if (ratio && ratio > 0) {
+        // Extended hours: synthetic SPX price from SPY, native volume STRICTLY 0, pure SPY volume in volEtf!
+        const targetPrice = +(tick.price * ratio).toFixed(2);
+        if (last && last.time === minuteSec) {
+          this.upsert1mBar({
+            time: minuteSec,
+            open: last.open,
+            high: Math.max(last.high, targetPrice),
+            low: Math.min(last.low, targetPrice),
+            close: targetPrice,
+            volume: last.synthetic ? 0 : last.volume,
+            volFuture: last.volFuture ?? 0,
+            volEtf: (last.volEtf ?? 0) + spySize,
+            source: last.synthetic ? 'spy-synth' : last.source ?? 'spy-synth',
+            synthetic: last.synthetic,
+          });
+        } else if (!last || minuteSec > last.time) {
+          this.upsert1mBar({
+            time: minuteSec,
+            open: targetPrice,
+            high: targetPrice,
+            low: targetPrice,
+            close: targetPrice,
+            volume: 0,
+            volFuture: 0,
+            volEtf: spySize,
+            source: 'spy-synth',
+            synthetic: true,
+          });
+        }
+      }
+    }
+
+    this.renderLegend();
+    this.scheduleAuxAxisRender();
+  }
+
+  private upsert1mBar(bar1m: CandleBar): void {
+    const last1m = this.bars1mCache[this.bars1mCache.length - 1];
+    if (last1m && bar1m.time < last1m.time) return;
+    if (last1m && bar1m.time === last1m.time) {
+      this.bars1mCache[this.bars1mCache.length - 1] = bar1m;
+    } else {
+      this.bars1mCache.push(bar1m);
+    }
+
+    if (isHigherTimeframe(this.timeframe)) {
+      if (this.dailyLoadedForSymbol === this.activeSymbol && this.barsDailyCache.length > 0) {
+        const nextDisplay = resampleDailyBars(this.getEffectiveDailyBars(), this.timeframe);
+        const updatedBar = nextDisplay[nextDisplay.length - 1];
+        if (updatedBar && nextDisplay.length === this.displayBars.length) {
+          this.displayBars = nextDisplay;
+          const t = updatedBar.time as UTCTimestamp;
+          this.candleSeries.update(this.toCandlePoint(updatedBar));
+          this.areaSeries.update({ time: t, value: updatedBar.close });
+          this.volumeSeries.update(this.toVolumePoint(updatedBar));
+        }
+      }
+      return;
+    }
+
+    if (this.dataFilter === 'real-only' && bar1m.synthetic) return;
+    if (this.sessionFilter === 'rth' && !isRegularTradingHourBar(bar1m.time)) return;
+
+    const prevRange = this.hasFittedOnce
+      ? this.chart.timeScale().getVisibleLogicalRange()
+      : null;
+    const wasAtRightEdge = this.isAtRightEdge;
+    const prevDisplayLen = this.displayBars.length;
+
+    const filtered1m = this.getFiltered1mBars();
+    const nextDisplay = resampleBars(filtered1m, this.timeframe);
+    const updatedBar = nextDisplay[nextDisplay.length - 1];
+    if (!updatedBar) return;
+
+    const isNewDisplayBar = nextDisplay.length > prevDisplayLen;
+    this.displayBars = nextDisplay;
+
+    const t = updatedBar.time as UTCTimestamp;
+    this.candleSeries.update(this.toCandlePoint(updatedBar));
+    this.areaSeries.update({ time: t, value: updatedBar.close });
+    this.volumeSeries.update(this.toVolumePoint(updatedBar));
+
+    const volMode = this.getEffectiveVolumeMode();
+    const vwapRes = mapVwapToResampled(filtered1m, this.displayBars, this.timeframe, volMode);
+    this.vwapByDisplayTime = vwapRes.byTime;
+    if (isNewDisplayBar) {
+      this.vwapSeries.setData(vwapRes.points);
+    } else {
+      const lastVwapPoint = vwapRes.points[vwapRes.points.length - 1];
+      if (lastVwapPoint) {
+        this.vwapSeries.update(lastVwapPoint);
+      }
+    }
+    this.latestVwapSpx = vwapRes.lastValue;
+    this.lastBarHasVwap = vwapRes.lastBarHasVwap;
+    this.syncSeriesVisibilityForVolumeMode();
+
+    if (!this.hasFittedOnce && !this.pendingSymbolView && this.displayBars.length > 0) {
+      this.isAtRightEdge = true;
+      this.scrollToInitialRange();
+      this.hasFittedOnce = true;
+    } else if (isNewDisplayBar) {
+      this.nonCashPrimitive.setSpans(computeNonCashSpans(this.displayBars));
+      this.sessionsPrimitive.setSessions(computeSessionBoxes(this.displayBars));
+      this.recomputeDayLevelSegments();
+      this.scheduleHeatmapRefresh(false);
+      if (wasAtRightEdge && prevRange) {
+        this.shiftVisibleRangeBy(prevRange, nextDisplay.length - prevDisplayLen);
+      } else if (prevRange) {
+        this.shiftVisibleRangeBy(prevRange, 0);
+      }
+    } else {
+      this.sessionsPrimitive.setSessions(computeSessionBoxes(this.displayBars));
+    }
+  }
+
+  private toCandlePoint(b: CandleBar): CandlestickData<UTCTimestamp> {
+    return {
+      time: b.time as UTCTimestamp,
+      open: b.open,
+      high: b.high,
+      low: b.low,
+      close: b.close,
+    };
+  }
+
+  private toVolumePoint(b: CandleBar): HistogramData<UTCTimestamp> {
+    const mode = this.getEffectiveVolumeMode();
+    const vol = getBarSelectedVolume(b, mode);
+    if (mode === 'none' || vol <= 0) {
+      return {
+        time: b.time as UTCTimestamp,
+        value: 0,
+        color: 'rgba(0, 0, 0, 0)',
+      };
+    }
+    return {
+      time: b.time as UTCTimestamp,
+      value: vol,
+      color: b.close >= b.open ? 'rgba(8, 153, 129, 0.42)' : 'rgba(242, 54, 69, 0.42)',
+    };
+  }
+
+  private getEffectiveDailyBars(): CandleBar[] {
+    if (this.barsDailyCache.length === 0) return [];
+    const out = this.barsDailyCache.map((b) => ({ ...b, source: 'spx' as const, synthetic: false }));
+    const lastDaily = out[out.length - 1];
+    const last1m = this.bars1mCache[this.bars1mCache.length - 1];
+    if (lastDaily && last1m && !last1m.synthetic) {
+      const dailyDate = getEtCalendarDateKey(lastDaily.time);
+      const liveDate = getEtCalendarDateKey(last1m.time);
+      if (liveDate === dailyDate) {
+        lastDaily.high = Math.max(lastDaily.high, last1m.high);
+        lastDaily.low = Math.min(lastDaily.low, last1m.low);
+        lastDaily.close = last1m.close;
+      }
+    }
+    return out;
+  }
+
+  private rebuildDisplaySeries(): void {
+    const tf = this.timeframe;
+    const higherTf = isHigherTimeframe(tf);
+    let filtered1m: CandleBar[] = [];
+    if (isHigherTimeframe(tf)) {
+      this.displayBars = resampleDailyBars(this.getEffectiveDailyBars(), tf);
+    } else {
+      filtered1m = this.getFiltered1mBars();
+      this.displayBars = resampleBars(filtered1m, tf);
+    }
+    const volMode = this.getEffectiveVolumeMode();
+    this.syncSeriesVisibilityForVolumeMode();
+    const candles: CandlestickData<UTCTimestamp>[] = [];
+    const areas: AreaData<UTCTimestamp>[] = [];
+    const volumes: HistogramData<UTCTimestamp>[] = [];
+
+    for (const b of this.displayBars) {
+      const t = b.time as UTCTimestamp;
+      candles.push(this.toCandlePoint(b));
+      areas.push({ time: t, value: b.close });
+      if (volMode !== 'none') {
+        volumes.push(this.toVolumePoint(b));
+      }
+    }
+
+    this.candleSeries.setData(candles);
+    this.areaSeries.setData(areas);
+    this.volumeSeries.setData(volMode === 'none' ? [] : volumes);
+
+    if (higherTf || volMode === 'none') {
+      this.vwapByDisplayTime.clear();
+      this.vwapSeries.setData([]);
+      this.latestVwapSpx = null;
+      this.lastBarHasVwap = false;
+      this.syncSeriesVisibilityForVolumeMode();
+      if (higherTf) {
+        this.nonCashPrimitive.setSpans([]);
+        this.sessionsPrimitive.setSessions([]);
+        this.levelSegmentsSignature = '';
+        this.levelsPrimitive.setSegments([]);
+        this.clearHeatmapPrimitive();
+      } else {
+        this.nonCashPrimitive.setSpans(computeNonCashSpans(this.displayBars));
+        this.sessionsPrimitive.setSessions(computeSessionBoxes(this.displayBars));
+        this.levelSegmentsSignature = '';
+        this.recomputeDayLevelSegments();
+        this.scheduleHeatmapRefresh(false);
+      }
+    } else {
+      const vwapRes = mapVwapToResampled(filtered1m, this.displayBars, this.timeframe, volMode);
+      this.vwapByDisplayTime = vwapRes.byTime;
+      this.vwapSeries.setData(vwapRes.points);
+      this.latestVwapSpx = vwapRes.lastValue;
+      this.lastBarHasVwap = vwapRes.lastBarHasVwap;
+      this.syncSeriesVisibilityForVolumeMode();
+
+      this.nonCashPrimitive.setSpans(computeNonCashSpans(this.displayBars));
+      this.sessionsPrimitive.setSessions(computeSessionBoxes(this.displayBars));
+      this.levelSegmentsSignature = '';
+      this.recomputeDayLevelSegments();
+      this.scheduleHeatmapRefresh(false);
+    }
+    if (!this.pendingSymbolView) {
+      this.updateActiveVisibleDate();
+    }
+  }
+
+  private renderLegend(): void {
+    const symInfo = SYMBOL_LABELS[this.activeSymbol];
+    const modeTags: string[] = [];
+    if (!isHigherTimeframe(this.timeframe)) {
+      if (this.sessionFilter === 'rth') modeTags.push('RTH');
+      if (this.dataFilter === 'real-only') modeTags.push('仅真实');
+    }
+    const tagSuffix = modeTags.length > 0 ? ` · ${modeTags.join('/')}` : '';
+    this.elLegTitle.textContent = `${symInfo.title} · ${this.timeframe}${tagSuffix}`;
+    const live = this.latestLive;
+    if (live) {
+      const p = phaseBadge(live.marketPhase);
+      this.elLegPhase.textContent = p.text;
+      this.elLegPhase.className = p.cls;
+    }
+
+    const volMode = this.getEffectiveVolumeMode();
+    const volLabel = this.getVolumeLabel(volMode);
+    const bar = this.hoveredBar ?? this.displayBars[this.displayBars.length - 1] ?? null;
+    if (bar) {
+      const isUp = bar.close >= bar.open;
+      const cls = isUp ? 'up' : 'down';
+      const delta = bar.close - bar.open;
+      const pct = bar.open > 0 ? (delta / bar.open) * 100 : 0;
+      const volHtml =
+        volLabel !== null
+          ? `<span class="tv-leg-pair"><span class="tv-leg-k">${volLabel}</span><span>${fmtVol(getBarSelectedVolume(bar, volMode))}</span></span>`
+          : '';
+      const provenanceHtml = this.formatBarProvenanceBadge(bar);
+      this.elLegOhlc.innerHTML =
+        `<span class="tv-leg-pair"><span class="tv-leg-k">O</span><span class="${cls}">${fmtNum(bar.open)}</span></span>` +
+        `<span class="tv-leg-pair"><span class="tv-leg-k">H</span><span class="${cls}">${fmtNum(bar.high)}</span></span>` +
+        `<span class="tv-leg-pair"><span class="tv-leg-k">L</span><span class="${cls}">${fmtNum(bar.low)}</span></span>` +
+        `<span class="tv-leg-pair"><span class="tv-leg-k">C</span><span class="${cls}">${fmtNum(bar.close)}</span></span>` +
+        `<span class="tv-leg-pair ${cls}">${fmtSigned(delta)} (${fmtSigned(pct)}%)</span>` +
+        volHtml +
+        provenanceHtml;
+    } else {
+      this.elLegOhlc.innerHTML = '';
+    }
+
+    if (!live) {
+      this.elLegSub.textContent = `加载 ${symInfo.title} 行情中...`;
+      return;
+    }
+
+    const { labels } = getAxisRotation(this.activeSymbol, this.dataProvider);
+    const parts: string[] = [];
+
+    if (live.spxPrice !== null && !(this.dataProvider === 'yehangshe' && this.activeSymbol === 'US.QQQ')) {
+      const idxCls = (live.spxChangeVal ?? 0) >= 0 ? 'up' : 'down';
+      parts.push(
+        `${labels.index} <strong class="${idxCls}">${fmtNum(live.spxPrice)}</strong><span class="tv-leg-verbose"> (${fmtSigned(live.spxChangeRate)}%)</span>`,
+      );
+    }
+
+    if (live.esPrice !== null && this.dataProvider === 'futu') {
+      const futCls = (live.esChangeVal ?? 0) >= 0 ? 'up' : 'down';
+      const haltNote =
+        live.esHalted &&
+        live.esImpliedPrice !== null &&
+        Math.abs(live.esImpliedPrice - live.esPrice) >= 0.5
+          ? `<span class="tv-leg-verbose"> (休市 · 折算 ${fmtNum(live.esImpliedPrice)})</span>`
+          : live.esHalted
+            ? '<span class="tv-leg-verbose"> (休市)</span>'
+            : '';
+      parts.push(`${labels.future} <strong class="${futCls}">${fmtNum(live.esPrice)}</strong>${haltNote}`);
+    }
+
+    if (live.spyPrice !== null) {
+      const etfCls = (live.spyChangeVal ?? 0) >= 0 ? 'up' : 'down';
+      const sessDelta =
+        live.spySessionChangeVal !== null && live.spySessionChangeRate !== null
+          ? ` · ${live.spySessionLabel} ${fmtSigned(live.spySessionChangeVal)}`
+          : '';
+      parts.push(
+        `${labels.etf} <strong class="${etfCls}">${fmtNum(live.spyPrice)}</strong><span class="tv-leg-verbose"> (${fmtSigned(live.spyChangeRate)}%${sessDelta})</span>`,
+      );
+    }
+
+    const activeCrosshairTime = !this.isDraggingChart ? this.crosshairTimeSec : null;
+    const refDate =
+      activeCrosshairTime !== null
+        ? isHigherTimeframe(this.timeframe)
+          ? getEtCalendarDateKey(activeCrosshairTime)
+          : getTradingDayKey(activeCrosshairTime)
+        : this.activeVisibleDate ?? live.liveTradingDate;
+    const mapping = this.resolveMappingForDate(refDate);
+    if (this.dataProvider === 'futu' && mapping.basis !== null) {
+      const dateTag = isHigherTimeframe(this.timeframe) ? refDate : refDate.slice(5);
+      parts.push(`基差 ${fmtSigned(mapping.basis)} (${dateTag})`);
+    } else if (
+      this.dataProvider === 'yehangshe' &&
+      (this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US.SPY') &&
+      mapping.ratio !== null
+    ) {
+      const dateTag = isHigherTimeframe(this.timeframe) ? refDate : refDate.slice(5);
+      parts.push(`SPX/SPY ${mapping.ratio.toFixed(3)}x (${dateTag})`);
+    }
+    const barVwap = bar ? this.vwapByDisplayTime.get(bar.time) ?? null : null;
+    if (this.vwapVisible && volMode !== 'none' && barVwap !== null) {
+      const vwapLabel = this.getVwapLabel(volMode);
+      parts.push(`<span class="vwap-txt">${vwapLabel} ${fmtNum(barVwap)}</span>`);
+    }
+    if (this.heatmapOpts.enabled && !isHigherTimeframe(this.timeframe) && this.renderedHeatmapBuckets.length > 0) {
+      const hSec = this.getHoveredHeatmapBucketSec();
+      const b = hSec !== null ? this.renderedHeatmapBuckets.find((x) => x.timeSec === hSec) : undefined;
+      if (b && b.cells.length > 0) {
+        let topPos: { strike: number; gex: number } | null = null;
+        let topNeg: { strike: number; gex: number } | null = null;
+        for (const c of b.cells) {
+          if (c.gex > 0 && (!topPos || c.gex > topPos.gex)) topPos = c;
+          if (c.gex < 0 && (!topNeg || c.gex < topNeg.gex)) topNeg = c;
+        }
+        const fmtG = (v: number) => {
+          const abs = Math.abs(v);
+          const s = v > 0 ? '+' : '-';
+          if (abs >= 1e9) return `${s}$${(abs / 1e9).toFixed(1)}B`;
+          if (abs >= 1e6) return `${s}$${(abs / 1e6).toFixed(0)}M`;
+          if (abs >= 1e3) return `${s}$${(abs / 1e3).toFixed(0)}K`;
+          return `${s}$${abs.toFixed(0)}`;
+        };
+        const dteTxt = this.heatmapOpts.dte === 'all' ? 'All' : this.heatmapOpts.dte === '012' ? '0+1+2' : `${this.heatmapOpts.dte}DTE`;
+        const segs: string[] = [];
+        if (topPos) segs.push(`<span class="hm-leg-chip pos">+Wall ${topPos.strike} (${fmtG(topPos.gex)})</span>`);
+        if (topNeg) segs.push(`<span class="hm-leg-chip neg">-Wall ${topNeg.strike} (${fmtG(topNeg.gex)})</span>`);
+        if (segs.length > 0) {
+          parts.push(`<span class="hm-leg-chip title">GEX ${dteTxt}</span> ${segs.join(' ')}`);
+        }
+      }
+    }
+
+    this.elLegSub.innerHTML = parts.join(' &nbsp;·&nbsp; ');
+  }
+
+  private recomputeDayLevelSegments(): void {
+    if (
+      !this.levelsVisible ||
+      isHigherTimeframe(this.timeframe) ||
+      this.displayBars.length === 0 ||
+      this.levelsByDate.size === 0
+    ) {
+      this.levelSegmentsSignature = '';
+      this.levelsPrimitive.setSegments([]);
+      return;
+    }
+
+    const dayRanges: Array<{ date: string; startLogical: number; endLogical: number }> = [];
+    for (let i = 0; i < this.displayBars.length; i++) {
+      const date = getTradingDayKey(this.displayBars[i]!.time);
+      const prev = dayRanges[dayRanges.length - 1];
+      if (prev && prev.date === date) {
+        prev.endLogical = i;
+      } else {
+        dayRanges.push({ date, startLogical: i, endLogical: i });
+      }
+    }
+
+    const lastRangeIdx = dayRanges.length - 1;
+    const segments: DayLevelsSegment[] = [];
+    const sigParts: string[] = [];
+
+    for (let idx = 0; idx < dayRanges.length; idx++) {
+      const r = dayRanges[idx]!;
+      const levels = this.levelsByDate.get(r.date);
+      if (!levels || levels.length === 0) continue;
+
+      const isLatestDay = idx === lastRangeIdx;
+      const { basis, ratio } = this.resolveMappingForDate(r.date);
+      const lines = buildLevelPriceLines(
+        levels,
+        basis,
+        ratio,
+        this.activeSymbol,
+        this.levelsMultiAssetText,
+        !isLatestDay,
+      );
+      if (lines.length === 0) continue;
+      segments.push({
+        date: r.date,
+        startLogical: r.startLogical,
+        endLogical: r.endLogical,
+        isLatestDay,
+        lines,
+      });
+      sigParts.push(
+        `${this.activeSymbol}:${r.date}:${r.startLogical}-${r.endLogical}:${basis?.toFixed(2) ?? 'n'}:${ratio?.toFixed(4) ?? 'n'}:${this.levelsMultiAssetText ? 1 : 0}`,
+      );
+    }
+
+    const sig = sigParts.join('|');
+    if (sig === this.levelSegmentsSignature) return;
+    this.levelSegmentsSignature = sig;
+    this.levelsPrimitive.setSegments(segments);
+  }
+
+  /**
+   * Resolves the active visible trading day anchored to the rightmost visible bar
+   * (closest to the right Y-axis), so panning left into history smoothly switches
+   * ESmain/SPY axes from 11-27 -> 11-25 -> 11-24 -> 11-23 in lockstep with the Y-axis!
+   */
+  private computeDominantVisibleDate(logicalRange?: { from: number; to: number } | null): {
+    dominantDate: string | null;
+    lastVisibleBar: CandleBar | null;
+  } {
+    if (this.displayBars.length === 0) {
+      return { dominantDate: null, lastVisibleBar: null };
+    }
+    const range = logicalRange ?? this.chart.timeScale().getVisibleLogicalRange();
+    const lastIdx = this.displayBars.length - 1;
+    const toIdx = range ? Math.max(0, Math.min(lastIdx, Math.floor(range.to))) : lastIdx;
+    const lastVisibleBar = this.displayBars[toIdx] ?? this.displayBars[lastIdx]!;
+
+    return {
+      dominantDate: isHigherTimeframe(this.timeframe)
+        ? getEtCalendarDateKey(lastVisibleBar.time)
+        : getTradingDayKey(lastVisibleBar.time),
+      lastVisibleBar,
+    };
+  }
+
+  private syncCrosshairToVisibleRange(): boolean {
+    const prevTime = this.crosshairTimeSec;
+    const prevHovered = this.hoveredBar;
+    if (this.isDraggingChart || this.crosshairX === null || this.displayBars.length === 0) {
+      this.crosshairTimeSec = null;
+      this.hoveredBar = null;
+      return prevTime !== null || prevHovered !== null;
+    }
+    const logical = this.chart.timeScale().coordinateToLogical(this.crosshairX);
+    if (logical !== null && Number.isFinite(logical)) {
+      const idx = Math.round(logical);
+      if (idx >= 0 && idx < this.displayBars.length) {
+        const bar = this.displayBars[idx]!;
+        this.hoveredBar = bar;
+        this.crosshairTimeSec = bar.time;
+        return prevTime !== bar.time || prevHovered !== bar;
+      }
+    }
+    this.crosshairTimeSec = null;
+    this.hoveredBar = null;
+    return prevTime !== null || prevHovered !== null;
+  }
+
+  private updateActiveVisibleDate(logicalRange?: { from: number; to: number } | null): void {
+    const { dominantDate } = this.computeDominantVisibleDate(logicalRange);
+    if (dominantDate && dominantDate !== this.activeVisibleDate) {
+      this.activeVisibleDate = dominantDate;
+      this.renderLegend();
+      this.visibleDateHandler?.(dominantDate);
+      this.scheduleHeatmapRefresh(false);
+    }
+  }
+
+  private findClosestDisplayBarIndex(targetTimeSec: number): number {
+    return findClosestBarIndex(this.displayBars, targetTimeSec);
+  }
+
+  private runProgrammaticScroll(fn: () => void): void {
+    this.isProgrammaticScroll = true;
+    try {
+      fn();
+    } finally {
+      window.requestAnimationFrame(() => {
+        this.isProgrammaticScroll = false;
+      });
+    }
+  }
+
+  private scrollToInitialRange(): void {
+    const total = this.displayBars.length;
+    if (total === 0) return;
+    const rightPad = this.getRightOffsetBars();
+    const targetTo = total - 1 + rightPad;
+    const span = this.getDefaultSpanForTimeframe(this.timeframe, total);
+    this.lastDefaultSpan = span;
+    this.elResetBtn.classList.add('hidden');
+    this.elLatestBtn.classList.add('hidden');
+    this.runProgrammaticScroll(() => {
+      this.chart.timeScale().setVisibleLogicalRange({
+        from: targetTo - span,
+        to: targetTo,
+      });
+    });
+  }
+
+  private shiftVisibleRangeBy(prevRange: { from: number; to: number } | null, delta: number): void {
+    if (!prevRange) return;
+    this.runProgrammaticScroll(() => {
+      this.chart.timeScale().setVisibleLogicalRange({
+        from: prevRange.from + delta,
+        to: prevRange.to + delta,
+      });
+    });
+  }
+
+  private scheduleLoadMoreHistory(): void {
+    if (this.loadDebounceTimer !== null) {
+      window.clearTimeout(this.loadDebounceTimer);
+    }
+    this.loadDebounceTimer = window.setTimeout(() => {
+      this.loadDebounceTimer = null;
+      void this.loadMoreHistory();
+    }, 120);
+  }
+
+  private async loadMoreHistory(opts?: {
+    preserveCurrentViewport?: boolean;
+    loadingPillText?: string;
+  }): Promise<boolean> {
+    if (this.isLoadingHistory || !this.hasMoreHistory || this.bars1mCache.length === 0) return false;
+    const earliest1m = this.bars1mCache[0]!;
+    const reqId = ++this.historyLoadReqId;
+    const reqSymbol = this.activeSymbol;
+    this.isLoadingHistory = true;
+    this.lastLoadAttemptAt = Date.now();
+    // Only show loading pill if request takes >220ms (i.e., cloud API fetch); local SQLite reads stay flicker-free!
+    const pillText =
+      opts?.loadingPillText ?? `⏳ 加载 ${formatEpoch(earliest1m.time * 1000, this.timeZone)} 之前历史...`;
+    const pillTimer = window.setTimeout(() => {
+      this.elHistoryPill.textContent = pillText;
+      this.elHistoryPill.classList.remove('hidden');
+    }, 220);
+
+    try {
+      const res = await fetch(
+        `/api/history?symbol=${encodeURIComponent(reqSymbol)}&before=${earliest1m.time}&num=2880&provider=${encodeURIComponent(this.dataProvider)}`,
+        { headers: this.getProviderHeaders() },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const page = (await res.json()) as HistoryPageResponse;
+      if (page.yehangsheQuota) {
+        this.yehangsheQuotaHandler?.(page.yehangsheQuota);
+      }
+      if (this.historyLoadReqId !== reqId || this.activeSymbol !== reqSymbol) return false;
+      const incoming = page.bars.filter((b) => b.time < earliest1m.time);
+      this.dailyMappings = { ...this.dailyMappings, ...page.dailyMappings };
+
+      if (incoming.length === 0) {
+        this.hasMoreHistory = false;
+        return false;
+      }
+
+      const prevRange = this.chart.timeScale().getVisibleLogicalRange();
+      const prevDisplayLen = this.displayBars.length;
+
+      const mergedMap = new Map<number, CandleBar>();
+      for (const b of incoming) mergedMap.set(b.time, b);
+      for (const b of this.bars1mCache) mergedMap.set(b.time, b);
+      this.bars1mCache = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time);
+      this.hasMoreHistory = page.hasMore;
+
+      this.rebuildDisplaySeries();
+      const addedDisplay = this.displayBars.length - prevDisplayLen;
+
+      if (opts?.preserveCurrentViewport !== false) {
+        if (prevRange && addedDisplay > 0) {
+          this.runProgrammaticScroll(() => {
+            this.chart.timeScale().setVisibleLogicalRange({
+              from: prevRange.from + addedDisplay,
+              to: prevRange.to + addedDisplay,
+            });
+          });
+        }
+        this.syncCrosshairToVisibleRange();
+        this.updateActiveVisibleDate();
+        this.renderLegend();
+        this.mappingsUpdatedHandler?.();
+        this.scheduleAuxAxisRender();
+      }
+      return true;
+    } catch (err) {
+      console.warn('[history]', err);
+      return false;
+    } finally {
+      window.clearTimeout(pillTimer);
+      if (this.historyLoadReqId === reqId) {
+        this.isLoadingHistory = false;
+        this.elHistoryPill.classList.add('hidden');
+      }
+    }
+  }
+
+  private async fetchHistoryUntilPendingViewReached(): Promise<void> {
+    const MAX_CATCHUP_PAGES = 25;
+    const reqSymbol = this.activeSymbol;
+    const reqSwitchSeq = this.symbolSwitchSeq;
+    if (this.isLoadingHistory) return;
+
+    let pagesFetched = 0;
+    while (
+      this.pendingSymbolView &&
+      this.activeSymbol === reqSymbol &&
+      this.symbolSwitchSeq === reqSwitchSeq &&
+      !isHigherTimeframe(this.timeframe) &&
+      this.hasMoreHistory &&
+      this.bars1mCache.length > 0 &&
+      this.bars1mCache[0]!.time > this.pendingSymbolView.fromTime &&
+      pagesFetched < MAX_CATCHUP_PAGES
+    ) {
+      pagesFetched++;
+      const loaded = await this.loadMoreHistory({
+        preserveCurrentViewport: false,
+        loadingPillText: `⏳ 同步时间至 ${formatEpoch(this.pendingSymbolView.fromTime * 1000, this.timeZone, this.timeframe)}...`,
+      });
+      if (
+        !loaded ||
+        this.activeSymbol !== reqSymbol ||
+        this.symbolSwitchSeq !== reqSwitchSeq ||
+        !this.pendingSymbolView
+      ) {
+        break;
+      }
+      this.applySavedTimeViewport(this.pendingSymbolView);
+      this.syncCrosshairToVisibleRange();
+      this.renderLegend();
+      this.mappingsUpdatedHandler?.();
+      this.scheduleAuxAxisRender();
+    }
+
+    if (
+      this.activeSymbol === reqSymbol &&
+      this.symbolSwitchSeq === reqSwitchSeq &&
+      this.pendingSymbolView
+    ) {
+      this.applySavedTimeViewport(this.pendingSymbolView);
+      this.pendingSymbolView = null;
+      this.syncCrosshairToVisibleRange();
+      this.renderLegend();
+      this.mappingsUpdatedHandler?.();
+      this.scheduleAuxAxisRender();
+    }
+  }
+
+  private scheduleAuxAxisRender(): void {
+    if (this.auxRafPending) return;
+    this.auxRafPending = true;
+    window.requestAnimationFrame(() => {
+      this.auxRafPending = false;
+      this.renderAuxPriceAxes();
+    });
+  }
+
+  /**
+   * Synchronized 2nd & 3rd Y-axes with automatic priority rotation based on active symbol:
+   * - SPX/NDX active -> Aux1: ES/NQ, Aux2: SPY/QQQ
+   * - ES/NQ active   -> Aux1: SPX/NDX, Aux2: SPY/QQQ
+   * - SPY/QQQ active -> Aux1: SPX/NDX, Aux2: ES/NQ
+   * Dynamically tracks the rightmost visible (or crosshair-hovered) trading day's exact basis & ratio.
+   */
+  private renderAuxPriceAxes(): void {
+    if (!this.auxAxisVisible) return;
+    const { mainRole, auxRoles, labels } = getAxisRotation(this.activeSymbol, this.dataProvider);
+    if (auxRoles.length === 0) return;
+
+    const canvas = this.auxCanvas;
+    const rect = canvas.parentElement?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.round(rect.width);
+    const height = Math.round(rect.height);
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, width, height);
+
+    const panes = this.chart.panes();
+    const pane0Height = panes[0]
+      ? Math.min(height, Math.round(panes[0].getHeight()))
+      : Math.max(0, height - 28);
+    const { col1, col2 } = this.getAuxColWidths();
+    const cols: Array<{ role: AxisRole; x: number; w: number }> =
+      auxRoles.length === 2
+        ? [
+            { role: auxRoles[0]!, x: 0, w: col1 },
+            { role: auxRoles[1]!, x: col1, w: Math.max(col2, width - col1) },
+          ]
+        : [{ role: auxRoles[0]!, x: 0, w: Math.max(col1, width) }];
+    const headerH = 22;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.fillStyle = '#fafbfd';
+    ctx.fillRect(0, 0, width, headerH);
+
+    ctx.strokeStyle = '#e0e3eb';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (cols.length === 2) {
+      ctx.moveTo(col1 + 0.5, 0);
+      ctx.lineTo(col1 + 0.5, height);
+    }
+    ctx.moveTo(0, headerH + 0.5);
+    ctx.lineTo(width, headerH + 0.5);
+    if (pane0Height > headerH && pane0Height < height) {
+      ctx.moveTo(0, pane0Height + 0.5);
+      ctx.lineTo(width, pane0Height + 0.5);
+    }
+    ctx.stroke();
+
+    const { dominantDate, lastVisibleBar } = this.computeDominantVisibleDate();
+    const activeCrosshairTime = !this.isDraggingChart ? this.crosshairTimeSec : null;
+    const refDate =
+      activeCrosshairTime !== null
+        ? isHigherTimeframe(this.timeframe)
+          ? getEtCalendarDateKey(activeCrosshairTime)
+          : getTradingDayKey(activeCrosshairTime)
+        : dominantDate ?? this.latestLive?.liveTradingDate ?? null;
+    const { basis, ratio } = this.resolveMappingForDate(refDate);
+
+    const formatHeader = (role: AxisRole): string => {
+      if (role === 'future' && basis !== null) return `${labels.future} ${fmtSigned(basis, 1)}`;
+      if (role === 'index' && mainRole === 'future' && basis !== null) {
+        return `${labels.index} ${fmtSigned(-basis, 1)}`;
+      }
+      return labels[role];
+    };
+
+    ctx.font = "600 10px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', sans-serif";
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#64748b';
+    for (const col of cols) {
+      ctx.fillText(formatHeader(col.role), col.x + col.w / 2, headerH / 2 + 0.5);
+    }
+
+    if (this.displayBars.length === 0 || pane0Height <= headerH + 20) {
+      ctx.restore();
+      return;
+    }
+
+    const activeSeries = this.chartMode === 'area' ? this.areaSeries : this.candleSeries;
+    const mainTop = activeSeries.coordinateToPrice(headerH + 4);
+    const mainBot = activeSeries.coordinateToPrice(pane0Height - 4);
+    if (mainTop === null || mainBot === null || !Number.isFinite(mainTop) || !Number.isFinite(mainBot)) {
+      ctx.restore();
+      return;
+    }
+
+    const mainMin = Math.min(mainTop, mainBot);
+    const mainMax = Math.max(mainTop, mainBot);
+    const maxTicks = Math.max(4, Math.floor((pane0Height - headerH) / 42));
+
+    const anchorBar = this.isAtRightEdge
+      ? this.displayBars[this.displayBars.length - 1] ?? null
+      : lastVisibleBar;
+    const anchorDate = anchorBar
+      ? isHigherTimeframe(this.timeframe)
+        ? getEtCalendarDateKey(anchorBar.time)
+        : getTradingDayKey(anchorBar.time)
+      : refDate;
+    const anchorMatchesRef = anchorDate === refDate;
+    const anchorMainPrice = anchorMatchesRef ? anchorBar?.close ?? null : null;
+    const anchorVwap =
+      anchorMatchesRef && anchorBar ? this.vwapByDisplayTime.get(anchorBar.time) ?? null : null;
+
+    const badgeYs: number[] = [];
+    const yVwapCoord =
+      this.vwapVisible && this.getEffectiveVolumeMode() !== 'none' && anchorVwap !== null
+        ? activeSeries.priceToCoordinate(anchorVwap)
+        : null;
+    if (yVwapCoord !== null) badgeYs.push(yVwapCoord);
+
+    const yAnchorCoord =
+      anchorMainPrice !== null ? activeSeries.priceToCoordinate(anchorMainPrice) : null;
+    if (yAnchorCoord !== null) badgeYs.push(yAnchorCoord);
+
+    if (this.crosshairY !== null && this.crosshairY > headerH && this.crosshairY < pane0Height) {
+      badgeYs.push(this.crosshairY);
+    }
+
+    const collidesWith = (y: number, ys: readonly number[]) => ys.some((by) => Math.abs(y - by) < 15);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, headerH + 1, width, Math.max(0, pane0Height - headerH - 1));
+    ctx.clip();
+
+    const drawRoleTicks = (colX: number, colW: number, targetRole: AxisRole) => {
+      const auxLow = convertRolePrice(mainMin, mainRole, targetRole, basis, ratio, false);
+      const auxHigh = convertRolePrice(mainMax, mainRole, targetRole, basis, ratio, false);
+      if (auxLow === null || auxHigh === null) return;
+      const minVal = Math.min(auxLow, auxHigh);
+      const maxVal = Math.max(auxLow, auxHigh);
+      const minStep = targetRole === 'etf' ? 0.5 : 0.25;
+      const step = Math.max(minStep, computeNiceStep(maxVal - minVal, maxTicks));
+      const firstTick = Math.ceil(minVal / step) * step;
+
+      ctx.font = "400 11px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', sans-serif";
+      ctx.fillStyle = '#475569';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+
+      for (let p = firstTick; p <= maxVal + step * 0.001; p += step) {
+        const mappedMain = convertRolePrice(p, targetRole, mainRole, basis, ratio, false);
+        if (mappedMain === null) continue;
+        const y = activeSeries.priceToCoordinate(mappedMain);
+        if (y === null || y < headerH + 10 || y > pane0Height - 10) continue;
+        if (collidesWith(y, badgeYs)) continue;
+        ctx.fillText(p.toFixed(2), colX + colW - 5, y);
+      }
+    };
+
+    for (const col of cols) {
+      drawRoleTicks(col.x, col.w, col.role);
+    }
+
+    const drawBadge = (
+      colX: number,
+      colW: number,
+      y: number,
+      text: string,
+      bg: string,
+      fg: string,
+    ) => {
+      if (y < headerH + 8 || y > pane0Height - 8) return;
+      const h = 17;
+      const top = Math.round(y - h / 2);
+      ctx.fillStyle = bg;
+      ctx.fillRect(colX + 1, top, colW - 2, h);
+      ctx.fillStyle = fg;
+      ctx.font = "600 11px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', sans-serif";
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, colX + colW - 5, top + h / 2 + 0.5);
+    };
+
+    if (yVwapCoord !== null && anchorVwap !== null) {
+      for (const col of cols) {
+        const v = convertRolePrice(anchorVwap, mainRole, col.role, basis, ratio, true);
+        if (v !== null) drawBadge(col.x, col.w, yVwapCoord, v.toFixed(2), '#ca8a04', '#ffffff');
+      }
+    }
+
+    if (yAnchorCoord !== null && anchorMainPrice !== null) {
+      const isUp = anchorBar ? anchorBar.close >= anchorBar.open : true;
+      const badgeBg = isUp ? '#089981' : '#f23645';
+      for (const col of cols) {
+        const p = convertRolePrice(anchorMainPrice, mainRole, col.role, basis, ratio, true);
+        if (p !== null) drawBadge(col.x, col.w, yAnchorCoord, p.toFixed(2), badgeBg, '#ffffff');
+      }
+    }
+
+    if (this.crosshairY !== null && this.crosshairY > headerH && this.crosshairY < pane0Height) {
+      const hoverMain = activeSeries.coordinateToPrice(this.crosshairY);
+      if (hoverMain !== null && Number.isFinite(hoverMain)) {
+        for (const col of cols) {
+          const h = convertRolePrice(hoverMain, mainRole, col.role, basis, ratio, true);
+          if (h !== null) drawBadge(col.x, col.w, this.crosshairY, h.toFixed(2), '#131722', '#ffffff');
+        }
+      }
+    }
+
+    ctx.restore();
+
+    if (pane0Height + 6 < height) {
+      ctx.font = "500 9.5px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', sans-serif";
+      ctx.fillStyle = '#787b86';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const midY = pane0Height + (height - pane0Height) / 2;
+      const refLabel = refDate
+        ? isHigherTimeframe(this.timeframe)
+          ? refDate
+          : refDate.slice(5)
+        : '--';
+      ctx.fillText(refLabel, cols[0]!.x + cols[0]!.w / 2, midY);
+      if (cols.length === 2) {
+        const isLiveDay = this.isAtRightEdge && refDate === this.latestLive?.liveTradingDate;
+        const col2Label = isLiveDay
+          ? this.latestLive?.spySessionLabel ?? '实时'
+          : ratio !== null
+            ? `${ratio.toFixed(2)}x`
+            : '--';
+        ctx.fillText(col2Label, cols[1]!.x + cols[1]!.w / 2, midY);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  destroy(): void {
+    window.removeEventListener('keydown', this.keyDownHandler);
+    window.removeEventListener('pointerup', this.pointerUpHandler);
+    window.removeEventListener('pointercancel', this.pointerUpHandler);
+    this.resizeObserver.disconnect();
+    this.chart.remove();
+  }
+}

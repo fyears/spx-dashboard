@@ -1,0 +1,23 @@
+name = "spx-dashboard"
+main = "server/worker.ts"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+
+# Bind your Cloudflare D1 database (create via: npx wrangler d1 create spx-dashboard-db)
+[[d1_databases]]
+binding = "DB"
+database_name = "spx-dashboard-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Optional separate D1 database for compressed heatmap storage (falls back to DB if omitted):
+# [[d1_databases]]
+# binding = "HEATMAP_DB"
+# database_name = "spx-heatmap-db"
+# database_id = "REPLACE_WITH_YOUR_HEATMAP_D1_DATABASE_ID"
+
+# Optional: sync official 1m/1d bars every 5 minutes into D1
+[triggers]
+crons = ["*/5 * * * *"]

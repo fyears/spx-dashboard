@@ -1,0 +1,434 @@
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { extname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { KeyLevelExtension } from '../shared/levelExtension.ts';
+import type { SymbolFamily, TrackedSymbol } from '../shared/types.ts';
+import { handleApiRequest } from './apiCore.ts';
+import { MarketEngine, WS_SYMBOLS, getFamilySpec, parseTrackedSymbol } from './engine.ts';
+import { FutuCloudRestClient } from './futuRest.ts';
+import { FutuQuoteWsClient } from './futuWs.ts';
+import { FutuOAuthManager } from './oauth.ts';
+import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
+import { createD1HttpStore } from './store/d1Store.ts';
+import { createD1HttpHeatmapStore } from './store/heatmapD1Store.ts';
+import { SqliteHeatmapStore } from './store/heatmapSqliteStore.ts';
+import type { HeatmapStore } from './store/heatmapTypes.ts';
+import { SqliteMarketStore } from './store/sqliteStore.ts';
+import type { MarketStore } from './store/types.ts';
+
+const PORT = Number(process.env.PORT ?? 3001);
+const HOST = process.env.HOST ?? '127.0.0.1';
+const DIST_DIR = resolve(process.cwd(), 'dist');
+const EXTENSIONS_DIR = resolve(process.cwd(), 'extensions');
+const AUTH_STORE_PATH = resolve(process.cwd(), '.futu-dashboard-auth.json');
+
+const MARKET_STATE_SYNC_MS = 30_000;
+
+/**
+ * Selects storage backend automatically for VPS / local Node deployment:
+ * - If CF_ACCOUNT_ID + CF_API_TOKEN + CF_D1_DATABASE_ID are set -> Cloudflare D1 over HTTP API
+ * - Otherwise -> local Node 26 `node:sqlite` (`data/market.db`)
+ */
+function createNodeMarketStore(): MarketStore {
+  const accountId = process.env.CF_ACCOUNT_ID?.trim();
+  const apiToken = process.env.CF_API_TOKEN?.trim();
+  const databaseId = process.env.CF_D1_DATABASE_ID?.trim();
+  if (accountId && apiToken && databaseId) {
+    return createD1HttpStore({ accountId, apiToken, databaseId });
+  }
+  return new SqliteMarketStore();
+}
+
+function createNodeHeatmapStore(): HeatmapStore {
+  const accountId = process.env.CF_ACCOUNT_ID?.trim();
+  const apiToken = process.env.CF_API_TOKEN?.trim();
+  const databaseId =
+    process.env.CF_HEATMAP_D1_DATABASE_ID?.trim() || process.env.CF_D1_DATABASE_ID?.trim();
+  if (accountId && apiToken && databaseId) {
+    return createD1HttpHeatmapStore({ accountId, apiToken, databaseId });
+  }
+  return new SqliteHeatmapStore();
+}
+
+class NodeHybridTokenPersistence implements OAuthTokenPersistence {
+  private readonly store: MarketStore;
+
+  constructor(store: MarketStore) {
+    this.store = store;
+  }
+
+  async load(): Promise<StoredOAuthData | null> {
+    if (existsSync(AUTH_STORE_PATH)) {
+      try {
+        const parsed = JSON.parse(readFileSync(AUTH_STORE_PATH, 'utf8')) as StoredOAuthData;
+        if (parsed?.accessToken) return parsed;
+      } catch {
+        // fallback to DB kv
+      }
+    }
+    const kvRaw = await this.store.getKv('futu_oauth');
+    if (!kvRaw) return null;
+    try {
+      return JSON.parse(kvRaw) as StoredOAuthData;
+    } catch {
+      return null;
+    }
+  }
+
+  async save(data: StoredOAuthData): Promise<void> {
+    writeFileSync(AUTH_STORE_PATH, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+    try {
+      await this.store.setKv('futu_oauth', JSON.stringify(data));
+    } catch {
+      // non-fatal mirror
+    }
+  }
+
+  async clear(): Promise<void> {
+    if (existsSync(AUTH_STORE_PATH)) {
+      rmSync(AUTH_STORE_PATH, { force: true });
+    }
+    try {
+      await this.store.deleteKv('futu_oauth');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function loadServerLevelExtensions(): Promise<KeyLevelExtension[]> {
+  if (!existsSync(EXTENSIONS_DIR)) return [];
+  const loaded: KeyLevelExtension[] = [];
+  for (const entry of readdirSync(EXTENSIONS_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const serverEntry = join(EXTENSIONS_DIR, entry.name, 'server.ts');
+    if (!existsSync(serverEntry)) continue;
+    try {
+      const mod = (await import(pathToFileURL(serverEntry).href)) as {
+        default?: KeyLevelExtension;
+      };
+      if (mod?.default && typeof mod.default.name === 'string') {
+        loaded.push(mod.default);
+      }
+    } catch (err) {
+      console.warn(`[extension:${entry.name}] failed to load:`, err instanceof Error ? err.message : err);
+    }
+  }
+  return loaded;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+function serveStatic(reqPath: string, res: ServerResponse): void {
+  if (!existsSync(DIST_DIR)) {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('API server running. Run "npm run build" or "npm run dev:web" for the frontend.');
+    return;
+  }
+  const rawPath = reqPath.split('?')[0] ?? '/';
+  const safePath = rawPath === '/' ? '/index.html' : rawPath;
+  const filePath = resolve(DIST_DIR, '.' + safePath);
+  if (!filePath.startsWith(DIST_DIR) || !existsSync(filePath) || !statSync(filePath).isFile()) {
+    const fallback = join(DIST_DIR, 'index.html');
+    if (existsSync(fallback)) {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+      });
+      res.end(readFileSync(fallback));
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+    return;
+  }
+  const ext = extname(filePath);
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+    ...(ext === '.html'
+      ? { 'Cache-Control': 'no-cache, no-store, must-revalidate' }
+      : { 'Cache-Control': 'public, max-age=31536000, immutable' }),
+  });
+  res.end(readFileSync(filePath));
+}
+
+async function toWebRequest(req: IncomingMessage): Promise<Request> {
+  const origin = `http://${req.headers.host ?? `${HOST}:${PORT}`}`;
+  const url = new URL(req.url ?? '/', origin);
+  const method = req.method ?? 'GET';
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (Array.isArray(v)) headers.set(k, v.join(', '));
+    else if (typeof v === 'string') headers.set(k, v);
+  }
+  if (method === 'GET' || method === 'HEAD') {
+    return new Request(url, { method, headers });
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  const body = Buffer.concat(chunks);
+  return new Request(url, { method, headers, body: body.length > 0 ? body : undefined });
+}
+
+async function writeWebResponse(webRes: Response, nodeRes: ServerResponse): Promise<void> {
+  const headersObj: Record<string, string> = {};
+  webRes.headers.forEach((v, k) => {
+    headersObj[k] = v;
+  });
+  nodeRes.writeHead(webRes.status, headersObj);
+  const buf = Buffer.from(await webRes.arrayBuffer());
+  nodeRes.end(buf);
+}
+
+const sseClients = new Map<ServerResponse, TrackedSymbol>();
+
+function sendSseRaw(res: ServerResponse, eventName: string, payload: unknown): void {
+  try {
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+  } catch {
+    sseClients.delete(res);
+  }
+}
+
+function broadcastSse(eventName: string, payload: unknown): void {
+  const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of sseClients.keys()) {
+    try {
+      res.write(chunk);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+function broadcastSymbolAware(
+  engine: MarketEngine,
+  eventName: 'snapshot' | 'tick',
+  family?: SymbolFamily,
+): void {
+  const cache = new Map<TrackedSymbol, string>();
+  for (const [res, sym] of sseClients.entries()) {
+    if (family && getFamilySpec(sym).family !== family) continue;
+    let chunk = cache.get(sym);
+    if (!chunk) {
+      const payload =
+        eventName === 'snapshot' ? engine.getSnapshot(sym) : engine.buildTickEvent(sym);
+      chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+      cache.set(sym, chunk);
+    }
+    try {
+      res.write(chunk);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+async function bootstrap(): Promise<void> {
+  const store = createNodeMarketStore();
+  const heatmapStore = createNodeHeatmapStore();
+  const oauth = new FutuOAuthManager(new NodeHybridTokenPersistence(store));
+  const rest = new FutuCloudRestClient(() => oauth.getValidAccessToken());
+  const extensions = await loadServerLevelExtensions();
+  if (extensions.length > 0) {
+    console.log(`[extensions] Loaded ${extensions.length} local level extension(s): ${extensions.map((e) => e.name).join(', ')}`);
+  }
+
+  const parseCustomLevels =
+    extensions.some((e) => typeof e.parseText === 'function')
+      ? (rawText: string, symbol: string) => {
+          for (const ext of extensions) {
+            if (ext.parseText) {
+              const res = ext.parseText(rawText, symbol);
+              if (res && res.length > 0) return res;
+            }
+          }
+          return null;
+        }
+      : undefined;
+
+  const engine = new MarketEngine({
+    store,
+    heatmapStore,
+    oauth,
+    rest,
+    parseCustomLevels,
+    onEvent: (eventName, payload, family) => {
+      if (eventName === 'snapshot' || eventName === 'tick') {
+        broadcastSymbolAware(engine, eventName, family);
+      } else {
+        broadcastSse(eventName, payload);
+      }
+    },
+  });
+
+  const disableFutuAutoSync = process.env.DISABLE_FUTU_AUTO_SYNC === '1';
+
+  const wsClient = new FutuQuoteWsClient(
+    WS_SYMBOLS,
+    () => oauth.getValidAccessToken(),
+    {
+      onQuotePush(code, partial) {
+        engine.handleWsQuotePush(code, partial);
+      },
+      onStatusChange() {
+        broadcastSymbolAware(engine, 'snapshot');
+      },
+      onConnected(connectionId, connectedAtMs) {
+        engine.onFutuWsConnected(connectionId, connectedAtMs);
+        if (connectionId > 1 && !disableFutuAutoSync) {
+          void runSyncCycle(false);
+        }
+      },
+      onDisconnected() {
+        engine.onFutuWsDisconnected();
+      },
+    },
+  );
+  engine.setWsProvider(wsClient);
+
+  await engine.init();
+  console.log(`[store] Backend: ${store.backendName} (${store.locationLabel})`);
+  console.log(`[heatmap-store] Backend: ${heatmapStore.backendName} (${heatmapStore.locationLabel})`);
+
+  let syncTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncInFlight = false;
+
+  const scheduleNextSync = () => {
+    if (syncTimer) clearTimeout(syncTimer);
+    engine.recomputePollingInterval();
+    syncTimer = setTimeout(() => {
+      void runSyncCycle(false);
+    }, engine.polling.currentIntervalMs);
+  };
+
+  const runSyncCycle = async (force = false) => {
+    if (syncInFlight) return;
+    syncInFlight = true;
+    try {
+      await engine.runBackgroundSync(force);
+    } finally {
+      syncInFlight = false;
+      scheduleNextSync();
+    }
+  };
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
+
+    if (req.method === 'GET' && url.pathname === '/api/stream') {
+      const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      });
+      sseClients.set(res, symbol);
+      sendSseRaw(res, 'snapshot', engine.getSnapshot(symbol));
+      // When switching back from Yehangshe -> Futu, auto-repair any zero-volume SPX/NDX bars from Futu
+      if (oauth.getState().authorized && !disableFutuAutoSync) {
+        void engine.repairZeroVolumeIndexBarsFromFutu(false);
+      }
+      req.on('close', () => {
+        sseClients.delete(res);
+      });
+      return;
+    }
+
+    if (url.pathname.startsWith('/api/')) {
+      try {
+        const webReq = await toWebRequest(req);
+        const webRes = await handleApiRequest(webReq, engine, {
+          onOAuthAuthorized: () => {
+            console.log('[futu-oauth] Authorized (quote:read). Starting pure cloud WS + REST.');
+            void wsClient.start();
+            void engine.syncMarketStates().then(() => runSyncCycle(true));
+          },
+          onOAuthLogout: () => {
+            wsClient.stop();
+            broadcastSymbolAware(engine, 'snapshot');
+          },
+          onConfigChanged: () => {
+            scheduleNextSync();
+            broadcastSymbolAware(engine, 'snapshot');
+          },
+        });
+        if (webRes) {
+          await writeWebResponse(webRes, res);
+          return;
+        }
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        return;
+      }
+    }
+
+    serveStatic(url.pathname, res);
+  });
+
+  server.listen(PORT, HOST, () => {
+    console.log(`[spx-dashboard] Pure-cloud WS+REST dashboard ready at http://${HOST}:${PORT}`);
+  });
+
+  if (oauth.getState().authorized && !disableFutuAutoSync) {
+    console.log(`[futu-cloud] OAuth quote:read active. Connecting WebSocket (${WS_SYMBOLS.join(', ')})...`);
+    void wsClient.start();
+    await engine.syncMarketStates();
+    await runSyncCycle(true);
+    await engine.repairZeroVolumeIndexBarsFromFutu(false);
+  } else if (disableFutuAutoSync) {
+    console.log('[futu-cloud] DISABLE_FUTU_AUTO_SYNC=1 active (skipping Futu startup auto-sync).');
+  } else {
+    console.log('[futu-cloud] Not authorized yet. Click "连接 WS" in UI to authorize quote:read.');
+  }
+
+  if (!disableFutuAutoSync) {
+    setInterval(() => {
+      void engine.syncMarketStates();
+    }, MARKET_STATE_SYNC_MS);
+  }
+
+  let wsFlushCount = 0;
+  const wsFlushTimer = setInterval(() => {
+    wsFlushCount += 1;
+    engine.flushFutuWsTick(wsFlushCount % 3 === 0);
+  }, 3_000);
+
+  setInterval(() => {
+    broadcastSse('heartbeat', { serverTimeMs: Date.now() });
+  }, 15_000);
+
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[spx-dashboard] Received ${signal}, flushing WS bars before exit...`);
+    clearInterval(wsFlushTimer);
+    if (syncTimer) clearTimeout(syncTimer);
+    wsClient.stop();
+    try {
+      await engine.flushFutuWsShutdown();
+    } catch (err) {
+      console.warn('[shutdown:ws-flush]', err instanceof Error ? err.message : err);
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2500).unref();
+  };
+  process.once('SIGINT', () => void handleShutdown('SIGINT'));
+  process.once('SIGTERM', () => void handleShutdown('SIGTERM'));
+}
+
+void bootstrap();

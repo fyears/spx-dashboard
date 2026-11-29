@@ -1,0 +1,396 @@
+export type TrackedSymbol =
+  | 'US..SPX'
+  | 'US.ESmain'
+  | 'US.SPY'
+  | 'US..NDX'
+  | 'US.NQmain'
+  | 'US.QQQ';
+export type SymbolFamily = 'spx' | 'ndx';
+export type DataProvider = 'futu' | 'yehangshe';
+export type VolumeSourceMode = 'self' | 'future' | 'etf' | 'none';
+export const YEHANGSHE_SYMBOLS: readonly TrackedSymbol[] = ['US..SPX', 'US.SPY', 'US.QQQ'] as const;
+export type IntradayTimeframeKey = '1m' | '2m' | '5m' | '10m' | '15m' | '1h';
+export type HigherTimeframeKey = '1D' | '1W' | '1M' | '1Y';
+export type TimeframeKey = IntradayTimeframeKey | HigherTimeframeKey;
+
+export interface YehangsheQuotaInfo {
+  monthlyLimit: number | null;
+  monthlyRemaining: number | null;
+  monthlyResetAt: string | null;
+  rpmLimit: number | null;
+  inFlightMax: number | null;
+  checkedAtMs: number;
+  unlimited: boolean;
+}
+
+export interface YehangsheStreamTokenResponse {
+  token: string;
+  expiresAt: string;
+  url: string;
+  flowUrl?: string;
+}
+
+export interface StorageInstrument {
+  symbol: string;
+  name: string;
+  assetClass: 'index' | 'future' | 'etf' | 'stock';
+  underlying: string | null;
+  extendedTime: number;
+  tickSize: number;
+}
+
+export interface StorageSymbolStat extends StorageInstrument {
+  bar1mCount: number;
+  bar1dCount: number;
+  earliest1mSec: number | null;
+  latest1mSec: number | null;
+}
+
+export interface StorageStatsResponse {
+  dbPath: string;
+  dbSizeBytes: number;
+  backfillRunning: boolean;
+  backfillProgress: string | null;
+  instruments: StorageSymbolStat[];
+}
+
+export type BarSource = 'spx' | 'spx-synth' | 'es-synth' | 'spy-synth';
+export type SynthSource = 'spx-synth' | 'es-synth' | 'spy-synth';
+export type MarketPhase = 'CASH' | 'PRE_MARKET' | 'AFTER_HOURS' | 'OVERNIGHT' | 'CLOSED';
+
+export interface CandleBar {
+  /** Unix timestamp in seconds (UTC), matching TradingView UTCTimestamp */
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  /** Native real volume of the active symbol ONLY (0 when synthetic or unavailable; never blended) */
+  volume: number;
+  /** Pure real future volume (ESmain/NQmain) at this timestamp (0 when delayed/halted/absent) */
+  volFuture?: number;
+  /** Pure real ETF volume (SPY/QQQ) at this timestamp (0 when absent) */
+  volEtf?: number;
+  /** Origin of this bar */
+  source?: BarSource;
+  /** True when bar is synthesized outside native trading hours or during delayed tail */
+  synthetic?: boolean;
+  /** Present on resampled multi-minute boundary bars that combine both real and synthetic 1m bars */
+  mixedSynthSource?: SynthSource;
+}
+
+export interface ExtendedSessionPrice {
+  price: number;
+  highPrice: number;
+  lowPrice: number;
+  volume: number;
+  changeVal: number;
+  changeRate: number;
+  dataTimeMs?: number;
+}
+
+export interface QuoteData {
+  code: string;
+  name: string;
+  scName: string;
+  lastPrice: number;
+  openPrice: number;
+  highPrice: number;
+  lowPrice: number;
+  prevClosePrice: number;
+  changeVal: number;
+  changeRate: number;
+  amplitude: number;
+  volume: number;
+  dataDate: string;
+  /** Epoch milliseconds */
+  dataTimeMs: number;
+  secStatus: string;
+  preMarket?: ExtendedSessionPrice;
+  afterMarket?: ExtendedSessionPrice;
+  overnight?: ExtendedSessionPrice;
+}
+
+export type TransportMode = 'ws-cloud' | 'rest-cloud' | 'unauthorized';
+export type WsConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'authenticating'
+  | 'connected'
+  | 'error';
+
+export interface TransportStatus {
+  mode: TransportMode;
+  oauthAuthorized: boolean;
+  oauthScope: string;
+  oauthExpiresAtMs: number | null;
+  wsState: WsConnectionState;
+  wsSubscribed: TrackedSymbol[];
+  wsLastPushMs: number | null;
+  wsError: string | null;
+}
+
+export interface DailyMapping {
+  /** Trading day key YYYY-MM-DD (18:00 ET T-1 -> 17:00 ET T) */
+  date: string;
+  /** ES - SPX additive basis for this trading day */
+  basis: number | null;
+  /** SPX / SPY multiplicative ratio for this trading day */
+  ratio: number | null;
+  basisSource: 'live-aligned' | 'daily-close' | 'carried';
+  ratioSource: 'live-aligned' | 'daily-close' | 'carried';
+}
+
+export interface LiveFeedSummary {
+  /** Currently selected chart symbol & its family trio */
+  activeSymbol: TrackedSymbol;
+  family: SymbolFamily;
+  indexSymbol: 'US..SPX' | 'US..NDX';
+  futureSymbol: 'US.ESmain' | 'US.NQmain';
+  etfSymbol: 'US.SPY' | 'US.QQQ';
+
+  /** Unified Index price (SPX or NDX; real during Cash, synthesized via ETF/Future outside Cash) */
+  spxPrice: number | null;
+  spxPrevClose: number | null;
+  spxChangeVal: number | null;
+  spxChangeRate: number | null;
+  spxOpen: number | null;
+  spxHigh: number | null;
+  spxLow: number | null;
+  spxVolume: number | null;
+  spxDataTimeMs: number;
+  spxSource: 'spx-ws' | 'spx-rest' | 'spy-synth' | 'es-synth' | 'closed';
+  spxLatencyMs: number | null;
+
+  /** Future price (ESmain or NQmain) */
+  esPrice: number | null;
+  esObservedPrice: number | null;
+  esImpliedPrice: number | null;
+  esHalted: boolean;
+  esPrevClose: number | null;
+  esChangeVal: number | null;
+  esChangeRate: number | null;
+  esLatencyMs: number | null;
+
+  /** ETF real-time live price (SPY or QQQ, including pre/after/overnight when active) */
+  spyPrice: number | null;
+  spyPrevClose: number | null;
+  /** Full-day change vs prevClose (consistent with Index & Future) */
+  spyChangeVal: number | null;
+  spyChangeRate: number | null;
+  /** Extended-session change vs regular close (e.g. after-hours delta) */
+  spySessionChangeVal: number | null;
+  spySessionChangeRate: number | null;
+  spySessionLabel: string;
+  spyLatencyMs: number | null;
+
+  /** Active real-time conversion factors for the active family */
+  liveBasis: number | null;
+  liveRatio: number | null;
+  marketPhase: MarketPhase;
+  marketStates: Record<TrackedSymbol, string>;
+  liveTradingDate: string;
+}
+
+export interface PollingConfig {
+  activeIntervalMs: number;
+  idleIntervalMs: number;
+  currentIntervalMs: number;
+  anyTradingSession: boolean;
+}
+
+export interface DashboardSnapshot {
+  activeSymbol: TrackedSymbol;
+  provider?: DataProvider;
+  serverTimeMs: number;
+  polling: PollingConfig;
+  transport: TransportStatus;
+  live: LiveFeedSummary;
+  dailyMappings: Record<string, DailyMapping>;
+  bars: CandleBar[];
+  lastBar: CandleBar | null;
+  yehangsheQuota?: YehangsheQuotaInfo | null;
+}
+
+export interface TickEvent {
+  activeSymbol: TrackedSymbol;
+  provider?: DataProvider;
+  serverTimeMs: number;
+  polling: PollingConfig;
+  transport: TransportStatus;
+  live: LiveFeedSummary;
+  dailyMappings: Record<string, DailyMapping>;
+  lastBar: CandleBar | null;
+}
+
+export interface HistoryPageResponse {
+  symbol: TrackedSymbol;
+  dataSource: 'sqlite' | 'futu-api' | 'yehangshe-api';
+  bars: CandleBar[];
+  dailyMappings: Record<string, DailyMapping>;
+  hasMore: boolean;
+  nextBeforeSec: number | null;
+  latencyMs: number;
+  yehangsheQuota?: YehangsheQuotaInfo | null;
+}
+
+export interface DailyHistoryResponse {
+  symbol: TrackedSymbol;
+  dataSource: 'sqlite' | 'futu-api' | 'yehangshe-api';
+  bars: CandleBar[];
+  dailyMappings: Record<string, DailyMapping>;
+  latencyMs: number;
+  yehangsheQuota?: YehangsheQuotaInfo | null;
+}
+
+export interface StorageBarsResponse {
+  symbol: string;
+  ktype: number;
+  count: number;
+  bars: Array<CandleBar & { tradeDate: string }>;
+}
+
+export interface BackfillRequest {
+  provider?: DataProvider;
+  symbols?: string[];
+  days?: number;
+  includeDaily?: boolean;
+}
+
+export type LevelDirection = 'upside' | 'downside' | 'neutral';
+export type LevelKind = 'balance' | 'test' | 'other';
+
+export interface StoredKeyLevel {
+  symbol: string;
+  tradeDate: string;
+  price: number;
+  role: string;
+  strength: string | null;
+  direction: LevelDirection;
+  kind: LevelKind;
+}
+
+export interface LevelsApiResponse {
+  symbol: string;
+  dateCount: number;
+  levelCount: number;
+  levels: StoredKeyLevel[];
+  text: string;
+}
+
+export interface SaveLevelsRequest {
+  symbol?: string;
+  rawText?: string;
+  levels?: StoredKeyLevel[];
+  mode?: 'merge' | 'replace';
+}
+
+export interface WsIngestBar {
+  symbol: TrackedSymbol;
+  /** Minute bucket Unix timestamp in seconds (multiple of 60) */
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  /** True when WS observed the entire minute cleanly (or bar was seeded from REST and closed on WS) */
+  complete: boolean;
+}
+
+export interface WsIngestRequest {
+  provider: DataProvider;
+  bars: WsIngestBar[];
+}
+
+export interface WsIngestResponse {
+  ok: boolean;
+  inserted: number;
+  completeCount: number;
+  partialCount: number;
+}
+
+export type HeatmapTicker = 'SPX' | 'SPY' | 'QQQ';
+export type HeatmapIntervalSec = 60 | 300;
+export type HeatmapDteFilter = 'all' | '0' | '1' | '2' | '012';
+
+export interface HeatmapCellRecord {
+  strike: number;
+  gex: number;
+}
+
+export interface HeatmapBucketRecord {
+  ticker: HeatmapTicker;
+  intervalSec: HeatmapIntervalSec;
+  timeSec: number;
+  sessionDate: string;
+  expiration: string;
+  dteTd: number;
+  spotUsd: number | null;
+  source: string;
+  cells: HeatmapCellRecord[];
+}
+
+export interface HeatmapTickerStat {
+  ticker: HeatmapTicker;
+  bucket5mCount: number;
+  bucket1mCount: number;
+  dateCount5m: number;
+  dateCount1m: number;
+  minDate: string | null;
+  maxDate: string | null;
+  latestTimeSec: number | null;
+}
+
+export interface HeatmapStatsResponse {
+  backendName: string;
+  dbSizeBytes: number;
+  backfillRunning: boolean;
+  backfillProgress: string | null;
+  tickers: HeatmapTickerStat[];
+}
+
+export interface HeatmapRangeResponse {
+  ticker: HeatmapTicker;
+  intervalSec: HeatmapIntervalSec;
+  fallbackUsed: boolean;
+  buckets: HeatmapBucketRecord[];
+}
+
+export interface HeatmapPollSnapshotRequest {
+  ticker: HeatmapTicker;
+  targetBucketSec?: number;
+  etag?: string | null;
+}
+
+export interface HeatmapPollSnapshotResponse {
+  ok: boolean;
+  status: 'fetched' | 'not-modified' | 'already-have' | 'unavailable' | 'stale-bucket';
+  ticker: HeatmapTicker;
+  bucketSec: number | null;
+  etag: string | null;
+  retryAfterSec?: number;
+  creditsUsed: number;
+  buckets?: HeatmapBucketRecord[];
+  quota?: YehangsheQuotaInfo | null;
+  message?: string;
+}
+
+export interface HeatmapBackfillEstimateRequest {
+  tickers: HeatmapTicker[];
+  startDate: string;
+  endDate: string;
+  dteMode: 'nearest3' | '0dte';
+}
+
+export interface HeatmapBackfillEstimateResponse {
+  tickers: HeatmapTicker[];
+  tradingDays: number;
+  missingDatesByTicker: Record<string, number>;
+  totalPagesEstimate: number;
+  estimatedCredits: number;
+  skipExistingCount: number;
+}
+
+export interface HeatmapBackfillRunRequest extends HeatmapBackfillEstimateRequest {}
+

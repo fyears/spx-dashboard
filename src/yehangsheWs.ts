@@ -1,0 +1,264 @@
+import type { TrackedSymbol, YehangsheStreamTokenResponse } from '../shared/types.ts';
+
+export type YehangsheWsState = 'disconnected' | 'connecting' | 'connected' | 'error';
+
+export interface YehangsheTick {
+  symbol: TrackedSymbol;
+  price: number;
+  size: number;
+  timeMs: number;
+  channel: 'stock-trades' | 'index-price';
+}
+
+export interface YehangsheWsCallbacks {
+  onStatus: (state: YehangsheWsState, detail: string) => void;
+  onTick: (tick: YehangsheTick) => void;
+}
+
+const TICKER_TO_SYMBOL: Record<string, TrackedSymbol> = {
+  SPX: 'US..SPX',
+  SPY: 'US.SPY',
+  QQQ: 'US.QQQ',
+};
+
+/**
+ * Browser-direct WebSocket client for Yehangshe (Nightwatch) `/v1/stream`.
+ * - Exchanges API Key -> short-lived 10m token via stateless `/api/yehangshe/stream-token` (0 credits).
+ * - Connects directly via `Sec-WebSocket-Protocol: dataplus-v1, <token>` (`permessage-deflate` browser default).
+ * - Subscribes to `stock-trades` (SPY, QQQ) and `index-price` (SPX).
+ * - Replies to 25s JSON `{"type":"ping"}` with `{"type":"pong"}` immediately.
+ * - Zero disk I/O inside message handler to prevent `4008` slow-consumer disconnects.
+ */
+export class YehangsheBrowserWsClient {
+  private readonly callbacks: YehangsheWsCallbacks;
+  private ws: WebSocket | null = null;
+  private apiKey = '';
+  private active = false;
+  private reconnectTimer: number | null = null;
+  private attempt = 0;
+
+  constructor(callbacks: YehangsheWsCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  start(apiKey: string): void {
+    const clean = apiKey.trim();
+    if (!clean) {
+      this.stop('未配置 API Key');
+      return;
+    }
+    this.apiKey = clean;
+    this.active = true;
+    this.attempt = 0;
+    this.clearReconnect();
+    void this.connectOnce();
+  }
+
+  stop(reason = '已断开'): void {
+    this.active = false;
+    this.clearReconnect();
+    if (this.ws) {
+      try {
+        this.ws.onclose = null;
+        this.ws.onerror = null;
+        this.ws.onmessage = null;
+        this.ws.close(1000, 'switch');
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.callbacks.onStatus('disconnected', reason);
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(baseMs?: number): void {
+    if (!this.active) return;
+    this.clearReconnect();
+    this.attempt += 1;
+    const delay =
+      baseMs ?? Math.min(30_000, 2000 * Math.pow(2, Math.min(this.attempt - 1, 4))) +
+      Math.round(Math.random() * 800);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.active) void this.connectOnce();
+    }, delay);
+  }
+
+  private async connectOnce(): Promise<void> {
+    if (!this.active || !this.apiKey) return;
+    if (this.ws) {
+      try {
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+
+    this.callbacks.onStatus('connecting', '换取 WS 凭据...');
+
+    let tokenInfo: YehangsheStreamTokenResponse;
+    try {
+      const res = await fetch('/api/yehangshe/stream-token', {
+        method: 'POST',
+        headers: { 'X-Yehangshe-Api-Key': this.apiKey },
+      });
+      const data = (await res.json()) as Partial<YehangsheStreamTokenResponse> & {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.token || !data.url) {
+        const msg = data.error ?? `HTTP ${res.status}`;
+        this.callbacks.onStatus('error', msg);
+        if (res.status === 401 || res.status === 402 || res.status === 403) {
+          this.active = false;
+          return;
+        }
+        this.scheduleReconnect();
+        return;
+      }
+      tokenInfo = {
+        token: data.token,
+        expiresAt: data.expiresAt ?? '',
+        url: data.url,
+        flowUrl: data.flowUrl,
+      };
+    } catch (err) {
+      this.callbacks.onStatus('error', err instanceof Error ? err.message : 'Token 请求失败');
+      this.scheduleReconnect();
+      return;
+    }
+
+    if (!this.active) return;
+    this.callbacks.onStatus('connecting', '连接夜航社 WS...');
+
+    try {
+      const ws = new WebSocket(tokenInfo.url, ['dataplus-v1', tokenInfo.token]);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        // Wait for `hello` frame before sending subscribe
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(ev.data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const type = msg.type;
+        if (type === 'ping') {
+          try {
+            ws.send('{"type":"pong"}');
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (type === 'hello') {
+          this.attempt = 0;
+          this.callbacks.onStatus('connected', '夜航社 WS 实时 (SPX/SPY/QQQ)');
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'subscribe',
+                id: 'yhs-eq',
+                channel: 'stock-trades',
+                tickers: ['SPY', 'QQQ'],
+              }),
+            );
+            ws.send(
+              JSON.stringify({
+                type: 'subscribe',
+                id: 'yhs-idx',
+                channel: 'index-price',
+                tickers: ['SPX'],
+              }),
+            );
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (type === 'data') {
+          const channel = msg.channel;
+          const rows = Array.isArray(msg.rows) ? msg.rows : [];
+          if (channel === 'stock-trades') {
+            for (const row of rows) {
+              const r = row as { ticker?: string; reported_at?: string; price_usd?: number; size?: number };
+              const sym = r.ticker ? TICKER_TO_SYMBOL[r.ticker] : undefined;
+              if (!sym || typeof r.price_usd !== 'number' || r.price_usd <= 0) continue;
+              const timeMs = r.reported_at ? Date.parse(r.reported_at) : Date.now();
+              this.callbacks.onTick({
+                symbol: sym,
+                price: r.price_usd,
+                size: typeof r.size === 'number' && r.size > 0 ? r.size : 0,
+                timeMs: Number.isFinite(timeMs) ? timeMs : Date.now(),
+                channel: 'stock-trades',
+              });
+            }
+          } else if (channel === 'index-price') {
+            for (const row of rows) {
+              const r = row as { ticker?: string; as_of?: string; index_points?: number };
+              const sym = r.ticker ? TICKER_TO_SYMBOL[r.ticker] : undefined;
+              if (!sym || typeof r.index_points !== 'number' || r.index_points <= 0) continue;
+              const timeMs = r.as_of ? Date.parse(r.as_of) : Date.now();
+              this.callbacks.onTick({
+                symbol: sym,
+                price: r.index_points,
+                size: 0,
+                timeMs: Number.isFinite(timeMs) ? timeMs : Date.now(),
+                channel: 'index-price',
+              });
+            }
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        // onclose handles state transition & reconnect
+      };
+
+      ws.onclose = (ev) => {
+        if (this.ws === ws) this.ws = null;
+        if (!this.active) return;
+        const code = ev.code;
+        if (code === 4003) {
+          this.active = false;
+          this.callbacks.onStatus('error', 'API Key 权限不足或已失效 (4003)');
+          return;
+        }
+        if (code === 4009) {
+          this.active = false;
+          this.callbacks.onStatus('error', 'WS 当日 20GB 出口额度已用尽 (4009)');
+          return;
+        }
+        if (code === 4409) {
+          this.active = false;
+          this.callbacks.onStatus('error', '同账户已有其他 WS 连接在线 (4409)');
+          return;
+        }
+        if (code === 4001) {
+          this.callbacks.onStatus('connecting', 'Token 过期，重新换发...');
+          this.scheduleReconnect(1500);
+          return;
+        }
+        this.callbacks.onStatus('connecting', `WS 断开 (${code})，重连中...`);
+        this.scheduleReconnect();
+      };
+    } catch (err) {
+      this.callbacks.onStatus('error', err instanceof Error ? err.message : 'WS 连接异常');
+      this.scheduleReconnect();
+    }
+  }
+}

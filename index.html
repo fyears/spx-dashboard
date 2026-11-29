@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>SPX Dashboard</title>
+  </head>
+  <body>
+    <div id="app">
+      <!-- Responsive TradingView-style top toolbar (38px desktop single-row; 2-row compact on tablet/mobile) -->
+      <header class="tv-toolbar" id="tv-toolbar">
+        <div class="tv-row-primary">
+          <div class="tv-primary-left">
+            <span class="dot" id="conn-dot" title="实时连接状态"></span>
+            <div class="provider-group desktop-only" id="provider-group" role="group" aria-label="数据源切换">
+              <button type="button" class="provider-btn active" data-provider="futu" title="富途纯云端数据源（SPX/ES/SPY/NDX/NQ/QQQ）">Futu</button>
+              <button type="button" class="provider-btn" data-provider="yehangshe" title="夜航社数据源（SPX/SPY/QQQ，优先 WS 实时 + 按需 REST 补录）">夜航社</button>
+            </div>
+            <span class="tv-sep desktop-only"></span>
+            <button type="button" class="tv-mob-pill mobile-only" id="mobile-sym-sheet-btn" aria-label="切换标的与数据源">
+              <span class="tv-mob-pill-main" id="mobile-sym-label">SPX</span>
+              <span class="tv-mob-pill-sub" id="mobile-provider-label">Futu</span>
+              <span class="tv-mob-caret">▾</span>
+            </button>
+            <button type="button" class="tv-mob-pill mobile-only" id="mobile-tf-sheet-btn" aria-label="切换周期">
+              <span class="tv-mob-pill-main" id="mobile-tf-label">5m</span>
+              <span class="tv-mob-caret">▾</span>
+            </button>
+            <div class="sym-group desktop-only" id="sym-group" role="group" aria-label="标的切换">
+              <button type="button" class="sym-btn active" data-sym="US..SPX">SPX</button>
+              <button type="button" class="sym-btn" data-sym="US.ESmain">ES</button>
+              <button type="button" class="sym-btn" data-sym="US.SPY">SPY</button>
+              <span class="sym-div" id="sym-family-div"></span>
+              <button type="button" class="sym-btn" data-sym="US..NDX">NDX</button>
+              <button type="button" class="sym-btn" data-sym="US.NQmain">NQ</button>
+              <button type="button" class="sym-btn" data-sym="US.QQQ">QQQ</button>
+            </div>
+          </div>
+
+          <div class="tv-bar-right">
+            <button type="button" class="tv-chip-btn desktop-only" id="tz-toggle-btn" title="点击切换美东时间 (ET) / 北京时间 (UTC+8)">
+              ET
+            </button>
+            <span class="tv-sep desktop-only"></span>
+            <button type="button" class="tv-tool-btn desktop-only" id="levels-popover-btn">点位库</button>
+            <button type="button" class="tv-tool-btn desktop-only" id="storage-popover-btn">数据库</button>
+            <button type="button" class="tv-tool-btn desktop-only" id="heatmap-popover-btn">热力图</button>
+            <span class="tv-sep desktop-only"></span>
+            <button
+              type="button"
+              class="tv-credit-btn desktop-only"
+              id="yehangshe-credit-btn"
+              title="夜航社 API Keys（K线行情 / Heatmap 独立配置与余额查询）"
+            >
+              YHS Keys
+            </button>
+            <button
+              type="button"
+              class="tv-ws-btn"
+              id="oauth-fast-btn"
+              title="实时数据源连接状态"
+            >
+              连接 WS
+            </button>
+            <button type="button" class="tv-icon-btn" id="refresh-btn" title="强制刷新最新官方 K 线">↻</button>
+          </div>
+        </div>
+
+        <span class="tv-sep desktop-xl-only"></span>
+
+        <div class="tv-row-secondary" id="tv-row-secondary">
+          <div class="tf-group" id="tf-group" role="group" aria-label="周期">
+            <button type="button" class="tf-btn" data-tf="1m">1m</button>
+            <button type="button" class="tf-btn" data-tf="2m">2m</button>
+            <button type="button" class="tf-btn active" data-tf="5m">5m</button>
+            <button type="button" class="tf-btn" data-tf="10m">10m</button>
+            <button type="button" class="tf-btn" data-tf="15m">15m</button>
+            <button type="button" class="tf-btn" data-tf="1h">1h</button>
+            <span class="sym-div"></span>
+            <button type="button" class="tf-btn" data-tf="1D" title="日线">1D</button>
+            <button type="button" class="tf-btn" data-tf="1W" title="周线">1W</button>
+            <button type="button" class="tf-btn" data-tf="1M" title="月线">1M</button>
+            <button type="button" class="tf-btn" data-tf="1Y" title="年线">1Y</button>
+          </div>
+          <span class="tv-sep"></span>
+          <button type="button" class="tv-toggle-btn active" id="toggle-sessions-btn" title="切换 Asian / London / NY 交易时段框">
+            时段框
+          </button>
+          <button type="button" class="tv-toggle-btn active" id="toggle-levels-btn" title="切换 Key Levels 关键点位水平线">
+            Key Levels
+          </button>
+          <button type="button" class="tv-toggle-btn active" id="toggle-vwap-btn" title="切换 24h VWAP">
+            VWAP
+          </button>
+          <button type="button" class="tv-toggle-btn" id="toggle-heatmap-btn" title="叠加/关闭 Dealer GEX Heatmap（兼容 1m / 5m K线）">
+            Heatmap
+          </button>
+          <button type="button" class="tv-toggle-btn" id="toggle-chart-mode-btn" title="切换 K线 / 分时面积图">
+            K线
+          </button>
+          <span class="tv-sep"></span>
+          <button type="button" class="tv-toggle-btn active" id="toggle-session-filter-btn" title="切换显示全时段 (ETH 24h) 或仅美股常规时段 (RTH 09:30-16:00 ET)">
+            全时段
+          </button>
+          <button type="button" class="tv-toggle-btn active" id="toggle-data-filter-btn" title="切换显示拟合数据（24h 合成）或仅显示交易所真实数据">
+            含拟合
+          </button>
+          <select id="vol-source-select" class="tv-select-bar" title="选择成交量与 VWAP 数据源（单源纯真实成交量，不做跨源融合）">
+            <option value="self">量:SPX</option>
+            <option value="future">量:ES</option>
+            <option value="etf">量:SPY</option>
+          </select>
+          <button type="button" class="tv-toggle-btn active mobile-tablet-only" id="toggle-aux-btn" title="切换右侧辅助价格坐标轴 (ES / SPY)">
+            副轴
+          </button>
+        </div>
+      </header>
+
+      <!-- Floating Yehangshe Dual API Keys & Credits Popover (Browser localStorage ONLY) -->
+      <div class="tv-popover compact hidden" id="yehangshe-popover">
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row">
+            <strong>夜航社 API Keys（行情 &amp; Heatmap 独立管理）</strong>
+          </div>
+          <div class="tv-pop-actions">
+            <button type="button" class="tv-close-btn" id="yehangshe-popover-close">✕</button>
+          </div>
+        </div>
+        <div class="tv-pop-body yhs-pop-body">
+          <div class="storage-note">
+            🔒 <strong>安全与独立配额</strong>：两个 API Key <strong>仅保存在当前浏览器 localStorage</strong>（绝不落盘到服务器或 DB）。K 线切到 <strong>Futu</strong> 时，仅使用下方 Heatmap Key 拉取热力图，绝不触发夜航社行情接口；两个输入框可填相同或不同 Key。
+          </div>
+
+          <div class="hm-subcard">
+            <div class="hm-subcard-head">
+              <strong>1. K 线行情 Key（仅数据源选「夜航社」时使用）</strong>
+              <div class="tv-pop-actions">
+                <span class="tv-meta-pill" id="yhs-quota-pill">未查询额度</span>
+                <button type="button" class="tv-btn-sm" id="yhs-check-quota-btn" title="调用 /v1/discover（零额度消耗）">查余额</button>
+              </div>
+            </div>
+            <div class="yhs-key-row">
+              <input
+                type="password"
+                id="yehangshe-key-input"
+                class="yhs-key-input"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="输入夜航社 行情 Key (如 sk_live_...)"
+              />
+              <button type="button" class="tv-btn-sm" id="yhs-toggle-vis-btn">显示</button>
+              <button type="button" class="primary-btn" id="yhs-save-key-btn">保存行情 Key</button>
+              <button type="button" class="tv-btn-sm" id="yhs-clear-key-btn">清除</button>
+            </div>
+            <div class="yhs-status-line" id="yhs-status-line">状态：尚未配置行情 API Key</div>
+          </div>
+
+          <div class="hm-subcard">
+            <div class="hm-subcard-head">
+              <strong>2. Heatmap 专用 Key（Futu 行情下也可独立使用）</strong>
+              <div class="tv-pop-actions">
+                <span class="tv-meta-pill" id="yhs-hm-quota-pill">未查询额度</span>
+                <button type="button" class="tv-btn-sm" id="yhs-hm-check-quota-btn" title="调用 /v1/discover（零额度消耗）">查余额</button>
+              </div>
+            </div>
+            <div class="yhs-key-row">
+              <input
+                type="password"
+                id="yehangshe-hm-key-input"
+                class="yhs-key-input"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="输入夜航社 Heatmap Key（可与行情相同或不同）"
+              />
+              <button type="button" class="tv-btn-sm" id="yhs-hm-toggle-vis-btn">显示</button>
+              <button type="button" class="tv-btn-sm" id="yhs-hm-copy-quote-btn" title="将上方行情 Key 复制到此处">同行情Key</button>
+              <button type="button" class="primary-btn" id="yhs-hm-save-key-btn">保存 Heatmap Key</button>
+              <button type="button" class="tv-btn-sm" id="yhs-hm-clear-key-btn">清除</button>
+            </div>
+            <div class="yhs-status-line" id="yhs-hm-status-line">状态：尚未配置 Heatmap API Key</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Floating Key Levels Popover (Zero permanent height cost) -->
+      <div class="tv-popover hidden" id="levels-popover">
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row">
+            <strong id="levels-popover-title">Key Levels</strong>
+            <span class="tv-meta-pill" id="levels-active-date">视野日: --</span>
+            <span class="tv-meta-pill" id="levels-basis-pill">映射: --</span>
+          </div>
+          <div class="tv-pop-actions">
+            <label class="tv-inline-check">
+              <input type="checkbox" id="levels-multi-text-checkbox" />
+              <span>行内附带 ES/SPY 价</span>
+            </label>
+            <button type="button" class="tv-close-btn" id="levels-popover-close">✕</button>
+          </div>
+        </div>
+        <div class="tv-pop-body levels-pop-grid">
+          <div class="levels-editor-wrap">
+            <textarea
+              id="levels-input"
+              rows="9"
+              spellcheck="false"
+              placeholder="按交易日输入关键点位即可自动画线，例如：&#10;2026-11-28&#10;7300 | Resistance | Strong&#10;7200 | Pivot&#10;7100 | Support | Major"
+            ></textarea>
+            <div class="levels-editor-btns">
+              <button id="levels-apply-btn" class="primary-btn" type="button" title="按当前文本全量覆盖保存到后端数据库">保存到后端 DB</button>
+              <button id="levels-merge-btn" class="tv-btn-sm" type="button" title="仅合并/更新文本中出现的日期，保留其他历史日期">合并新增日期</button>
+              <button id="levels-clear-btn" class="tv-btn-sm" type="button">清空</button>
+              <span class="levels-summary" id="levels-summary">--</span>
+            </div>
+          </div>
+          <div class="levels-preview" id="levels-preview"></div>
+        </div>
+      </div>
+
+      <!-- Floating SQLite / Cloudflare D1 Storage Popover -->
+      <div class="tv-popover hidden" id="storage-popover">
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row">
+            <strong>本地 / D1 真实行情库</strong>
+            <span class="tv-meta-pill" id="storage-db-info">加载中...</span>
+            <span class="tv-meta-pill warn hidden" id="storage-progress"></span>
+          </div>
+          <div class="tv-pop-actions">
+            <select id="backfill-group-select" class="tv-select-sm">
+              <option value="spx" selected>SPX/ES/SPY</option>
+              <option value="ndx">NDX/NQ/QQQ</option>
+              <option value="all">全部 6 标的</option>
+            </select>
+            <select id="backfill-days-select" class="tv-select-sm">
+              <option value="3">3 天</option>
+              <option value="7" selected>7 天</option>
+              <option value="15">15 天</option>
+              <option value="30">30 天</option>
+            </select>
+            <button id="backfill-start-btn" class="primary-btn" type="button">回填历史</button>
+            <button id="storage-refresh-btn" class="tv-btn-sm" type="button">刷新</button>
+            <button type="button" class="tv-close-btn" id="storage-popover-close">✕</button>
+          </div>
+        </div>
+        <div class="tv-pop-body">
+          <div class="storage-note">仅持久化官方真实 K 线（不保存任何拟合/合成数据）；兼容本地 node:sqlite 与 Cloudflare Worker + D1。</div>
+          <table class="storage-table">
+            <thead>
+              <tr>
+                <th>标的</th>
+                <th>名称</th>
+                <th>1m 真实条数</th>
+                <th>日线条数</th>
+                <th>1m 覆盖区间 (ET)</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="storage-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Floating Heatmap Control, Live 5m REST Poller & SQLite/D1 Backfill Popover -->
+      <div class="tv-popover hidden" id="heatmap-popover">
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row">
+            <strong>Dealer GEX Heatmap（K线融合 · 1m/5m 兼容）</strong>
+            <span class="tv-meta-pill" id="hm-db-info">加载中...</span>
+          </div>
+          <div class="tv-pop-actions">
+            <button type="button" class="tv-btn-sm" id="hm-open-keys-btn">配置 Keys</button>
+            <button type="button" class="tv-btn-sm" id="hm-stats-refresh-btn">刷新</button>
+            <button type="button" class="tv-close-btn" id="heatmap-popover-close">✕</button>
+          </div>
+        </div>
+        <div class="tv-pop-body hm-pop-stack">
+          <!-- 1. Overlay display settings -->
+          <div class="hm-subcard">
+            <div class="hm-ctrl-row">
+              <label class="tv-inline-check">
+                <input type="checkbox" id="hm-overlay-enable" />
+                <strong>主图叠加 Heatmap</strong>
+              </label>
+              <div class="hm-seg" id="hm-dte-group" role="group" aria-label="DTE">
+                <button type="button" class="hm-seg-btn active" data-dte="0">0DTE</button>
+                <button type="button" class="hm-seg-btn" data-dte="1">1DTE</button>
+                <button type="button" class="hm-seg-btn" data-dte="2">2DTE</button>
+                <button type="button" class="hm-seg-btn" data-dte="012">0+1+2</button>
+                <button type="button" class="hm-seg-btn" data-dte="all">全部</button>
+              </div>
+              <div class="hm-seg" id="hm-sign-group" role="group" aria-label="GEX 方向">
+                <button type="button" class="hm-seg-btn active" data-sign="all">全</button>
+                <button type="button" class="hm-seg-btn" data-sign="pos">+GEX亮黄</button>
+                <button type="button" class="hm-seg-btn" data-sign="neg">-GEX紫</button>
+              </div>
+              <div class="hm-seg" id="hm-top-group" role="group" aria-label="节点数量">
+                <button type="button" class="hm-seg-btn active" data-top="5">Top±5</button>
+                <button type="button" class="hm-seg-btn" data-top="10">Top±10</button>
+                <button type="button" class="hm-seg-btn" data-top="20">Top±20</button>
+              </div>
+              <label class="hm-opacity-inline">
+                <span>透明</span>
+                <input type="range" id="hm-opacity-slider" min="10" max="100" value="30" />
+                <span id="hm-opacity-val">30%</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- 2. Live 5m REST Poller -->
+          <div class="hm-subcard">
+            <div class="hm-subcard-head">
+              <strong>盘中 5m Top-20 REST 定时轮询（夜间/休市 0 请求，不耗 K 线额度）</strong>
+              <span class="tv-meta-pill warn" id="hm-poll-credit-est">未开启 · 预计 0 credits/日</span>
+            </div>
+            <div class="hm-ctrl-row">
+              <label class="tv-inline-check"><input type="checkbox" id="hm-poll-current" /><span>Current Ticker</span></label>
+              <label class="tv-inline-check"><input type="checkbox" id="hm-poll-spx" /><span>SPX</span></label>
+              <label class="tv-inline-check"><input type="checkbox" id="hm-poll-spy" /><span>SPY</span></label>
+              <label class="tv-inline-check"><input type="checkbox" id="hm-poll-qqq" /><span>QQQ</span></label>
+              <button type="button" class="tv-btn-sm" id="hm-poll-now-btn" style="margin-left:auto;">立即探测一次</button>
+            </div>
+            <div class="hm-note-small">
+              机制：5m 采样点（如 10:00~10:04:59）取 10:04 终值，并于 10:05 ET 后发布。轮询器在 5m 收线 +2s 携带 <code>ETag</code> 探测；未就绪 <code>503</code> 与未更新 <code>304</code> 均 <strong>0 扣费</strong>，命中即停。单标的整天 78 桶 = <strong>78 credits/日</strong>（同时勾选 SPX+SPY+QQQ 约 <strong>234 credits/日</strong>）。
+            </div>
+            <div class="hm-poll-status" id="hm-poll-status-line">轮询状态：未开启</div>
+          </div>
+
+          <!-- 3. Heatmap SQLite / D1 Stats & Manual Date-Range History Backfill -->
+          <div class="hm-subcard">
+            <div class="hm-subcard-head">
+              <strong>Heatmap 压缩库（data/heatmap.db · 兼容 Cloudflare D1）</strong>
+              <span class="tv-meta-pill warn hidden" id="hm-bf-progress"></span>
+            </div>
+            <table class="storage-table" style="margin-bottom:8px;">
+              <thead>
+                <tr>
+                  <th>标的</th>
+                  <th>5m 桶数</th>
+                  <th>1m 桶数</th>
+                  <th>覆盖日期</th>
+                </tr>
+              </thead>
+              <tbody id="hm-db-tbody"></tbody>
+            </table>
+            <div class="hm-ctrl-row">
+              <span style="font-weight:600;">手动 5m Top-20 补录:</span>
+              <label class="tv-inline-check"><input type="checkbox" id="hm-bf-spx" checked /><span>SPX</span></label>
+              <label class="tv-inline-check"><input type="checkbox" id="hm-bf-spy" /><span>SPY</span></label>
+              <label class="tv-inline-check"><input type="checkbox" id="hm-bf-qqq" /><span>QQQ</span></label>
+              <input type="date" id="hm-bf-start" class="tv-select-sm" />
+              <span>~</span>
+              <input type="date" id="hm-bf-end" class="tv-select-sm" />
+              <select id="hm-bf-dte" class="tv-select-sm">
+                <option value="nearest3" selected>最近3到期日</option>
+                <option value="0dte">仅0DTE</option>
+              </select>
+              <span class="tv-meta-pill" id="hm-bf-est-pill">预估计算中...</span>
+              <button type="button" class="primary-btn" id="hm-bf-start-btn" style="margin-left:auto;">确认补录 (扣Credit)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Full-bleed K-line chart area -->
+      <main class="tv-main" id="panel-main"></main>
+
+      <!-- TradingView-style Mobile Bottom Navigation Bar (<= 680px) -->
+      <nav class="tv-mobile-bottom-bar mobile-only" id="tv-mobile-bottom-bar" aria-label="移动端快捷菜单">
+        <button type="button" class="tv-mob-nav-btn" id="mob-nav-layers">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+            <polyline points="2 12 12 17 22 12"></polyline>
+            <polyline points="2 17 12 22 22 17"></polyline>
+          </svg>
+          <span>图层</span>
+        </button>
+        <button type="button" class="tv-mob-nav-btn" id="mob-nav-levels">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="3" y1="7" x2="21" y2="7"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="17" x2="15" y2="17"></line>
+          </svg>
+          <span>点位</span>
+        </button>
+        <button type="button" class="tv-mob-nav-btn" id="mob-nav-heatmap">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+          </svg>
+          <span>热力图</span>
+        </button>
+        <button type="button" class="tv-mob-nav-btn" id="mob-nav-storage">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+            <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+          </svg>
+          <span>数据库</span>
+        </button>
+        <button type="button" class="tv-mob-nav-btn" id="mob-nav-more">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="5" cy="12" r="1.4"></circle>
+            <circle cx="12" cy="12" r="1.4"></circle>
+            <circle cx="19" cy="12" r="1.4"></circle>
+          </svg>
+          <span>更多</span>
+        </button>
+      </nav>
+
+      <!-- Mobile Bottom Sheet Backdrop -->
+      <div class="tv-sheet-backdrop hidden" id="tv-sheet-backdrop"></div>
+
+      <!-- Mobile Sheet 1: Symbol & Provider -->
+      <div class="tv-mobile-sheet hidden" id="mobile-sym-sheet" role="dialog" aria-label="选择标的与数据源">
+        <div class="tv-sheet-handle"></div>
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row"><strong>标的与数据源</strong></div>
+          <button type="button" class="tv-close-btn" data-close-sheet="mobile-sym-sheet">✕</button>
+        </div>
+        <div class="tv-sheet-body">
+          <div class="tv-sheet-section">
+            <div class="tv-sheet-label">数据源</div>
+            <div class="tv-sheet-seg" id="mob-provider-group">
+              <button type="button" class="tv-sheet-seg-btn active" data-provider="futu">Futu (富途云端)</button>
+              <button type="button" class="tv-sheet-seg-btn" data-provider="yehangshe">夜航社</button>
+            </div>
+          </div>
+          <div class="tv-sheet-section">
+            <div class="tv-sheet-label">交易标的</div>
+            <div class="tv-sheet-grid cols-3" id="mob-sym-grid">
+              <button type="button" class="tv-sheet-card active" data-sym="US..SPX">
+                <span class="tv-sheet-card-title">SPX</span>
+                <span class="tv-sheet-card-sub">标普500</span>
+              </button>
+              <button type="button" class="tv-sheet-card" data-sym="US.ESmain">
+                <span class="tv-sheet-card-title">ES</span>
+                <span class="tv-sheet-card-sub">标普期货</span>
+              </button>
+              <button type="button" class="tv-sheet-card" data-sym="US.SPY">
+                <span class="tv-sheet-card-title">SPY</span>
+                <span class="tv-sheet-card-sub">标普ETF</span>
+              </button>
+              <button type="button" class="tv-sheet-card" data-sym="US..NDX">
+                <span class="tv-sheet-card-title">NDX</span>
+                <span class="tv-sheet-card-sub">纳指100</span>
+              </button>
+              <button type="button" class="tv-sheet-card" data-sym="US.NQmain">
+                <span class="tv-sheet-card-title">NQ</span>
+                <span class="tv-sheet-card-sub">纳指期货</span>
+              </button>
+              <button type="button" class="tv-sheet-card" data-sym="US.QQQ">
+                <span class="tv-sheet-card-title">QQQ</span>
+                <span class="tv-sheet-card-sub">纳指ETF</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mobile Sheet 2: Timeframe -->
+      <div class="tv-mobile-sheet hidden" id="mobile-tf-sheet" role="dialog" aria-label="选择周期">
+        <div class="tv-sheet-handle"></div>
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row"><strong>K 线周期</strong></div>
+          <button type="button" class="tv-close-btn" data-close-sheet="mobile-tf-sheet">✕</button>
+        </div>
+        <div class="tv-sheet-body" id="mob-tf-grid">
+          <div class="tv-sheet-section">
+            <div class="tv-sheet-label">分钟 / 小时</div>
+            <div class="tv-sheet-grid cols-3">
+              <button type="button" class="tv-sheet-card" data-tf="1m"><span class="tv-sheet-card-title">1m</span></button>
+              <button type="button" class="tv-sheet-card" data-tf="2m"><span class="tv-sheet-card-title">2m</span></button>
+              <button type="button" class="tv-sheet-card active" data-tf="5m"><span class="tv-sheet-card-title">5m</span></button>
+              <button type="button" class="tv-sheet-card" data-tf="10m"><span class="tv-sheet-card-title">10m</span></button>
+              <button type="button" class="tv-sheet-card" data-tf="15m"><span class="tv-sheet-card-title">15m</span></button>
+              <button type="button" class="tv-sheet-card" data-tf="1h"><span class="tv-sheet-card-title">1h</span></button>
+            </div>
+          </div>
+          <div class="tv-sheet-section">
+            <div class="tv-sheet-label">日 / 周 / 月 / 年</div>
+            <div class="tv-sheet-grid cols-4">
+              <button type="button" class="tv-sheet-card" data-tf="1D"><span class="tv-sheet-card-title">1D</span></button>
+              <button type="button" class="tv-sheet-card" data-tf="1W"><span class="tv-sheet-card-title">1W</span></button>
+              <button type="button" class="tv-sheet-card" data-tf="1M"><span class="tv-sheet-card-title">1M</span></button>
+              <button type="button" class="tv-sheet-card" data-tf="1Y"><span class="tv-sheet-card-title">1Y</span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mobile Sheet 3: Layers & Chart Settings -->
+      <div class="tv-mobile-sheet hidden" id="mobile-layers-sheet" role="dialog" aria-label="图层与显示设置">
+        <div class="tv-sheet-handle"></div>
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row"><strong>图层与显示</strong></div>
+          <button type="button" class="tv-close-btn" data-close-sheet="mobile-layers-sheet">✕</button>
+        </div>
+        <div class="tv-sheet-body">
+          <div class="tv-sheet-section">
+            <div class="tv-sheet-label">叠加图层</div>
+            <div class="tv-sheet-grid cols-2">
+              <button type="button" class="tv-sheet-toggle active" id="mob-toggle-sessions">
+                <span>时段框</span>
+                <span class="tv-sheet-pill">开</span>
+              </button>
+              <button type="button" class="tv-sheet-toggle active" id="mob-toggle-levels">
+                <span>Key Levels</span>
+                <span class="tv-sheet-pill">开</span>
+              </button>
+              <button type="button" class="tv-sheet-toggle active" id="mob-toggle-vwap">
+                <span>24h VWAP</span>
+                <span class="tv-sheet-pill">开</span>
+              </button>
+              <button type="button" class="tv-sheet-toggle" id="mob-toggle-heatmap">
+                <span>Heatmap</span>
+                <span class="tv-sheet-pill">关</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="tv-sheet-section">
+            <div class="tv-sheet-label">图表与过滤</div>
+            <div class="tv-sheet-grid cols-2">
+              <button type="button" class="tv-sheet-toggle" id="mob-toggle-chart-mode">
+                <span>图表模式</span>
+                <span class="tv-sheet-pill" id="mob-chart-mode-val">K线</span>
+              </button>
+              <button type="button" class="tv-sheet-toggle" id="mob-toggle-aux">
+                <span>辅助副轴</span>
+                <span class="tv-sheet-pill" id="mob-aux-val">关</span>
+              </button>
+              <button type="button" class="tv-sheet-toggle active" id="mob-toggle-session-filter">
+                <span>交易时段</span>
+                <span class="tv-sheet-pill" id="mob-session-filter-val">全时段</span>
+              </button>
+              <button type="button" class="tv-sheet-toggle active" id="mob-toggle-data-filter">
+                <span>数据来源</span>
+                <span class="tv-sheet-pill" id="mob-data-filter-val">含拟合</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="tv-sheet-section" id="mob-vol-source-section">
+            <div class="tv-sheet-label">成交量与 VWAP 数据源</div>
+            <div class="tv-sheet-seg" id="mob-vol-source-group"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mobile Sheet 4: More / System -->
+      <div class="tv-mobile-sheet hidden" id="mobile-more-sheet" role="dialog" aria-label="系统与工具">
+        <div class="tv-sheet-handle"></div>
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row"><strong>系统与工具</strong></div>
+          <button type="button" class="tv-close-btn" data-close-sheet="mobile-more-sheet">✕</button>
+        </div>
+        <div class="tv-sheet-body">
+          <div class="tv-sheet-list">
+            <button type="button" class="tv-sheet-row-btn" id="mob-tz-toggle-btn">
+              <span class="tv-sheet-row-title">图表时区</span>
+              <span class="tv-meta-pill" id="mob-tz-val">ET (美东)</span>
+            </button>
+            <button type="button" class="tv-sheet-row-btn" id="mob-yhs-keys-btn">
+              <span class="tv-sheet-row-title">夜航社 API Keys &amp; 额度</span>
+              <span class="tv-meta-pill" id="mob-yhs-keys-val">YHS Keys</span>
+            </button>
+            <button type="button" class="tv-sheet-row-btn" id="mob-ws-btn">
+              <span class="tv-sheet-row-title">实时连接 (WS / OAuth)</span>
+              <span class="tv-meta-pill" id="mob-ws-val">连接 WS</span>
+            </button>
+            <button type="button" class="tv-sheet-row-btn" id="mob-refresh-btn">
+              <span class="tv-sheet-row-title">强制刷新最新官方 K 线</span>
+              <span class="tv-meta-pill">↻ 刷新</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

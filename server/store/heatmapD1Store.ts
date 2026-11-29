@@ -1,0 +1,340 @@
+import { decodeHeatmapPayload, encodeHeatmapPayload } from '../../shared/heatmapCodec.ts';
+import type {
+  HeatmapBucketRecord,
+  HeatmapIntervalSec,
+  HeatmapStatsResponse,
+  HeatmapTicker,
+  HeatmapTickerStat,
+} from '../../shared/types.ts';
+import type { D1DatabaseLike, D1HttpConfig } from './d1Store.ts';
+import type { HeatmapRangeQuery, HeatmapStore } from './heatmapTypes.ts';
+
+const TRACKED_HEATMAP_TICKERS: readonly HeatmapTicker[] = ['SPX', 'SPY', 'QQQ'];
+
+interface SqlExecutor {
+  queryAll<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  run(sql: string, params?: unknown[]): Promise<void>;
+  batch(stmts: Array<{ sql: string; params: unknown[] }>): Promise<void>;
+}
+
+class D1BindingExec implements SqlExecutor {
+  private readonly db: D1DatabaseLike;
+
+  constructor(db: D1DatabaseLike) {
+    this.db = db;
+  }
+
+  async queryAll<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    const res = await this.db.prepare(sql).bind(...params).all<T>();
+    return res.results ?? [];
+  }
+
+  async run(sql: string, params: unknown[] = []): Promise<void> {
+    await this.db.prepare(sql).bind(...params).run();
+  }
+
+  async batch(stmts: Array<{ sql: string; params: unknown[] }>): Promise<void> {
+    const chunkSize = 80;
+    for (let i = 0; i < stmts.length; i += chunkSize) {
+      const slice = stmts.slice(i, i + chunkSize);
+      await this.db.batch(slice.map((s) => this.db.prepare(s.sql).bind(...s.params)));
+    }
+  }
+}
+
+class D1HttpExec implements SqlExecutor {
+  private readonly endpoint: string;
+  private readonly apiToken: string;
+
+  constructor(cfg: D1HttpConfig) {
+    this.endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfg.accountId)}/d1/database/${encodeURIComponent(cfg.databaseId)}/query`;
+    this.apiToken = cfg.apiToken;
+  }
+
+  async queryAll<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    const res = await fetch(this.endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ sql, params }),
+    });
+    const json = (await res.json()) as {
+      success?: boolean;
+      errors?: Array<{ message?: string }>;
+      result?: Array<{ results?: T[] }>;
+    };
+    if (!res.ok || json.success === false) {
+      const msg = json.errors?.map((e) => e.message).join('; ') || `HTTP ${res.status}`;
+      throw new Error(`Cloudflare D1 HTTP error: ${msg}`);
+    }
+    return json.result?.[0]?.results ?? [];
+  }
+
+  async run(sql: string, params: unknown[] = []): Promise<void> {
+    await this.queryAll(sql, params);
+  }
+
+  async batch(stmts: Array<{ sql: string; params: unknown[] }>): Promise<void> {
+    for (const s of stmts) {
+      await this.queryAll(s.sql, s.params);
+    }
+  }
+}
+
+interface RawD1BucketRow {
+  ticker: HeatmapTicker;
+  interval_sec: number;
+  time_sec: number;
+  session_date: string;
+  expiration: string;
+  dte_td: number;
+  spot_usd: number | null;
+  codec: number;
+  payload: string;
+  source: string;
+}
+
+class BaseD1HeatmapStore implements HeatmapStore {
+  readonly backendName: string;
+  readonly locationLabel: string;
+  private readonly exec: SqlExecutor;
+
+  constructor(backendName: string, locationLabel: string, exec: SqlExecutor) {
+    this.backendName = backendName;
+    this.locationLabel = locationLabel;
+    this.exec = exec;
+  }
+
+  async init(): Promise<void> {
+    const ddls = [
+      `CREATE TABLE IF NOT EXISTS heatmap_buckets (
+        ticker TEXT NOT NULL,
+        interval_sec INTEGER NOT NULL,
+        time_sec INTEGER NOT NULL,
+        session_date TEXT NOT NULL,
+        expiration TEXT NOT NULL,
+        dte_td INTEGER NOT NULL,
+        spot_usd REAL,
+        cell_count INTEGER NOT NULL DEFAULT 0,
+        codec INTEGER NOT NULL DEFAULT 1,
+        payload TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'yehangshe-5m',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (ticker, interval_sec, time_sec, expiration)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_hm_buckets_lookup ON heatmap_buckets(ticker, interval_sec, session_date, time_sec)`,
+      `CREATE INDEX IF NOT EXISTS idx_hm_buckets_dte ON heatmap_buckets(ticker, interval_sec, dte_td, time_sec)`,
+    ];
+    for (const sql of ddls) {
+      await this.exec.run(sql);
+    }
+  }
+
+  async upsertBuckets(buckets: readonly HeatmapBucketRecord[]): Promise<number> {
+    if (buckets.length === 0) return 0;
+    const encoded = await Promise.all(
+      buckets.map(async (b) => ({
+        b,
+        packed: await encodeHeatmapPayload(b.cells),
+      })),
+    );
+
+    const now = Date.now();
+    // 8 rows * 12 params = 96 params (strictly under D1's 100-parameter limit)
+    const rowsPerStmt = 8;
+    const stmts: Array<{ sql: string; params: unknown[] }> = [];
+
+    for (let i = 0; i < encoded.length; i += rowsPerStmt) {
+      const slice = encoded.slice(i, i + rowsPerStmt);
+      const placeholders = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+      const params: unknown[] = [];
+      for (const { b, packed } of slice) {
+        params.push(
+          b.ticker,
+          b.intervalSec,
+          b.timeSec,
+          b.sessionDate,
+          b.expiration,
+          b.dteTd,
+          b.spotUsd,
+          packed.cellCount,
+          packed.codec,
+          packed.payload,
+          b.source,
+          now,
+        );
+      }
+      stmts.push({
+        sql: `INSERT INTO heatmap_buckets (
+                ticker, interval_sec, time_sec, session_date, expiration, dte_td,
+                spot_usd, cell_count, codec, payload, source, updated_at
+              ) VALUES ${placeholders}
+              ON CONFLICT(ticker, interval_sec, time_sec, expiration) DO UPDATE SET
+                session_date = excluded.session_date,
+                dte_td = excluded.dte_td,
+                spot_usd = COALESCE(excluded.spot_usd, heatmap_buckets.spot_usd),
+                cell_count = excluded.cell_count,
+                codec = excluded.codec,
+                payload = excluded.payload,
+                source = excluded.source,
+                updated_at = excluded.updated_at`,
+        params,
+      });
+    }
+
+    await this.exec.batch(stmts);
+    return encoded.length;
+  }
+
+  async getBucketsRange(query: HeatmapRangeQuery): Promise<HeatmapBucketRecord[]> {
+    const clauses: string[] = [
+      'ticker = ?',
+      'interval_sec = ?',
+      'time_sec >= ?',
+      'time_sec <= ?',
+    ];
+    const params: unknown[] = [query.ticker, query.intervalSec, query.fromSec, query.toSec];
+
+    if (query.expiration) {
+      clauses.push('expiration = ?');
+      params.push(query.expiration);
+    } else if (query.dteFilter === '0' || query.dteFilter === '1' || query.dteFilter === '2') {
+      clauses.push('dte_td = ?');
+      params.push(Number(query.dteFilter));
+    } else if (query.dteFilter === '012') {
+      clauses.push('dte_td IN (0, 1, 2)');
+    }
+
+    const rows = await this.exec.queryAll<RawD1BucketRow>(
+      `SELECT ticker, interval_sec, time_sec, session_date, expiration, dte_td, spot_usd, codec, payload, source
+       FROM heatmap_buckets
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY time_sec ASC, dte_td ASC, expiration ASC`,
+      params,
+    );
+
+    return Promise.all(
+      rows.map(async (r) => ({
+        ticker: r.ticker,
+        intervalSec: (r.interval_sec === 60 ? 60 : 300) as HeatmapIntervalSec,
+        timeSec: r.time_sec,
+        sessionDate: r.session_date,
+        expiration: r.expiration,
+        dteTd: r.dte_td,
+        spotUsd: r.spot_usd,
+        source: r.source,
+        cells: await decodeHeatmapPayload(r.codec, r.payload),
+      })),
+    );
+  }
+
+  async getLatestBucketTimeSec(
+    ticker: HeatmapTicker,
+    intervalSec: HeatmapIntervalSec,
+  ): Promise<number | null> {
+    const rows = await this.exec.queryAll<{ max_t: number | null }>(
+      'SELECT MAX(time_sec) AS max_t FROM heatmap_buckets WHERE ticker = ? AND interval_sec = ?',
+      [ticker, intervalSec],
+    );
+    return rows[0]?.max_t ?? null;
+  }
+
+  async getExistingDates(
+    ticker: HeatmapTicker,
+    intervalSec: HeatmapIntervalSec,
+    startDate: string,
+    endDate: string,
+    minBucketsPerDay = 40,
+  ): Promise<Set<string>> {
+    const rows = await this.exec.queryAll<{ session_date: string; cnt: number }>(
+      `SELECT session_date, COUNT(DISTINCT time_sec) AS cnt
+       FROM heatmap_buckets
+       WHERE ticker = ? AND interval_sec = ? AND session_date >= ? AND session_date <= ?
+       GROUP BY session_date
+       HAVING cnt >= ?`,
+      [ticker, intervalSec, startDate, endDate, minBucketsPerDay],
+    );
+    return new Set(rows.map((r) => r.session_date));
+  }
+
+  async getStats(
+    backfillRunning: boolean,
+    backfillProgress: string | null,
+  ): Promise<HeatmapStatsResponse> {
+    const rows = await this.exec.queryAll<{
+      ticker: HeatmapTicker;
+      interval_sec: number;
+      bucket_cnt: number;
+      date_cnt: number;
+      min_d: string | null;
+      max_d: string | null;
+      max_t: number | null;
+    }>(
+      `SELECT ticker,
+              interval_sec,
+              COUNT(DISTINCT time_sec) AS bucket_cnt,
+              COUNT(DISTINCT session_date) AS date_cnt,
+              MIN(session_date) AS min_d,
+              MAX(session_date) AS max_d,
+              MAX(time_sec) AS max_t
+       FROM heatmap_buckets
+       GROUP BY ticker, interval_sec`,
+    );
+
+    const byTicker = new Map<HeatmapTicker, HeatmapTickerStat>();
+    for (const t of TRACKED_HEATMAP_TICKERS) {
+      byTicker.set(t, {
+        ticker: t,
+        bucket5mCount: 0,
+        bucket1mCount: 0,
+        dateCount5m: 0,
+        dateCount1m: 0,
+        minDate: null,
+        maxDate: null,
+        latestTimeSec: null,
+      });
+    }
+
+    for (const r of rows) {
+      const stat = byTicker.get(r.ticker);
+      if (!stat) continue;
+      if (r.interval_sec === 60) {
+        stat.bucket1mCount = r.bucket_cnt;
+        stat.dateCount1m = r.date_cnt;
+      } else {
+        stat.bucket5mCount = r.bucket_cnt;
+        stat.dateCount5m = r.date_cnt;
+      }
+      if (r.min_d && (!stat.minDate || r.min_d < stat.minDate)) stat.minDate = r.min_d;
+      if (r.max_d && (!stat.maxDate || r.max_d > stat.maxDate)) stat.maxDate = r.max_d;
+      if (r.max_t !== null && (stat.latestTimeSec === null || r.max_t > stat.latestTimeSec)) {
+        stat.latestTimeSec = r.max_t;
+      }
+    }
+
+    return {
+      backendName: this.backendName,
+      dbSizeBytes: 0,
+      backfillRunning,
+      backfillProgress,
+      tickers: Array.from(byTicker.values()),
+    };
+  }
+}
+
+export function createD1BindingHeatmapStore(
+  db: D1DatabaseLike,
+  name = 'Cloudflare D1',
+): HeatmapStore {
+  return new BaseD1HeatmapStore('cloudflare-d1', name, new D1BindingExec(db));
+}
+
+export function createD1HttpHeatmapStore(cfg: D1HttpConfig): HeatmapStore {
+  return new BaseD1HeatmapStore(
+    'cloudflare-d1-http',
+    `D1(${cfg.databaseId.slice(0, 8)}...)`,
+    new D1HttpExec(cfg),
+  );
+}
