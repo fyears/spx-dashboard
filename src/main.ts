@@ -38,9 +38,13 @@ import type { KeyLevel } from './keyLevels.ts';
 import { YehangsheBrowserWsClient } from './yehangsheWs.ts';
 import type { YehangsheWsState } from './yehangsheWs.ts';
 import { YehangsheWsPersister } from './yehangsheWsPersister.ts';
+import { FutuBrowserWsClient } from './futuBrowserWs.ts';
+import type { WsConnectionState } from '../shared/types.ts';
 import {
+  STORAGE_KEY_FUTU_OAUTH,
   clearPendingFutuOAuth,
   clearStoredFutuOAuth,
+  getStoredFutuOAuth,
   installApiAuthFetchInterceptor,
   loadPendingFutuOAuth,
   savePendingFutuOAuth,
@@ -226,6 +230,11 @@ let yehangsheQuotaTimer: number | null = null;
 
 let activeSymbol: TrackedSymbol = 'US..SPX';
 let activeStream: EventSource | null = null;
+let isWorkerRuntime = false;
+let workerPollTimer: number | null = null;
+let streamConnectSeq = 0;
+let futuBrowserWsState: WsConnectionState = 'disconnected';
+let futuBrowserWsDetail = '';
 let liveTradingDate = '';
 let currentViewportDate: string | null = null;
 let levelsByDate = new Map<string, KeyLevel[]>();
@@ -287,6 +296,20 @@ let fetchHeatmapStatsFn: (() => Promise<void>) | null = null;
 const yhsWsPersister = new YehangsheWsPersister();
 yhsWsPersister.init();
 let prevYhsWsState: YehangsheWsState = 'disconnected';
+
+const futuBrowserWsClient = new FutuBrowserWsClient({
+  onStatus: (state, detail) => {
+    futuBrowserWsState = state;
+    futuBrowserWsDetail = detail;
+    if (activeProvider === 'futu' && latestTransport) {
+      renderTransportStatus(latestTransport, liveTradingDate);
+    }
+  },
+  onTick: (tick) => {
+    if (activeProvider !== 'futu') return;
+    panel.applyLiveExternalTick(tick);
+  },
+});
 
 const yhsWsClient = new YehangsheBrowserWsClient({
   onStatus: (state, detail) => {
@@ -903,10 +926,7 @@ function initToolbarControls(): void {
     syncTopCreditBtn();
 
     if (provider === 'yehangshe') {
-      if (activeStream) {
-        activeStream.close();
-        activeStream = null;
-      }
+      stopFutuStreamAndWs();
       if (!YEHANGSHE_SYMBOLS.includes(activeSymbol)) {
         applySymbol(
           activeSymbol === 'US..NDX' || activeSymbol === 'US.NQmain' ? 'US.QQQ' : 'US..SPX',
@@ -1538,66 +1558,165 @@ function initStoragePanel(): void {
   void fetchStorageStats();
 }
 
+function stopFutuStreamAndWs(): void {
+  streamConnectSeq += 1;
+  if (activeStream) {
+    activeStream.close();
+    activeStream = null;
+  }
+  if (workerPollTimer !== null) {
+    window.clearTimeout(workerPollTimer);
+    workerPollTimer = null;
+  }
+  futuBrowserWsClient.stop('已切换数据源');
+}
+
 function renderTransportStatus(transport: TransportStatus, tradingDate: string): void {
-  latestTransport = transport;
+  const effectiveAuthorized = transport.oauthAuthorized || (isWorkerRuntime && Boolean(getStoredFutuOAuth()));
+  const effectiveWsState: WsConnectionState = isWorkerRuntime
+    ? effectiveAuthorized
+      ? futuBrowserWsState
+      : 'disconnected'
+    : transport.wsState;
+  latestTransport = {
+    ...transport,
+    oauthAuthorized: effectiveAuthorized,
+    wsState: effectiveWsState,
+  };
   liveTradingDate = tradingDate;
 
-  if (transport.oauthAuthorized) {
+  if (effectiveAuthorized) {
     oauthFastBtn.classList.add('active');
-    const wsTxt = transport.wsState === 'connected' ? 'WS 实时' : `云端(${transport.wsState})`;
+    const wsTxt =
+      effectiveWsState === 'connected'
+        ? 'WS 实时'
+        : effectiveWsState === 'connecting' || effectiveWsState === 'authenticating'
+          ? 'WS 连接中'
+          : isWorkerRuntime
+            ? '云端 REST'
+            : `云端(${effectiveWsState})`;
     oauthFastBtn.textContent = wsTxt;
-    oauthFastBtn.title = `纯云端只读 (${transport.oauthScope}) · 零本地客户端；点击断开`;
+    oauthFastBtn.title = `纯云端只读 (${transport.oauthScope})${futuBrowserWsDetail ? ` · ${futuBrowserWsDetail}` : ''}；点击断开`;
+    if (effectiveWsState === 'connected') {
+      connDot.className = 'dot live';
+    }
   } else {
     oauthFastBtn.classList.remove('active');
     oauthFastBtn.textContent = '授权云端 WS';
     oauthFastBtn.title = '授权富途纯只读 quote:read 以启用云端 WebSocket 实时推流';
   }
+  mobWsVal.textContent = oauthFastBtn.textContent || '连接 WS';
+}
+
+function scheduleWorkerSnapshotPoll(seq: number, streamSymbol: TrackedSymbol): void {
+  if (workerPollTimer !== null) {
+    window.clearTimeout(workerPollTimer);
+    workerPollTimer = null;
+  }
+  const delayMs = getStoredFutuOAuth() ? 15_000 : 30_000;
+  workerPollTimer = window.setTimeout(() => {
+    workerPollTimer = null;
+    if (seq !== streamConnectSeq || activeProvider !== 'futu' || activeSymbol !== streamSymbol) {
+      return;
+    }
+    void fetchFutuWorkerSnapshot(seq, streamSymbol);
+  }, delayMs);
+}
+
+async function fetchFutuWorkerSnapshot(seq: number, streamSymbol: TrackedSymbol): Promise<void> {
+  try {
+    const res = await fetch(
+      `/api/snapshot?symbol=${encodeURIComponent(streamSymbol)}&provider=futu`,
+    );
+    if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
+    if (res.headers.get('X-Dashboard-Runtime') === 'worker') {
+      isWorkerRuntime = true;
+    }
+    if (!res.ok) {
+      connDot.className = 'dot offline';
+      if (isWorkerRuntime) scheduleWorkerSnapshotPoll(seq, streamSymbol);
+      return;
+    }
+    const snap = (await res.json()) as DashboardSnapshot;
+    if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
+    connDot.className = 'dot live';
+    renderTransportStatus(snap.transport, snap.live.liveTradingDate);
+    panel.applySnapshot(snap);
+
+    if (isWorkerRuntime) {
+      if (snap.transport.oauthAuthorized || getStoredFutuOAuth()) {
+        futuBrowserWsClient.start();
+      } else {
+        futuBrowserWsClient.stop('未授权');
+      }
+      scheduleWorkerSnapshotPoll(seq, streamSymbol);
+    }
+  } catch {
+    if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
+    connDot.className = 'dot offline';
+    if (isWorkerRuntime) scheduleWorkerSnapshotPoll(seq, streamSymbol);
+  }
 }
 
 function connectStream(): void {
+  streamConnectSeq += 1;
+  const seq = streamConnectSeq;
   if (activeStream) {
     activeStream.close();
     activeStream = null;
   }
+  if (workerPollTimer !== null) {
+    window.clearTimeout(workerPollTimer);
+    workerPollTimer = null;
+  }
   const streamSymbol = activeSymbol;
-  const es = new EventSource(`/api/stream?symbol=${encodeURIComponent(streamSymbol)}`);
-  activeStream = es;
 
-  es.onopen = () => {
-    if (activeStream !== es) return;
-    connDot.className = 'dot live';
-  };
+  void (async () => {
+    await fetchFutuWorkerSnapshot(seq, streamSymbol);
+    if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
+    // On Cloudflare Worker (stateless), authenticated fetch polling + browser-direct Futu WS
+    // replaces EventSource (which cannot send the X-Futu-OAuth header).
+    if (isWorkerRuntime) return;
 
-  es.addEventListener('snapshot', (ev: MessageEvent<string>) => {
-    if (activeStream !== es) return;
-    const snap = JSON.parse(ev.data) as DashboardSnapshot;
-    connDot.className = 'dot live';
-    renderTransportStatus(snap.transport, snap.live.liveTradingDate);
-    panel.applySnapshot(snap);
-  });
+    const es = new EventSource(`/api/stream?symbol=${encodeURIComponent(streamSymbol)}`);
+    activeStream = es;
 
-  es.addEventListener('tick', (ev: MessageEvent<string>) => {
-    if (activeStream !== es) return;
-    const tick = JSON.parse(ev.data) as TickEvent;
-    connDot.className = 'dot live';
-    renderTransportStatus(tick.transport, tick.live.liveTradingDate);
-    panel.applyTick(tick);
-  });
+    es.onopen = () => {
+      if (activeStream !== es) return;
+      connDot.className = 'dot live';
+    };
 
-  es.addEventListener('storage', (ev: MessageEvent<string>) => {
-    if (activeStream !== es) return;
-    renderStorageStats(JSON.parse(ev.data) as StorageStatsResponse);
-  });
+    es.addEventListener('snapshot', (ev: MessageEvent<string>) => {
+      if (activeStream !== es) return;
+      const snap = JSON.parse(ev.data) as DashboardSnapshot;
+      connDot.className = 'dot live';
+      renderTransportStatus(snap.transport, snap.live.liveTradingDate);
+      panel.applySnapshot(snap);
+    });
 
-  es.addEventListener('levels', (ev: MessageEvent<string>) => {
-    if (activeStream !== es) return;
-    applyLevelsFromApiResponse(JSON.parse(ev.data) as LevelsApiResponse, '后端同步');
-  });
+    es.addEventListener('tick', (ev: MessageEvent<string>) => {
+      if (activeStream !== es) return;
+      const tick = JSON.parse(ev.data) as TickEvent;
+      connDot.className = 'dot live';
+      renderTransportStatus(tick.transport, tick.live.liveTradingDate);
+      panel.applyTick(tick);
+    });
 
-  es.onerror = () => {
-    if (activeStream !== es) return;
-    connDot.className = 'dot offline';
-  };
+    es.addEventListener('storage', (ev: MessageEvent<string>) => {
+      if (activeStream !== es) return;
+      renderStorageStats(JSON.parse(ev.data) as StorageStatsResponse);
+    });
+
+    es.addEventListener('levels', (ev: MessageEvent<string>) => {
+      if (activeStream !== es) return;
+      applyLevelsFromApiResponse(JSON.parse(ev.data) as LevelsApiResponse, '后端同步');
+    });
+
+    es.onerror = () => {
+      if (activeStream !== es) return;
+      connDot.className = 'dot offline';
+    };
+  })();
 }
 
 refreshBtn.addEventListener('click', async () => {
@@ -1649,8 +1768,12 @@ oauthFastBtn.addEventListener('click', async () => {
   if (latestTransport?.oauthAuthorized) {
     if (!window.confirm('确定断开富途云端只读 OAuth 授权吗？')) return;
     clearStoredFutuOAuth();
+    futuBrowserWsClient.stop('已断开授权');
     await fetch('/api/oauth/logout', { method: 'POST' });
-    renderTransportStatus({ ...latestTransport, oauthAuthorized: false }, liveTradingDate);
+    renderTransportStatus(
+      { ...latestTransport, oauthAuthorized: false, wsState: 'disconnected' },
+      liveTradingDate,
+    );
     return;
   }
   oauthFastBtn.disabled = true;
@@ -1666,7 +1789,10 @@ oauthFastBtn.addEventListener('click', async () => {
       if (data.pending) {
         savePendingFutuOAuth(data.pending);
       }
-      window.open(data.authUrl, '_blank');
+      const popup = window.open(data.authUrl, '_blank');
+      if (!popup) {
+        window.location.href = data.authUrl;
+      }
     } else {
       window.alert(`发起授权失败: ${data.error ?? '未知错误'}`);
     }
@@ -1675,11 +1801,53 @@ oauthFastBtn.addEventListener('click', async () => {
   }
 });
 
+let oauthSyncInFlight = false;
+async function completeFutuOAuthSync(): Promise<void> {
+  if (oauthSyncInFlight || !getStoredFutuOAuth()) return;
+  oauthSyncInFlight = true;
+  try {
+    if (isWorkerRuntime && activeProvider === 'futu') {
+      futuBrowserWsClient.start();
+    }
+    const refreshRes = await fetch(
+      `/api/refresh?symbol=${encodeURIComponent(activeSymbol)}&provider=futu`,
+      { method: 'POST' },
+    );
+    if (refreshRes.ok) {
+      const snap = (await refreshRes.json()) as DashboardSnapshot;
+      if (activeProvider === 'futu') {
+        renderTransportStatus(snap.transport, snap.live.liveTradingDate);
+        panel.applySnapshot(snap);
+      }
+      void fetchStorageStats();
+    }
+  } finally {
+    oauthSyncInFlight = false;
+  }
+}
+
+window.addEventListener('storage', (ev) => {
+  if (ev.key === STORAGE_KEY_FUTU_OAUTH && ev.newValue) {
+    void completeFutuOAuthSync();
+  }
+});
+
 window.addEventListener('message', async (ev) => {
   if (ev.origin !== window.location.origin) return;
-  const payload = ev.data as { type?: string; code?: string; state?: string } | string | null;
+  const payload = ev.data as
+    | { type?: string; code?: string; state?: string; oauthData?: unknown }
+    | string
+    | null;
   if (payload === 'futu-oauth-ok') {
-    void fetch('/api/refresh', { method: 'POST' });
+    void completeFutuOAuthSync();
+    return;
+  }
+  if (payload && typeof payload === 'object' && payload.type === 'futu-oauth-done') {
+    if (payload.oauthData) {
+      setStoredFutuOAuth(payload.oauthData);
+      clearPendingFutuOAuth();
+    }
+    await completeFutuOAuthSync();
     return;
   }
   if (
@@ -1702,12 +1870,7 @@ window.addEventListener('message', async (ev) => {
       }
       setStoredFutuOAuth(data.oauthData);
       clearPendingFutuOAuth();
-      const refreshRes = await fetch('/api/refresh', { method: 'POST' });
-      if (refreshRes.ok) {
-        const snap = (await refreshRes.json()) as DashboardSnapshot;
-        renderTransportStatus(snap.transport, snap.live.liveTradingDate);
-        panel.applySnapshot(snap);
-      }
+      await completeFutuOAuthSync();
     } catch (err) {
       window.alert(`富途授权失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1990,6 +2153,47 @@ function initHeatmapControls(): void {
   });
 }
 
+function initMobileViewportZoomGuard(): void {
+  const preventGesture = (ev: Event) => {
+    ev.preventDefault();
+  };
+  document.addEventListener('gesturestart', preventGesture, { passive: false });
+  document.addEventListener('gesturechange', preventGesture, { passive: false });
+  document.addEventListener('gestureend', preventGesture, { passive: false });
+
+  // Block browser-level pinch zoom outside the chart; inside .chart-stage,
+  // CSS `touch-action: none` + gesture* preventDefault let lightweight-charts handle pinch zoom.
+  document.addEventListener(
+    'touchmove',
+    (ev: TouchEvent) => {
+      if (ev.touches.length <= 1) return;
+      const target = ev.target as HTMLElement | null;
+      if (target && target.closest('.chart-stage')) return;
+      ev.preventDefault();
+    },
+    { passive: false },
+  );
+
+  // Guard against double-tap-to-zoom on mobile bottom navigation & top toolbar in older WebViews
+  let lastChromeTapTs = 0;
+  document.addEventListener(
+    'touchend',
+    (ev: TouchEvent) => {
+      if (ev.touches.length > 0 || ev.changedTouches.length !== 1) return;
+      const target = ev.target as HTMLElement | null;
+      if (!target || !target.closest('.tv-mobile-bottom-bar, .tv-toolbar')) return;
+      const now = Date.now();
+      if (now - lastChromeTapTs < 300) {
+        ev.preventDefault();
+        target.closest<HTMLElement>('button')?.click();
+      }
+      lastChromeTapTs = now;
+    },
+    { passive: false },
+  );
+}
+
+initMobileViewportZoomGuard();
 initToolbarControls();
 initKeyLevels();
 initStoragePanel();

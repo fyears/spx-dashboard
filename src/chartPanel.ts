@@ -582,7 +582,16 @@ export class UnifiedSpxChartPanel {
         borderColor: '#e0e3eb',
         scaleMargins: { top: 0.07, bottom: 0.17 },
       },
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: true,
+      },
       handleScale: {
+        mouseWheel: true,
+        pinch: true,
+        axisPressedMouseMove: true,
         axisDoubleClickReset: {
           time: false,
           price: true,
@@ -1858,7 +1867,10 @@ export class UnifiedSpxChartPanel {
     if (!Number.isFinite(tick.price) || tick.price <= 0) return;
 
     if (this.latestLive) {
-      if (tick.symbol === 'US..SPX') {
+      if (
+        (tick.symbol === 'US..SPX' && this.latestLive.family === 'spx') ||
+        (tick.symbol === 'US..NDX' && this.latestLive.family === 'ndx')
+      ) {
         this.latestLive.spxPrice = tick.price;
         this.latestLive.spxDataTimeMs = tick.timeMs;
         if (this.latestLive.spxPrevClose && this.latestLive.spxPrevClose > 0) {

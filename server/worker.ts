@@ -72,25 +72,31 @@ export default {
       await engine.runBackgroundSync(false);
       const snap = engine.getSnapshot(symbol);
       const body = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\nretry: 5000\n\n`;
-      return new Response(body, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-        },
+      const headers = new Headers({
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'X-Dashboard-Runtime': 'worker',
       });
+      const refreshed = engine.oauth.consumeRefreshedData();
+      if (refreshed) {
+        headers.set('X-Futu-OAuth-Refreshed', JSON.stringify(refreshed));
+      }
+      return new Response(body, { status: 200, headers });
     }
 
     if (url.pathname.startsWith('/api/')) {
       const engine = await createWorkerEngine(env, request);
-      if (url.pathname === '/api/snapshot') {
+      if (url.pathname === '/api/snapshot' && url.searchParams.get('provider') !== 'yehangshe') {
         await engine.syncMarketStates();
         await engine.runBackgroundSync(false);
       }
       const apiRes = await handleApiRequest(request, engine, {
         waitUntil: (p) => ctx.waitUntil(p),
       });
-      if (apiRes) return apiRes;
+      if (apiRes) {
+        apiRes.headers.set('X-Dashboard-Runtime', 'worker');
+        return apiRes;
+      }
     }
 
     if (env.ASSETS) {

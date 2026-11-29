@@ -151,6 +151,7 @@ async function routeApiRequest(
   }
 
   if (method === 'GET' && pathname === '/api/oauth/status') {
+    await engine.oauth.getValidAccessToken();
     return jsonResponse(engine.getTransportStatus());
   }
 
@@ -197,21 +198,15 @@ async function routeApiRequest(
         400,
       );
     }
-    const payloadJson = JSON.stringify({ type: 'futu-oauth-code', code, state });
+    const payloadJson = JSON.stringify({ code, state });
     return htmlResponse(
-      `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px;color:#131722">
+      `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:32px;color:#131722">
         <h2 id="st" style="color:#089981">正在完成富途只读授权...</h2>
         <p>Token 仅保存在您的浏览器 localStorage，不会存储至服务器。</p>
         <p><a href="/" style="color:#2962ff">返回行情看板</a></p>
         <script>
           (async function(){
             var msg = ${payloadJson};
-            if (window.opener) {
-              window.opener.postMessage(msg, window.location.origin);
-              document.getElementById('st').textContent = '✅ 富途只读授权成功 (scope: quote:read)';
-              setTimeout(function(){ window.close(); }, 800);
-              return;
-            }
             try {
               var rawPending = localStorage.getItem('spx-dashboard.futuOAuthPending.v1');
               var pending = rawPending ? JSON.parse(rawPending) : null;
@@ -221,10 +216,22 @@ async function routeApiRequest(
                 body: JSON.stringify({ code: msg.code, state: msg.state, pending: pending })
               });
               var data = await res.json();
-              if (!res.ok || !data.ok || !data.oauthData) throw new Error(data.error || 'Exchange failed');
+              if (!res.ok || !data.ok || !data.oauthData) {
+                throw new Error(data.error || ('Exchange failed (HTTP ' + res.status + ')'));
+              }
               localStorage.setItem('spx-dashboard.futuOAuth.v1', JSON.stringify(data.oauthData));
               localStorage.removeItem('spx-dashboard.futuOAuthPending.v1');
-              location.replace('/');
+              document.getElementById('st').textContent = '✅ 富途只读授权成功 (scope: quote:read)';
+              if (window.opener && !window.opener.closed) {
+                try {
+                  window.opener.postMessage({ type: 'futu-oauth-done', oauthData: data.oauthData }, window.location.origin);
+                } catch (postErr) {
+                  // storage event in opener will still pick up localStorage change
+                }
+                setTimeout(function(){ window.close(); }, 600);
+                return;
+              }
+              setTimeout(function(){ location.replace('/'); }, 400);
             } catch (e) {
               document.getElementById('st').style.color = '#f23645';
               document.getElementById('st').textContent = '授权交换失败: ' + (e && e.message ? e.message : e);

@@ -1,5 +1,15 @@
-const STORAGE_KEY_FUTU_OAUTH = 'spx-dashboard.futuOAuth.v1';
+export const STORAGE_KEY_FUTU_OAUTH = 'spx-dashboard.futuOAuth.v1';
 const STORAGE_KEY_FUTU_OAUTH_PENDING = 'spx-dashboard.futuOAuthPending.v1';
+
+export interface BrowserFutuOAuthData {
+  clientId: string;
+  redirectUri: string;
+  scope: string;
+  accessToken: string;
+  refreshToken: string;
+  expiresAtMs: number;
+  updatedAtMs: number;
+}
 
 export function getStoredFutuOAuth(): string | null {
   try {
@@ -8,6 +18,28 @@ export function getStoredFutuOAuth(): string | null {
   } catch {
     return null;
   }
+}
+
+export function getStoredFutuOAuthData(): BrowserFutuOAuthData | null {
+  const raw = getStoredFutuOAuth();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<BrowserFutuOAuthData>;
+    if (parsed && typeof parsed.accessToken === 'string' && parsed.accessToken.length > 0) {
+      return {
+        clientId: typeof parsed.clientId === 'string' ? parsed.clientId : '',
+        redirectUri: typeof parsed.redirectUri === 'string' ? parsed.redirectUri : '',
+        scope: typeof parsed.scope === 'string' ? parsed.scope : 'quote:read',
+        accessToken: parsed.accessToken,
+        refreshToken: typeof parsed.refreshToken === 'string' ? parsed.refreshToken : '',
+        expiresAtMs: typeof parsed.expiresAtMs === 'number' ? parsed.expiresAtMs : 0,
+        updatedAtMs: typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : 0,
+      };
+    }
+  } catch {
+    // ignore malformed storage value
+  }
+  return null;
 }
 
 export function setStoredFutuOAuth(data: unknown): void {
