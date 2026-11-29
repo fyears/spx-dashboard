@@ -51,6 +51,37 @@ export function sanitizeCountry(raw: string | null | undefined): string {
   return s;
 }
 
+function buildClientHintsUa(headers: Headers): string {
+  const chUa = headers.get('sec-ch-ua')?.trim();
+  const chPlatform = headers.get('sec-ch-ua-platform')?.trim().replace(/^"|"$/g, '');
+  const chMobile = headers.get('sec-ch-ua-mobile')?.trim();
+  if (!chUa && !chPlatform) return '';
+  const parts: string[] = [];
+  if (chUa) parts.push(chUa);
+  if (chPlatform) parts.push(chPlatform);
+  if (chMobile === '?1') parts.push('Mobile');
+  else if (chMobile === '?0') parts.push('Desktop');
+  return parts.length > 0 ? `CH: ${parts.join(' | ')}` : '';
+}
+
+function resolveUserAgent(headers: Headers): string {
+  const primary = headers.get('user-agent')?.trim();
+  if (primary) return sanitizeUa(primary);
+
+  const clientUa = headers.get('x-client-ua')?.trim();
+  if (clientUa) return sanitizeUa(clientUa);
+
+  const proxyUa =
+    headers.get('x-original-user-agent')?.trim() ||
+    headers.get('x-device-user-agent')?.trim();
+  if (proxyUa) return sanitizeUa(proxyUa);
+
+  const clientHints = buildClientHintsUa(headers);
+  if (clientHints) return sanitizeUa(clientHints);
+
+  return 'unknown';
+}
+
 export function extractRequestVisitorInfo(
   request: Request,
   fallbackIp?: string,
@@ -60,7 +91,7 @@ export function extractRequestVisitorInfo(
   const realIp = request.headers.get('x-real-ip');
   const ip = sanitizeIp(cfIp || xff || realIp || fallbackIp);
 
-  const ua = sanitizeUa(request.headers.get('user-agent'));
+  const ua = resolveUserAgent(request.headers);
 
   const cfObjCountry = (request as Request & { cf?: { country?: string } }).cf?.country;
   const headerCountry = request.headers.get('cf-ipcountry');

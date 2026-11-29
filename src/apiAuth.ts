@@ -119,6 +119,14 @@ export function installApiAuthFetchInterceptor(): void {
     if (futuToken && !headers.has('X-Futu-OAuth')) {
       headers.set('X-Futu-OAuth', futuToken);
     }
+    if (
+      !headers.has('X-Client-UA') &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.userAgent === 'string' &&
+      navigator.userAgent.trim().length > 0
+    ) {
+      headers.set('X-Client-UA', navigator.userAgent.trim().slice(0, 256));
+    }
 
     const res = await origFetch(input, { ...init, headers });
     const refreshed = res.headers.get('X-Futu-OAuth-Refreshed');
