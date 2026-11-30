@@ -8,7 +8,7 @@
   </head>
   <body>
     <div id="app">
-      <!-- Responsive TradingView-style top toolbar (38px desktop single-row; 2-row compact on tablet/mobile) -->
+      <!-- Responsive TradingView-style top toolbar (38px ultra-wide single-row >= 1760px; 2-row desktop/tablet 681px~1759px; mobile <= 680px) -->
       <header class="tv-toolbar" id="tv-toolbar">
         <div class="tv-row-primary">
           <div class="tv-primary-left">
@@ -103,21 +103,23 @@
           <button type="button" class="tv-toggle-btn" id="toggle-chart-mode-btn" title="切换 K线 / 分时面积图">
             K线
           </button>
-          <span class="tv-sep"></span>
-          <button type="button" class="tv-toggle-btn active" id="toggle-session-filter-btn" title="切换显示全时段 (ETH 24h) 或仅美股常规时段 (RTH 09:30-16:00 ET)">
-            全时段
-          </button>
-          <button type="button" class="tv-toggle-btn active" id="toggle-data-filter-btn" title="切换显示拟合数据（24h 合成）或仅显示交易所真实数据">
-            含拟合
-          </button>
-          <select id="vol-source-select" class="tv-select-bar" title="选择成交量与 VWAP 数据源（单源纯真实成交量，不做跨源融合）">
-            <option value="self">量:SPX</option>
-            <option value="future">量:ES</option>
-            <option value="etf">量:SPY</option>
-          </select>
-          <button type="button" class="tv-toggle-btn active mobile-tablet-only" id="toggle-aux-btn" title="切换右侧辅助价格坐标轴 (ES / SPY)">
-            副轴
-          </button>
+          <span class="tv-sep desktop-xl-only"></span>
+          <div class="tv-secondary-right">
+            <button type="button" class="tv-toggle-btn active" id="toggle-session-filter-btn" title="切换显示全时段 (ETH 24h) 或仅美股常规时段 (RTH 09:30-16:00 ET)">
+              全时段
+            </button>
+            <button type="button" class="tv-toggle-btn active" id="toggle-data-filter-btn" title="切换显示拟合数据（24h 合成）或仅显示交易所真实数据">
+              含拟合
+            </button>
+            <select id="vol-source-select" class="tv-select-bar" title="选择成交量与 VWAP 数据源（单源纯真实成交量，不做跨源融合）">
+              <option value="self">量:SPX</option>
+              <option value="future">量:ES</option>
+              <option value="etf">量:SPY</option>
+            </select>
+            <button type="button" class="tv-toggle-btn active mobile-tablet-only" id="toggle-aux-btn" title="切换右侧辅助价格坐标轴 (ES / SPY)">
+              副轴
+            </button>
+          </div>
         </div>
       </header>
 

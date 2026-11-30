@@ -1341,6 +1341,11 @@ function initToolbarControls(): void {
     const anyOpen = allOverlays.some((el) => !el.classList.contains('hidden'));
     const isMobile = window.innerWidth <= 680;
     tvSheetBackdrop.classList.toggle('hidden', !(anyOpen && isMobile));
+    levelsPopoverBtn.classList.toggle('active', !levelsPopover.classList.contains('hidden'));
+    storagePopoverBtn.classList.toggle('active', !storagePopover.classList.contains('hidden'));
+    heatmapPopoverBtn.classList.toggle('active', !heatmapPopover.classList.contains('hidden'));
+    smcPopoverBtn.classList.toggle('active', !smcPopover.classList.contains('hidden'));
+    yehangsheCreditBtn.classList.toggle('active', !yehangshePopover.classList.contains('hidden'));
     mobNavLayers.classList.toggle('active', !mobileLayersSheet.classList.contains('hidden'));
     mobNavLevels.classList.toggle('active', !levelsPopover.classList.contains('hidden'));
     mobNavHeatmap.classList.toggle('active', !heatmapPopover.classList.contains('hidden'));

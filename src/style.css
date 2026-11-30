@@ -49,9 +49,9 @@ textarea {
 }
 
 /* Responsive TradingView top toolbar:
- * - Desktop (>= 1320px): ultra-slim single-row 38px (using display: contents on .tv-row-primary)
- * - Tablet / Split-pane (681px ~ 1319px): crisp 2-row bar, zero clipped controls
- * - Mobile (<= 680px): Row 1 pinned (provider + symbol dropdown + WS/refresh), Row 2 smooth touch-scroll strip
+ * - Ultra-wide Desktop (>= 1760px): ultra-slim single-row 38px (using display: contents on .tv-row-primary / .tv-secondary-right)
+ * - Desktop / Tablet / Split-pane (681px ~ 1759px): crisp 2-row bar, zero clipped controls
+ * - Mobile (<= 680px): Row 1 pinned (provider + symbol dropdown + WS/refresh), mobile bottom bar & sheets
  */
 .tv-toolbar {
   min-height: 38px;
@@ -64,9 +64,16 @@ textarea {
   gap: 5px;
   z-index: 40;
   white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.tv-row-primary {
+.tv-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.tv-row-primary,
+.tv-secondary-right {
   display: contents;
 }
 
@@ -157,6 +164,11 @@ textarea {
   background: #fffbeb;
   color: #b45309;
   border-color: #fde68a;
+}
+
+.tv-credit-btn.active {
+  border-color: #8b5cf6;
+  box-shadow: 0 0 0 1px rgba(139, 92, 246, 0.25);
 }
 
 .sym-group {
@@ -254,13 +266,19 @@ textarea {
   font-weight: 700;
 }
 
+.tv-tool-btn.active {
+  color: var(--accent);
+  background: rgba(41, 98, 255, 0.1);
+  font-weight: 600;
+}
+
 .tv-toggle-btn {
   color: var(--muted);
 }
 
 .tv-toggle-btn.active {
-  color: var(--text);
-  background: #f0f3fa;
+  color: var(--accent);
+  background: rgba(41, 98, 255, 0.09);
   font-weight: 600;
 }
 
@@ -1040,18 +1058,20 @@ textarea {
 
 /* ============================================================================
  * Responsive Breakpoints:
- *  1) Tablet / Split-Pane (<= 1319px): tidy 2-row toolbar, zero clipped controls
- *  2) Narrow Tablet (<= 900px): reveal 副轴 toggle, compact legend
- *  3) Mobile (<= 680px): Row 1 pinned (provider + symbol select + WS/refresh),
- *     Row 2 smooth touch-scrollable bar, compact mobile legend & full-width popovers
+ *  1) Desktop / Tablet / Split-Pane (<= 1759px): tidy 2-row toolbar, zero clipped controls
+ *  2) Compact Split-Pane (<= 1024px): tighter horizontal padding & separator margins
+ *  3) Narrow Tablet (<= 900px): reveal 副轴 toggle, compact legend
+ *  4) Mobile (<= 680px): Row 1 pinned (provider + symbol select + WS/refresh),
+ *     bottom nav & sheets, compact mobile legend & full-width popovers
  * ============================================================================ */
 
-@media (max-width: 1319px) {
+@media (max-width: 1759px) {
   .tv-toolbar {
     flex-direction: column;
     align-items: stretch;
     padding: 0;
     gap: 0;
+    overflow-x: visible;
   }
 
   .desktop-xl-only {
@@ -1064,8 +1084,16 @@ textarea {
     justify-content: space-between;
     gap: 6px;
     min-height: 36px;
-    padding: 3px 8px;
+    padding: 3px 10px;
+    background: var(--surface);
     border-bottom: 1px solid #eef0f5;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .tv-row-primary::-webkit-scrollbar {
+    display: none;
   }
 
   .tv-row-secondary {
@@ -1073,7 +1101,8 @@ textarea {
     align-items: center;
     gap: 4px;
     min-height: 34px;
-    padding: 3px 8px;
+    padding: 3px 10px;
+    background: var(--surface-2);
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
@@ -1083,12 +1112,33 @@ textarea {
     display: none;
   }
 
+  .tv-secondary-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+    padding-left: 8px;
+    flex-shrink: 0;
+  }
+
   .tv-bar-right {
     margin-left: auto;
   }
 
   .tv-popover {
     top: 76px;
+    max-height: calc(100vh - 88px);
+  }
+}
+
+@media (max-width: 1024px) {
+  .tv-row-primary,
+  .tv-row-secondary {
+    padding: 3px 8px;
+  }
+
+  .tv-sep {
+    margin: 0 1px;
   }
 }
 
