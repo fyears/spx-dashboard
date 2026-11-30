@@ -2,7 +2,10 @@ import type { MarketPhase, TrackedSymbol, WsConnectionState } from '../shared/ty
 import { isUsRegularTradingHour } from '../shared/wsBarAggregator.ts';
 import { getStoredFutuOAuthData } from './apiAuth.ts';
 
-const WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
+function getFutuWsEndpoint(): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/api/futu/ws`;
+}
 const FUTU_WS_SYMBOLS: TrackedSymbol[] = ['US..SPX', 'US.SPY', 'US..NDX', 'US.QQQ'];
 const FUTU_TICKER_SYMBOLS: TrackedSymbol[] = ['US.SPY', 'US.QQQ'];
 const VALID_WS_SYMBOLS = new Set<TrackedSymbol>([
@@ -312,7 +315,7 @@ export class FutuBrowserWsClient {
     this.setState('connecting', '连接富途云端 WS...');
 
     try {
-      const ws = new WebSocket(WS_ENDPOINT);
+      const ws = new WebSocket(getFutuWsEndpoint());
       this.ws = ws;
 
       ws.onopen = () => {

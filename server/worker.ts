@@ -20,6 +20,86 @@ interface WorkerExecutionContext {
   waitUntil(promise: Promise<unknown>): void;
 }
 
+interface CfWebSocket {
+  accept(): void;
+  send(data: string | ArrayBuffer | ArrayBufferView): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: 'message', listener: (ev: { data: string | ArrayBuffer }) => void): void;
+  addEventListener(type: 'close', listener: (ev: { code?: number; reason?: string }) => void): void;
+  addEventListener(type: 'error', listener: () => void): void;
+}
+
+const FUTU_WS_UPSTREAM_HTTP = 'https://webapi-quote.futunn.com/ws';
+
+function safeCloseCfWs(ws: CfWebSocket, code?: number, reason?: string): void {
+  try {
+    if (typeof code === 'number' && (code === 1000 || (code >= 3000 && code <= 4999))) {
+      ws.close(code, reason);
+    } else {
+      ws.close();
+    }
+  } catch {
+    // ignore close error
+  }
+}
+
+async function handleFutuWsProxy(request: Request): Promise<Response> {
+  if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+    return new Response('Expected Upgrade: websocket', { status: 426 });
+  }
+
+  const upstreamRes = await fetch(FUTU_WS_UPSTREAM_HTTP, {
+    headers: {
+      Upgrade: 'websocket',
+    },
+  });
+  const backendWs = (upstreamRes as Response & { webSocket?: CfWebSocket }).webSocket;
+  if (!backendWs) {
+    return new Response(`Upstream Futu WS upgrade failed (${upstreamRes.status})`, { status: 502 });
+  }
+
+  const pair = new (globalThis as unknown as {
+    WebSocketPair: new () => { 0: CfWebSocket; 1: CfWebSocket };
+  }).WebSocketPair();
+  const client = pair[0];
+  const server = pair[1];
+
+  backendWs.accept();
+  server.accept();
+
+  server.addEventListener('message', (ev) => {
+    try {
+      backendWs.send(ev.data);
+    } catch {
+      safeCloseCfWs(backendWs);
+    }
+  });
+  backendWs.addEventListener('message', (ev) => {
+    try {
+      server.send(ev.data);
+    } catch {
+      safeCloseCfWs(server);
+    }
+  });
+  server.addEventListener('close', (ev) => {
+    safeCloseCfWs(backendWs, ev.code, ev.reason);
+  });
+  backendWs.addEventListener('close', (ev) => {
+    safeCloseCfWs(server, ev.code, ev.reason);
+  });
+  server.addEventListener('error', () => {
+    safeCloseCfWs(backendWs);
+  });
+  backendWs.addEventListener('error', () => {
+    safeCloseCfWs(server);
+  });
+
+  return new Response(null, {
+    status: 101,
+    webSocket: client,
+  } as ResponseInit);
+}
+
 /**
  * Request-scoped OAuth persistence: reads only from the caller's `X-Futu-OAuth` header
  * (browser localStorage). Never reads from or writes to D1 `kv_store`, ensuring
@@ -109,6 +189,11 @@ export default {
         headers.set('X-Futu-OAuth-Refreshed', JSON.stringify(refreshed));
       }
       return new Response(body, { status: 200, headers });
+    }
+
+    // Same-origin WebSocket proxy for Futu cloud quote push (strips browser Origin header rejected by webapi-quote.futunn.com)
+    if (url.pathname === '/api/futu/ws') {
+      return handleFutuWsProxy(request);
     }
 
     if (url.pathname.startsWith('/api/')) {
