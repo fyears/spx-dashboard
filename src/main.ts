@@ -484,6 +484,7 @@ function renderYehangsheConnectionStatus(): void {
     oauthFastBtn.classList.remove('active');
     oauthFastBtn.textContent = '输入 YHS Key';
     oauthFastBtn.title = '输入夜航社 API Key（仅存浏览器 localStorage）';
+    mobWsVal.textContent = '输入 YHS Key';
     return;
   }
 
@@ -492,16 +493,20 @@ function renderYehangsheConnectionStatus(): void {
     oauthFastBtn.classList.add('active');
     oauthFastBtn.textContent = 'YHS WS 实时';
     oauthFastBtn.title = '夜航社 WebSocket 实时推流已连接（零额度消耗）；点击查看 Key 与额度';
+    mobWsVal.textContent = 'YHS WS 实时';
   } else if (yehangsheWsState === 'connecting') {
     connDot.className = 'dot';
     oauthFastBtn.classList.remove('active');
     oauthFastBtn.textContent = 'YHS 连接中';
     oauthFastBtn.title = yehangsheWsDetail;
+    mobWsVal.textContent = 'YHS 连接中';
   } else {
     connDot.className = 'dot offline';
     oauthFastBtn.classList.remove('active');
-    oauthFastBtn.textContent = 'YHS WS 断开';
+    const conflict = yehangsheWsDetail.includes('4409');
+    oauthFastBtn.textContent = conflict ? 'YHS 4409冲突' : 'YHS WS 断开';
     oauthFastBtn.title = yehangsheWsDetail;
+    mobWsVal.textContent = conflict ? 'YHS 4409冲突' : 'YHS WS 断开';
   }
 }
 
@@ -1634,18 +1639,28 @@ function renderTransportStatus(transport: TransportStatus, tradingDate: string):
   mobWsVal.textContent = oauthFastBtn.textContent || '连接 WS';
 }
 
-function scheduleWorkerSnapshotPoll(seq: number, streamSymbol: TrackedSymbol): void {
+function scheduleWorkerSnapshotPoll(
+  seq: number,
+  streamSymbol: TrackedSymbol,
+  retryDelayMs?: number,
+): void {
   if (workerPollTimer !== null) {
     window.clearTimeout(workerPollTimer);
     workerPollTimer = null;
   }
-  const delayMs = getStoredFutuOAuth() ? 15_000 : 30_000;
+  const delayMs =
+    retryDelayMs ??
+    (futuBrowserWsState === 'connected'
+      ? 30_000
+      : getStoredFutuOAuth()
+        ? 15_000
+        : 30_000);
   workerPollTimer = window.setTimeout(() => {
     workerPollTimer = null;
     if (seq !== streamConnectSeq || activeProvider !== 'futu' || activeSymbol !== streamSymbol) {
       return;
     }
-    void fetchFutuWorkerSnapshot(seq, streamSymbol);
+    void fetchFutuWorkerSnapshot(seq, streamSymbol, false, true);
   }, delayMs);
 }
 
@@ -1653,23 +1668,32 @@ async function fetchFutuWorkerSnapshot(
   seq: number,
   streamSymbol: TrackedSymbol,
   repairVol = false,
-): Promise<void> {
+  incremental = false,
+): Promise<boolean> {
   try {
-    const qs = repairVol ? '&repairVol=1' : '';
+    const qsParts: string[] = [];
+    if (repairVol) qsParts.push('repairVol=1');
+    if (incremental && !repairVol) {
+      const latestSec = panel.getLatest1mBarTime();
+      if (latestSec !== null) {
+        qsParts.push(`since=${Math.max(0, latestSec - 600)}`);
+      }
+    }
+    const qs = qsParts.length > 0 ? `&${qsParts.join('&')}` : '';
     const res = await fetch(
       `/api/snapshot?symbol=${encodeURIComponent(streamSymbol)}&provider=futu${qs}`,
     );
-    if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
+    if (seq !== streamConnectSeq || activeProvider !== 'futu') return false;
     if (res.headers.get('X-Dashboard-Runtime') === 'worker') {
       isWorkerRuntime = true;
     }
     if (!res.ok) {
       connDot.className = 'dot offline';
-      if (isWorkerRuntime) scheduleWorkerSnapshotPoll(seq, streamSymbol);
-      return;
+      if (isWorkerRuntime) scheduleWorkerSnapshotPoll(seq, streamSymbol, 5000);
+      return false;
     }
     const snap = (await res.json()) as DashboardSnapshot;
-    if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
+    if (seq !== streamConnectSeq || activeProvider !== 'futu') return false;
     connDot.className = 'dot live';
     futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
     renderTransportStatus(snap.transport, snap.live.liveTradingDate);
@@ -1683,10 +1707,12 @@ async function fetchFutuWorkerSnapshot(
       }
       scheduleWorkerSnapshotPoll(seq, streamSymbol);
     }
+    return true;
   } catch {
-    if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
+    if (seq !== streamConnectSeq || activeProvider !== 'futu') return false;
     connDot.className = 'dot offline';
-    if (isWorkerRuntime) scheduleWorkerSnapshotPoll(seq, streamSymbol);
+    if (isWorkerRuntime) scheduleWorkerSnapshotPoll(seq, streamSymbol, 5000);
+    return false;
   }
 }
 
@@ -1704,11 +1730,20 @@ function connectStream(repairVol = false): void {
   const streamSymbol = activeSymbol;
 
   void (async () => {
-    await fetchFutuWorkerSnapshot(seq, streamSymbol, repairVol);
+    const ok = await fetchFutuWorkerSnapshot(seq, streamSymbol, repairVol, false);
     if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
     // On Cloudflare Worker (stateless), authenticated fetch polling + browser-direct Futu WS
     // replaces EventSource (which cannot send the X-Futu-OAuth header).
     if (isWorkerRuntime) return;
+    if (!ok) {
+      workerPollTimer = window.setTimeout(() => {
+        workerPollTimer = null;
+        if (seq === streamConnectSeq && activeProvider === 'futu') {
+          connectStream(repairVol);
+        }
+      }, 4000);
+      return;
+    }
 
     const es = new EventSource(`/api/stream?symbol=${encodeURIComponent(streamSymbol)}`);
     activeStream = es;
@@ -2359,7 +2394,37 @@ function initMobileViewportZoomGuard(): void {
   );
 }
 
+function initMobileLifecycleRecovery(): void {
+  let lastWakeRecoverAt = 0;
+  const handleWake = () => {
+    if (document.visibilityState !== 'visible') return;
+    const now = Date.now();
+    if (now - lastWakeRecoverAt < 2000) return;
+    lastWakeRecoverAt = now;
+    if (activeProvider === 'futu') {
+      if (isWorkerRuntime) {
+        if (getStoredFutuOAuth()) {
+          futuBrowserWsClient.start();
+          futuBrowserWsClient.reconnectIfNeeded();
+        }
+        void fetchFutuWorkerSnapshot(streamConnectSeq, activeSymbol, false, true);
+      } else {
+        connectStream(false);
+      }
+    } else {
+      if (yehangsheApiKey) {
+        yhsWsClient.reconnectIfNeeded();
+      }
+      void loadYehangsheSnapshot();
+    }
+  };
+  document.addEventListener('visibilitychange', handleWake);
+  window.addEventListener('pageshow', handleWake);
+  window.addEventListener('online', handleWake);
+}
+
 initMobileViewportZoomGuard();
+initMobileLifecycleRecovery();
 initToolbarControls();
 initKeyLevels();
 initStoragePanel();

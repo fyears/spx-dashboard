@@ -71,6 +71,19 @@ export class YehangsheBrowserWsClient {
     this.callbacks.onStatus('disconnected', reason);
   }
 
+  reconnectIfNeeded(): void {
+    if (!this.active || !this.apiKey) return;
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    this.attempt = 0;
+    this.clearReconnect();
+    void this.connectOnce();
+  }
+
   private clearReconnect(): void {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);

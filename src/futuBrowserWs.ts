@@ -205,6 +205,19 @@ export class FutuBrowserWsClient {
     this.setState('disconnected', reason);
   }
 
+  reconnectIfNeeded(): void {
+    if (!this.active) return;
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    this.attempt = 0;
+    this.clearReconnect();
+    void this.connectOnce();
+  }
+
   private setState(next: WsConnectionState, detail: string): void {
     this.state = next;
     this.callbacks.onStatus(next, detail);

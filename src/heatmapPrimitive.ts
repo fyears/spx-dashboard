@@ -716,7 +716,17 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
               context.strokeStyle = w.positive ? '#d9c500' : '#7e22ce';
               context.lineWidth = 1;
               context.beginPath();
-              context.roundRect(pillX, pillY, pillW, pillH, 3);
+              if (typeof context.roundRect === 'function') {
+                context.roundRect(pillX, pillY, pillW, pillH, 3);
+              } else {
+                const r = 3;
+                context.moveTo(pillX + r, pillY);
+                context.arcTo(pillX + pillW, pillY, pillX + pillW, pillY + pillH, r);
+                context.arcTo(pillX + pillW, pillY + pillH, pillX, pillY + pillH, r);
+                context.arcTo(pillX, pillY + pillH, pillX, pillY, r);
+                context.arcTo(pillX, pillY, pillX + pillW, pillY, r);
+                context.closePath();
+              }
               context.fill();
               context.stroke();
 

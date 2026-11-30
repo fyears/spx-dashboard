@@ -1094,6 +1094,10 @@ export class UnifiedSpxChartPanel {
     return this.activeSymbol;
   }
 
+  getLatest1mBarTime(): number | null {
+    return this.bars1mCache[this.bars1mCache.length - 1]?.time ?? null;
+  }
+
   setActiveSymbol(symbol: TrackedSymbol): void {
     if (this.activeSymbol === symbol) return;
     if (!this.pendingSymbolView && this.hasFittedOnce && this.displayBars.length > 0) {

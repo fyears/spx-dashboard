@@ -105,10 +105,15 @@ async function routeApiRequest(
     const provider = parseProvider(url.searchParams.get('provider'));
     const yehangsheApiKey = getYehangsheApiKey(request);
     const includeSpy = url.searchParams.get('includeSpy') !== '0';
+    const sinceRaw = Number(url.searchParams.get('since') ?? 0);
+    const sinceSec = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
     try {
-      return jsonResponse(
-        await engine.getSnapshotAsync(symbol, provider, yehangsheApiKey, { includeSpy }),
-      );
+      const snap = await engine.getSnapshotAsync(symbol, provider, yehangsheApiKey, { includeSpy });
+      if (sinceSec > 0 && snap.bars.length > 0) {
+        const filtered = snap.bars.filter((b) => b.time >= sinceSec);
+        snap.bars = filtered.length > 0 ? filtered : [snap.bars[snap.bars.length - 1]!];
+      }
+      return jsonResponse(snap);
     } catch (err) {
       const status = err instanceof YehangsheApiError ? err.status : 502;
       return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
