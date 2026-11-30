@@ -67,6 +67,34 @@ function isActiveSessionState(state: string, token: string): boolean {
   return state.includes(token) && !state.includes('END') && !state.includes('CLOSE');
 }
 
+const etClockFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+export function inferUsMarketPhaseFromClock(nowMs = Date.now()): MarketPhase {
+  const parts = etClockFmt.formatToParts(new Date(nowMs));
+  let weekday = '';
+  let hour = 0;
+  let minute = 0;
+  for (const p of parts) {
+    if (p.type === 'weekday') weekday = p.value;
+    if (p.type === 'hour') hour = Number(p.value) % 24;
+    if (p.type === 'minute') minute = Number(p.value);
+  }
+  const mins = hour * 60 + minute;
+  if (weekday === 'Sat') return 'CLOSED';
+  if (weekday === 'Sun') return mins >= 20 * 60 ? 'OVERNIGHT' : 'CLOSED';
+  if (mins >= 9 * 60 + 30 && mins < 16 * 60) return 'CASH';
+  if (mins >= 4 * 60 && mins < 9 * 60 + 30) return 'PRE_MARKET';
+  if (mins >= 16 * 60 && mins < 20 * 60) return 'AFTER_HOURS';
+  if (mins < 4 * 60) return 'OVERNIGHT';
+  return weekday === 'Fri' ? 'CLOSED' : 'OVERNIGHT';
+}
+
 export function determineMarketPhase(states: Record<string, string>, family: 'spx' | 'ndx' = 'spx'): MarketPhase {
   const idxKey = family === 'ndx' ? 'US..NDX' : 'US..SPX';
   const etfKey = family === 'ndx' ? 'US.QQQ' : 'US.SPY';
@@ -90,12 +118,20 @@ export function determineMarketPhase(states: Record<string, string>, family: 'sp
   }
   if (
     isActiveSessionState(spy, 'OVERNIGHT') ||
+    isActiveSessionState(spy, 'NIGHT') ||
     es === 'MORNING' ||
     es === 'AFTERNOON' ||
     es === 'NIGHT_OPEN' ||
-    isActiveSessionState(es, 'OVERNIGHT')
+    es === 'TRADING' ||
+    es === 'FUTURE_DAY_OPEN' ||
+    isActiveSessionState(es, 'OVERNIGHT') ||
+    isActiveSessionState(es, 'NIGHT')
   ) {
     return 'OVERNIGHT';
+  }
+  const isUnresolved = (st: string) => !st || st === 'CHECKING' || st === 'UNKNOWN';
+  if (isUnresolved(spx) && isUnresolved(spy) && isUnresolved(es)) {
+    return inferUsMarketPhaseFromClock();
   }
   return 'CLOSED';
 }

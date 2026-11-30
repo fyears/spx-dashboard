@@ -57,6 +57,7 @@ import {
   extractLiveSpyPrice,
   getCashDateKey,
   getTradingDayKey,
+  inferUsMarketPhaseFromClock,
   round2,
   roundEsTick,
   synthesizeUnifiedEtfBars,
@@ -1465,13 +1466,20 @@ export class MarketEngine {
     const base = EXTENDED_TIME_MODES[code] ?? [0];
     if (code !== 'US.SPY' && code !== 'US.QQQ') return base;
     const phase = this.families[getFamilySpec(code).family].marketPhase;
+    const effectivePhase = phase !== 'CLOSED' ? phase : inferUsMarketPhaseFromClock();
     const track = this.tracks[code];
     if (!force && track.bars1m.length > 0) {
-      if (phase === 'OVERNIGHT') return [2];
-      if (phase === 'PRE_MARKET' || phase === 'AFTER_HOURS' || phase === 'CASH') return [1];
+      if (effectivePhase === 'OVERNIGHT') return [2];
+      if (
+        effectivePhase === 'PRE_MARKET' ||
+        effectivePhase === 'AFTER_HOURS' ||
+        effectivePhase === 'CASH'
+      ) {
+        return [1];
+      }
       return [];
     }
-    return phase === 'OVERNIGHT' ? [2, 1] : [1, 2];
+    return effectivePhase === 'OVERNIGHT' ? [2, 1] : [1, 2];
   }
 
   async sync1mKlinesIfNeeded(code: TrackedSymbol, force = false): Promise<boolean> {
