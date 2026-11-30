@@ -21,6 +21,31 @@ const TICKER_TO_SYMBOL: Record<string, TrackedSymbol> = {
   QQQ: 'US.QQQ',
 };
 
+async function hashKeyScope(apiKey: string): Promise<string> {
+  const input = `yhs-lease-v1:${apiKey}`;
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    try {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+      const bytes = new Uint8Array(buf);
+      let hex = '';
+      for (let i = 0; i < 12 && i < bytes.length; i++) {
+        hex += bytes[i]!.toString(16).padStart(2, '0');
+      }
+      if (hex.length === 24) return hex;
+    } catch {
+      // fall back to deterministic 64-bit FNV-1a
+    }
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
 /**
  * Browser-direct WebSocket client for Yehangshe (Nightwatch) `/v1/stream`.
  * - Exchanges API Key -> short-lived 10m token via stateless `/api/yehangshe/stream-token` (0 credits).
@@ -41,6 +66,8 @@ export class YehangsheBrowserWsClient {
   private conflictRetries = 0;
   private readonly clientId: string;
   private readonly deviceLabel: string;
+  private scopeHash = '';
+  private scopeHashKey = '';
   private leaseCheckTimer: number | null = null;
   private preemptedBy: string | null = null;
 
@@ -74,6 +101,10 @@ export class YehangsheBrowserWsClient {
     if (!clean) {
       this.stop('未配置 API Key');
       return;
+    }
+    if (clean !== this.scopeHashKey) {
+      this.scopeHash = '';
+      this.scopeHashKey = '';
     }
     this.apiKey = clean;
     this.active = true;
@@ -124,6 +155,20 @@ export class YehangsheBrowserWsClient {
     void this.connectOnce(true);
   }
 
+  private async ensureScopeHash(): Promise<string> {
+    if (!this.apiKey) return '';
+    if (this.scopeHash && this.scopeHashKey === this.apiKey) {
+      return this.scopeHash;
+    }
+    const key = this.apiKey;
+    const h = await hashKeyScope(key);
+    if (this.apiKey === key) {
+      this.scopeHash = h;
+      this.scopeHashKey = key;
+    }
+    return h;
+  }
+
   private clearLeaseCheck(): void {
     if (this.leaseCheckTimer !== null) {
       window.clearInterval(this.leaseCheckTimer);
@@ -137,10 +182,11 @@ export class YehangsheBrowserWsClient {
       if (!this.active || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
       void (async () => {
         try {
+          const scopeHash = await this.ensureScopeHash();
           const res = await fetch('/api/yehangshe/ws-lease', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ clientId: this.clientId, action: 'check' }),
+            body: JSON.stringify({ clientId: this.clientId, action: 'check', scopeHash }),
           });
           if (!res.ok || !this.active) return;
           const data = (await res.json()) as {
@@ -160,6 +206,7 @@ export class YehangsheBrowserWsClient {
 
   private async claimLease(): Promise<void> {
     try {
+      const scopeHash = await this.ensureScopeHash();
       await fetch('/api/yehangshe/ws-lease', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -167,6 +214,7 @@ export class YehangsheBrowserWsClient {
           clientId: this.clientId,
           action: 'claim',
           label: this.deviceLabel,
+          scopeHash,
         }),
       });
     } catch {
@@ -179,7 +227,11 @@ export class YehangsheBrowserWsClient {
       void fetch('/api/yehangshe/ws-lease', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clientId: this.clientId, action: 'release' }),
+        body: JSON.stringify({
+          clientId: this.clientId,
+          action: 'release',
+          ...(this.scopeHash ? { scopeHash: this.scopeHash } : {}),
+        }),
         keepalive: true,
       }).catch(() => {});
     } catch {
@@ -228,6 +280,10 @@ export class YehangsheBrowserWsClient {
 
     let tokenInfo: YehangsheStreamTokenResponse;
     try {
+      await this.ensureScopeHash();
+      if (seq !== this.connectSeq || !this.active) {
+        return;
+      }
       if (shouldClaimLease) {
         await this.claimLease();
         if (seq !== this.connectSeq || !this.active) {

@@ -159,12 +159,14 @@ async function routeApiRequest(
       clientId?: string;
       action?: 'claim' | 'check' | 'release';
       label?: string;
+      scopeHash?: string;
     } | null;
     const clientId = typeof body?.clientId === 'string' ? body.clientId.trim().slice(0, 64) : '';
     if (!clientId) {
       return jsonResponse({ ok: false, error: 'Missing clientId' }, 400);
     }
-    const LEASE_KEY = 'yhs_ws_lease';
+    const rawScope = typeof body?.scopeHash === 'string' ? body.scopeHash.trim().toLowerCase() : '';
+    const LEASE_KEY = /^[a-f0-9]{16,64}$/.test(rawScope) ? `yhs_ws_lease:${rawScope}` : 'yhs_ws_lease';
     const raw = await engine.store.getKv(LEASE_KEY);
     let current: { clientId: string; label: string; updatedAt: number } | null = null;
     if (raw) {
