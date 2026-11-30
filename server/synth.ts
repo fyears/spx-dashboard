@@ -1,4 +1,5 @@
 import { getTradingDayKey } from '../shared/resample.ts';
+import { isUsRegularTradingHour } from '../shared/wsBarAggregator.ts';
 import type {
   CandleBar,
   DailyMapping,
@@ -102,6 +103,7 @@ export function determineMarketPhase(states: Record<string, string>, family: 'sp
 export function extractLiveSpyPrice(
   quote: QuoteData | null,
   phase: MarketPhase,
+  fallbackNowMs?: number,
 ): {
   price: number | null;
   changeVal: number | null;
@@ -131,6 +133,15 @@ export function extractLiveSpyPrice(
     return { changeVal, changeRate };
   };
   const fallbackQuoteTimeMs = quote.dataTimeMs > 0 ? quote.dataTimeMs : null;
+  const resolveExtendedTimeMs = (extTimeMs?: number): number => {
+    if (extTimeMs && extTimeMs > 0) return extTimeMs;
+    if (fallbackNowMs && fallbackNowMs > 0) return fallbackNowMs;
+    const now = Date.now();
+    if (quote.dataTimeMs > 0 && now - quote.dataTimeMs < 10 * 60_000) {
+      return quote.dataTimeMs;
+    }
+    return now;
+  };
 
   if (phase === 'PRE_MARKET' && quote.preMarket) {
     const { changeVal, changeRate } = fullDayDelta(quote.preMarket.price);
@@ -140,7 +151,7 @@ export function extractLiveSpyPrice(
       changeRate,
       sessionChangeVal: quote.preMarket.changeVal,
       sessionChangeRate: quote.preMarket.changeRate,
-      dataTimeMs: quote.preMarket.dataTimeMs ?? fallbackQuoteTimeMs,
+      dataTimeMs: resolveExtendedTimeMs(quote.preMarket.dataTimeMs),
       label: '盘前实时',
     };
   }
@@ -152,7 +163,7 @@ export function extractLiveSpyPrice(
       changeRate,
       sessionChangeVal: quote.afterMarket.changeVal,
       sessionChangeRate: quote.afterMarket.changeRate,
-      dataTimeMs: quote.afterMarket.dataTimeMs ?? fallbackQuoteTimeMs,
+      dataTimeMs: resolveExtendedTimeMs(quote.afterMarket.dataTimeMs),
       label: '盘后实时',
     };
   }
@@ -164,7 +175,7 @@ export function extractLiveSpyPrice(
       changeRate,
       sessionChangeVal: quote.overnight.changeVal,
       sessionChangeRate: quote.overnight.changeRate,
-      dataTimeMs: quote.overnight.dataTimeMs ?? fallbackQuoteTimeMs,
+      dataTimeMs: resolveExtendedTimeMs(quote.overnight.dataTimeMs),
       label: '夜盘实时',
     };
   }
@@ -536,8 +547,9 @@ export function synthesizeUnifiedSpxBars(input: SynthesizeUnifiedInput): CandleB
     if (!b.synthetic && b.volume > 0) spyVolByTime.set(b.time, b.volume);
   }
 
-  // Layer 1 (lowest priority): SPY extended-hours -> SPX = SPY * R_d (native SPX volume = 0)
+  // Layer 1 (lowest priority, non-RTH only): SPY extended-hours -> SPX = SPY * R_d (native SPX volume = 0)
   for (const b of spy1m) {
+    if (isUsRegularTradingHour(b.time)) continue;
     const { ratio } = resolveMapping(b.time);
     if (ratio === null || ratio <= 0) continue;
     byTime.set(b.time, {
@@ -552,8 +564,9 @@ export function synthesizeUnifiedSpxBars(input: SynthesizeUnifiedInput): CandleB
     });
   }
 
-  // Layer 2 (higher priority for non-cash): ES -> SPX = ES - B_d (native SPX volume = 0)
+  // Layer 2 (higher priority for non-cash, non-RTH only): ES -> SPX = ES - B_d (native SPX volume = 0)
   for (const b of es1m) {
+    if (isUsRegularTradingHour(b.time)) continue;
     const { basis } = resolveMapping(b.time);
     if (basis === null) continue;
     byTime.set(b.time, {
@@ -591,30 +604,32 @@ export function synthesizeUnifiedSpxBars(input: SynthesizeUnifiedInput): CandleB
     input.liveSpyTimeMs
   ) {
     const minuteSec = Math.floor(input.liveSpyTimeMs / 60_000) * 60;
-    const { ratio: tailRatio } = resolveMapping(minuteSec);
-    if (tailRatio !== null && tailRatio > 0) {
-      const synthPrice = round2(input.liveSpyPrice * tailRatio);
-      const existing = byTime.get(minuteSec);
-      if (!existing) {
-        byTime.set(minuteSec, {
-          time: minuteSec,
-          open: synthPrice,
-          high: synthPrice,
-          low: synthPrice,
-          close: synthPrice,
-          volume: 0,
-          source: 'spy-synth',
-          synthetic: true,
-        });
-      } else if (existing.synthetic) {
-        byTime.set(minuteSec, {
-          ...existing,
-          high: Math.max(existing.high, synthPrice),
-          low: Math.min(existing.low, synthPrice),
-          close: synthPrice,
-          source: 'spy-synth',
-          synthetic: true,
-        });
+    if (!isUsRegularTradingHour(minuteSec)) {
+      const { ratio: tailRatio } = resolveMapping(minuteSec);
+      if (tailRatio !== null && tailRatio > 0) {
+        const synthPrice = round2(input.liveSpyPrice * tailRatio);
+        const existing = byTime.get(minuteSec);
+        if (!existing) {
+          byTime.set(minuteSec, {
+            time: minuteSec,
+            open: synthPrice,
+            high: synthPrice,
+            low: synthPrice,
+            close: synthPrice,
+            volume: 0,
+            source: 'spy-synth',
+            synthetic: true,
+          });
+        } else if (existing.synthetic && existing.source === 'spy-synth') {
+          byTime.set(minuteSec, {
+            ...existing,
+            high: Math.max(existing.high, synthPrice),
+            low: Math.min(existing.low, synthPrice),
+            close: synthPrice,
+            source: 'spy-synth',
+            synthetic: true,
+          });
+        }
       }
     }
   }
@@ -630,38 +645,24 @@ export function synthesizeUnifiedSpxBars(input: SynthesizeUnifiedInput): CandleB
 
 /**
  * Produces a unified 24-hour 1m ETF bar series (SPY or QQQ):
- * - Primary (highest priority): Real official ETF bars (pure native ETF volume)
- * - Fallback (only fills gaps like Sun 18:00-20:00 ET or US holidays): Futures -> ETF = (FUT - B_d) / R_d (volume = 0, never blended!)
+ * - NEVER synthesized from ES/SPX: uses ONLY official real ETF bars (including overnight) + live ETF tail.
  */
 export function synthesizeUnifiedEtfBars(input: {
   etf1m: readonly CandleBar[];
-  fut1m: readonly CandleBar[];
-  mappings: Record<string, DailyMapping>;
-  fallbackBasis: number | null;
-  fallbackRatio: number | null;
+  fut1m?: readonly CandleBar[];
+  mappings?: Record<string, DailyMapping>;
+  fallbackBasis?: number | null;
+  fallbackRatio?: number | null;
+  liveEtfPrice?: number | null;
+  liveEtfTimeMs?: number | null;
+  marketPhase?: MarketPhase;
 }): CandleBar[] {
-  const { etf1m, fut1m, mappings, fallbackBasis, fallbackRatio } = input;
-  const resolveMapping = createMappingResolver(mappings, fallbackBasis, fallbackRatio);
+  const { etf1m } = input;
   const byTime = new Map<number, CandleBar>();
 
-  // Layer 1 (lowest priority): Futures converted to ETF coordinates for gap filling (volume = 0!)
-  for (const b of fut1m) {
-    const { basis, ratio } = resolveMapping(b.time);
-    if (basis === null || ratio === null || ratio <= 0) continue;
-    byTime.set(b.time, {
-      time: b.time,
-      open: round2((b.open - basis) / ratio),
-      high: round2((b.high - basis) / ratio),
-      low: round2((b.low - basis) / ratio),
-      close: round2((b.close - basis) / ratio),
-      volume: 0,
-      source: 'es-synth',
-      synthetic: true,
-    });
-  }
-
-  // Layer 2 (highest priority): Official real ETF bars (pure native volume)
+  // Official real ETF bars ONLY (pure native volume, never synthesized)
   for (const b of etf1m) {
+    if (b.synthetic) continue;
     byTime.set(b.time, {
       time: b.time,
       open: b.open,
@@ -674,14 +675,50 @@ export function synthesizeUnifiedEtfBars(input: {
     });
   }
 
+  // Merge real-time live ETF price into current open minute if active
+  if (
+    input.marketPhase &&
+    input.marketPhase !== 'CLOSED' &&
+    input.liveEtfPrice &&
+    input.liveEtfPrice > 0 &&
+    input.liveEtfTimeMs &&
+    input.liveEtfTimeMs > 0
+  ) {
+    const minuteSec = Math.floor(input.liveEtfTimeMs / 60_000) * 60;
+    const price = input.liveEtfPrice;
+    const existing = byTime.get(minuteSec);
+    if (!existing) {
+      byTime.set(minuteSec, {
+        time: minuteSec,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: 0,
+        source: 'spx',
+        synthetic: false,
+      });
+    } else {
+      byTime.set(minuteSec, {
+        ...existing,
+        high: Math.max(existing.high, price),
+        low: Math.min(existing.low, price),
+        close: price,
+        source: 'spx',
+        synthetic: false,
+      });
+    }
+  }
+
   return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
 }
 
 /**
  * Produces a unified 24-hour 1m Futures bar series (ESmain or NQmain):
  * - Layer 3 (highest): Real CME Globex futures bars (pure native futures volume)
- * - Layer 2 (intraday cash delayed tail): Real-time Index -> FUT = IDX + B_d (`spx-synth`, volume = 0)
- * - Layer 1 (CME halt / early-close / extended delayed tail): ETF -> FUT = ETF * R_d + B_d (`spy-synth`, volume = 0)
+ * - Layer 2 (RTH delayed tail): Real-time Index -> FUT = IDX + B_d (`spx-synth`, volume = 0)
+ * - Layer 1 (non-RTH delayed tail): ETF -> FUT = ETF * R_d + B_d (`spy-synth`, volume = 0)
+ * - Layer 4: Live quote tail for the active minute when futures are delayed
  */
 export function synthesizeUnifiedFutureBars(input: {
   fut1m: readonly CandleBar[];
@@ -690,13 +727,19 @@ export function synthesizeUnifiedFutureBars(input: {
   mappings: Record<string, DailyMapping>;
   fallbackBasis: number | null;
   fallbackRatio: number | null;
+  liveIdxPrice?: number | null;
+  liveIdxTimeMs?: number | null;
+  liveSpyPrice?: number | null;
+  liveSpyTimeMs?: number | null;
+  marketPhase?: MarketPhase;
 }): CandleBar[] {
   const { fut1m, idx1m = [], etf1m, mappings, fallbackBasis, fallbackRatio } = input;
   const resolveMapping = createMappingResolver(mappings, fallbackBasis, fallbackRatio);
   const byTime = new Map<number, CandleBar>();
 
-  // Layer 1 (lowest priority): ETF converted to Futures coordinates for CME halt / early-close gaps (volume = 0!)
+  // Layer 1 (non-RTH delayed tail): ETF converted to Futures coordinates (volume = 0!)
   for (const b of etf1m) {
+    if (isUsRegularTradingHour(b.time)) continue;
     const { basis, ratio } = resolveMapping(b.time);
     if (basis === null || ratio === null || ratio <= 0) continue;
     byTime.set(b.time, {
@@ -711,8 +754,9 @@ export function synthesizeUnifiedFutureBars(input: {
     });
   }
 
-  // Layer 2 (higher priority during cash hours): Real-time Index -> Futures for delayed live tail (volume = 0!)
+  // Layer 2 (RTH delayed tail): Real-time Index -> Futures (volume = 0!)
   for (const b of idx1m) {
+    if (!isUsRegularTradingHour(b.time)) continue;
     const { basis } = resolveMapping(b.time);
     if (basis === null) continue;
     byTime.set(b.time, {
@@ -739,6 +783,75 @@ export function synthesizeUnifiedFutureBars(input: {
       source: 'spx',
       synthetic: false,
     });
+  }
+
+  // Layer 4: Live quote tail when futures bars are delayed
+  if (input.marketPhase === 'CASH' && input.liveIdxPrice && input.liveIdxTimeMs) {
+    const minuteSec = Math.floor(input.liveIdxTimeMs / 60_000) * 60;
+    if (isUsRegularTradingHour(minuteSec)) {
+      const { basis } = resolveMapping(minuteSec);
+      if (basis !== null) {
+        const synthPrice = roundEsTick(input.liveIdxPrice + basis);
+        const existing = byTime.get(minuteSec);
+        if (!existing) {
+          byTime.set(minuteSec, {
+            time: minuteSec,
+            open: synthPrice,
+            high: synthPrice,
+            low: synthPrice,
+            close: synthPrice,
+            volume: 0,
+            source: 'spx-synth',
+            synthetic: true,
+          });
+        } else if (existing.synthetic && existing.source === 'spx-synth') {
+          byTime.set(minuteSec, {
+            ...existing,
+            high: Math.max(existing.high, synthPrice),
+            low: Math.min(existing.low, synthPrice),
+            close: synthPrice,
+            source: 'spx-synth',
+            synthetic: true,
+          });
+        }
+      }
+    }
+  } else if (
+    input.marketPhase &&
+    input.marketPhase !== 'CASH' &&
+    input.marketPhase !== 'CLOSED' &&
+    input.liveSpyPrice &&
+    input.liveSpyTimeMs
+  ) {
+    const minuteSec = Math.floor(input.liveSpyTimeMs / 60_000) * 60;
+    if (!isUsRegularTradingHour(minuteSec)) {
+      const { basis, ratio } = resolveMapping(minuteSec);
+      if (basis !== null && ratio !== null && ratio > 0) {
+        const synthPrice = roundEsTick(input.liveSpyPrice * ratio + basis);
+        const existing = byTime.get(minuteSec);
+        if (!existing) {
+          byTime.set(minuteSec, {
+            time: minuteSec,
+            open: synthPrice,
+            high: synthPrice,
+            low: synthPrice,
+            close: synthPrice,
+            volume: 0,
+            source: 'spy-synth',
+            synthetic: true,
+          });
+        } else if (existing.synthetic && existing.source === 'spy-synth') {
+          byTime.set(minuteSec, {
+            ...existing,
+            high: Math.max(existing.high, synthPrice),
+            low: Math.min(existing.low, synthPrice),
+            close: synthPrice,
+            source: 'spy-synth',
+            synthetic: true,
+          });
+        }
+      }
+    }
   }
 
   return Array.from(byTime.values()).sort((a, b) => a.time - b.time);

@@ -318,7 +318,13 @@ export class FutuQuoteWsClient {
 
       const rawTime = Number(payload.data_time_ms ?? payload.data_time ?? Date.now());
       const dataTimeMs = rawTime > 1e11 ? rawTime : rawTime * 1000;
-      const pushTimestampMs = Number(msg.timestamp ?? Date.now());
+      const rawPush = Number(msg.timestamp ?? Date.now());
+      const pushTimestampMs =
+        Number.isFinite(rawPush) && rawPush > 0
+          ? rawPush > 1e11
+            ? rawPush
+            : rawPush * 1000
+          : Date.now();
 
       this.subscribed.add(sym);
       this.lastPushMs = Date.now();

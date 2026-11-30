@@ -1,4 +1,5 @@
-import type { TrackedSymbol, WsConnectionState } from '../shared/types.ts';
+import type { MarketPhase, TrackedSymbol, WsConnectionState } from '../shared/types.ts';
+import { isUsRegularTradingHour } from '../shared/wsBarAggregator.ts';
 import { getStoredFutuOAuthData } from './apiAuth.ts';
 
 const WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
@@ -28,34 +29,110 @@ function isTrackedSymbol(sym: string): sym is TrackedSymbol {
   return VALID_WS_SYMBOLS.has(sym as TrackedSymbol);
 }
 
+function isIndexSymbol(sym: TrackedSymbol): boolean {
+  return sym === 'US..SPX' || sym === 'US..NDX';
+}
+
 function normalizeTimeMs(raw: unknown): number | null {
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return null;
   return n > 1e11 ? n : n * 1000;
 }
 
-function pickBestLivePrice(payload: Record<string, unknown>): { price: number; timeMs: number } | null {
-  let bestPrice = Number(payload.last_price ?? payload.price);
-  let bestTime = normalizeTimeMs(payload.data_time_ms ?? payload.data_time) ?? Date.now();
-  if (!Number.isFinite(bestPrice) || bestPrice <= 0) {
-    bestPrice = 0;
-    bestTime = 0;
+const etClockFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function inferMarketPhaseFromClock(nowMs: number): MarketPhase {
+  const parts = etClockFmt.formatToParts(new Date(nowMs));
+  let weekday = '';
+  let hour = 0;
+  let minute = 0;
+  for (const p of parts) {
+    if (p.type === 'weekday') weekday = p.value;
+    if (p.type === 'hour') hour = Number(p.value) % 24;
+    if (p.type === 'minute') minute = Number(p.value);
+  }
+  const mins = hour * 60 + minute;
+  if (weekday === 'Sat') return 'CLOSED';
+  if (weekday === 'Sun') return mins >= 20 * 60 ? 'OVERNIGHT' : 'CLOSED';
+  if (mins >= 9 * 60 + 30 && mins < 16 * 60) return 'CASH';
+  if (mins >= 4 * 60 && mins < 9 * 60 + 30) return 'PRE_MARKET';
+  if (mins >= 16 * 60 && mins < 20 * 60) return 'AFTER_HOURS';
+  if (mins < 4 * 60) return 'OVERNIGHT';
+  // Mon-Thu >= 20:00 ET is overnight; Fri >= 20:00 ET is closed
+  return weekday === 'Fri' ? 'CLOSED' : 'OVERNIGHT';
+}
+
+function readSessionCandidate(
+  raw: unknown,
+  pushTimeMs: number,
+): { price: number; explicitTimeMs: number | null; timeMs: number; cumVol: number } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const price = Number(rec.price);
+  if (!Number.isFinite(price) || price <= 0) return null;
+  const explicitTimeMs = normalizeTimeMs(rec.data_time_ms ?? rec.data_time);
+  const rawVol = Number(rec.volume);
+  return {
+    price,
+    explicitTimeMs,
+    timeMs: explicitTimeMs ?? pushTimeMs,
+    cumVol: Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 0,
+  };
+}
+
+function pickBestLivePrice(
+  payload: Record<string, unknown>,
+  phase: MarketPhase,
+  pushTimeMs: number,
+): { price: number; timeMs: number; cumVol: number; sessionKey: string } | null {
+  const pre = readSessionCandidate(payload.pre_market, pushTimeMs);
+  const after = readSessionCandidate(payload.after_market, pushTimeMs);
+  const overnight = readSessionCandidate(payload.overnight, pushTimeMs);
+
+  if (phase === 'OVERNIGHT' && overnight) {
+    return { price: overnight.price, timeMs: overnight.timeMs, cumVol: overnight.cumVol, sessionKey: 'OVERNIGHT' };
+  }
+  if (phase === 'PRE_MARKET' && pre) {
+    return { price: pre.price, timeMs: pre.timeMs, cumVol: pre.cumVol, sessionKey: 'PRE_MARKET' };
+  }
+  if (phase === 'AFTER_HOURS' && after) {
+    return { price: after.price, timeMs: after.timeMs, cumVol: after.cumVol, sessionKey: 'AFTER_HOURS' };
   }
 
-  for (const key of ['pre_market', 'after_market', 'overnight'] as const) {
-    const ext = payload[key];
-    if (!ext || typeof ext !== 'object') continue;
-    const rec = ext as Record<string, unknown>;
-    const p = Number(rec.price);
-    const t = normalizeTimeMs(rec.data_time_ms ?? rec.data_time);
-    if (Number.isFinite(p) && p > 0 && t !== null && t >= bestTime) {
-      bestPrice = p;
-      bestTime = t;
+  const regPrice = Number(payload.last_price ?? payload.price);
+  const regExplicitTime = normalizeTimeMs(payload.data_time_ms ?? payload.data_time);
+  const regTimeMs = regExplicitTime ?? pushTimeMs;
+  const regRawVol = Number(payload.volume);
+  const regVol = Number.isFinite(regRawVol) && regRawVol >= 0 ? regRawVol : 0;
+
+  let best: { price: number; timeMs: number; cumVol: number; sessionKey: string } | null =
+    Number.isFinite(regPrice) && regPrice > 0
+      ? { price: regPrice, timeMs: regTimeMs, cumVol: regVol, sessionKey: 'CASH' }
+      : null;
+
+  for (const [sessionKey, cand] of [
+    ['PRE_MARKET', pre],
+    ['AFTER_HOURS', after],
+    ['OVERNIGHT', overnight],
+  ] as const) {
+    if (!cand) continue;
+    if (!best || (cand.explicitTimeMs !== null && cand.explicitTimeMs > best.timeMs)) {
+      best = {
+        price: cand.price,
+        timeMs: cand.timeMs,
+        cumVol: cand.cumVol,
+        sessionKey,
+      };
     }
   }
 
-  if (bestPrice <= 0) return null;
-  return { price: bestPrice, timeMs: bestTime > 0 ? bestTime : Date.now() };
+  return best;
 }
 
 /**
@@ -70,10 +147,15 @@ export class FutuBrowserWsClient {
   private active = false;
   private reconnectTimer: number | null = null;
   private attempt = 0;
-  private lastCumulativeVolume = new Map<TrackedSymbol, number>();
+  private lastCumulativeVolume = new Map<string, number>();
+  private marketPhase: MarketPhase = 'CLOSED';
 
   constructor(callbacks: FutuBrowserWsCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  setMarketPhase(phase: MarketPhase): void {
+    this.marketPhase = phase;
   }
 
   getState(): WsConnectionState {
@@ -277,17 +359,25 @@ export class FutuBrowserWsClient {
         {}) as Record<string, unknown>;
       const sym = String(msg.symbol ?? payload.symbol ?? payload.code ?? '');
       if (!isTrackedSymbol(sym)) return;
-      const best = pickBestLivePrice(payload);
+      const pushTimeMs = normalizeTimeMs(msg.timestamp) ?? Date.now();
+      const effectivePhase =
+        this.marketPhase && this.marketPhase !== 'CLOSED'
+          ? this.marketPhase
+          : inferMarketPhaseFromClock(pushTimeMs);
+      const best = pickBestLivePrice(payload, effectivePhase, pushTimeMs);
       if (!best) return;
+      if (isIndexSymbol(sym) && !isUsRegularTradingHour(Math.floor(best.timeMs / 1000))) {
+        return;
+      }
 
       let deltaVol = 0;
-      const rawVol = Number(payload.volume);
-      if (Number.isFinite(rawVol) && rawVol > 0) {
-        const prevVol = this.lastCumulativeVolume.get(sym);
-        if (prevVol !== undefined && rawVol > prevVol) {
-          deltaVol = rawVol - prevVol;
+      if (best.cumVol > 0) {
+        const volKey = `${sym}|${best.sessionKey}`;
+        const prevVol = this.lastCumulativeVolume.get(volKey);
+        if (prevVol !== undefined && best.cumVol >= prevVol) {
+          deltaVol = best.cumVol - prevVol;
         }
-        this.lastCumulativeVolume.set(sym, rawVol);
+        this.lastCumulativeVolume.set(volKey, best.cumVol);
       }
 
       this.callbacks.onTick({

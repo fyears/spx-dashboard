@@ -920,6 +920,7 @@ function initToolbarControls(): void {
   };
 
   const applyProvider = (provider: DataProvider, interactive: boolean) => {
+    const previousProvider = activeProvider;
     activeProvider = provider;
     for (const btn of providerButtons) {
       btn.classList.toggle('active', btn.dataset.provider === provider);
@@ -957,12 +958,13 @@ function initToolbarControls(): void {
         yehangsheKeyInput.focus();
       }
     } else {
+      const switchedFromYhs = previousProvider === 'yehangshe';
       yhsWsClient.stop('已切换至 Futu');
       stopYehangsheQuotaHourlyPolling();
       if (latestTransport) {
         renderTransportStatus(latestTransport, liveTradingDate);
       }
-      connectStream();
+      connectStream(switchedFromYhs);
     }
   };
 
@@ -1645,10 +1647,15 @@ function scheduleWorkerSnapshotPoll(seq: number, streamSymbol: TrackedSymbol): v
   }, delayMs);
 }
 
-async function fetchFutuWorkerSnapshot(seq: number, streamSymbol: TrackedSymbol): Promise<void> {
+async function fetchFutuWorkerSnapshot(
+  seq: number,
+  streamSymbol: TrackedSymbol,
+  repairVol = false,
+): Promise<void> {
   try {
+    const qs = repairVol ? '&repairVol=1' : '';
     const res = await fetch(
-      `/api/snapshot?symbol=${encodeURIComponent(streamSymbol)}&provider=futu`,
+      `/api/snapshot?symbol=${encodeURIComponent(streamSymbol)}&provider=futu${qs}`,
     );
     if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
     if (res.headers.get('X-Dashboard-Runtime') === 'worker') {
@@ -1662,6 +1669,7 @@ async function fetchFutuWorkerSnapshot(seq: number, streamSymbol: TrackedSymbol)
     const snap = (await res.json()) as DashboardSnapshot;
     if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
     connDot.className = 'dot live';
+    futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
     renderTransportStatus(snap.transport, snap.live.liveTradingDate);
     panel.applySnapshot(snap);
 
@@ -1680,7 +1688,7 @@ async function fetchFutuWorkerSnapshot(seq: number, streamSymbol: TrackedSymbol)
   }
 }
 
-function connectStream(): void {
+function connectStream(repairVol = false): void {
   streamConnectSeq += 1;
   const seq = streamConnectSeq;
   if (activeStream) {
@@ -1694,7 +1702,7 @@ function connectStream(): void {
   const streamSymbol = activeSymbol;
 
   void (async () => {
-    await fetchFutuWorkerSnapshot(seq, streamSymbol);
+    await fetchFutuWorkerSnapshot(seq, streamSymbol, repairVol);
     if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
     // On Cloudflare Worker (stateless), authenticated fetch polling + browser-direct Futu WS
     // replaces EventSource (which cannot send the X-Futu-OAuth header).
@@ -1763,6 +1771,7 @@ refreshBtn.addEventListener('click', async () => {
     if (res.ok) {
       const snap = (await res.json()) as DashboardSnapshot;
       if (activeProvider === 'futu') {
+        futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
         renderTransportStatus(snap.transport, snap.live.liveTradingDate);
       } else {
         liveTradingDate = snap.live.liveTradingDate;
@@ -1838,6 +1847,7 @@ async function completeFutuOAuthSync(): Promise<void> {
     if (refreshRes.ok) {
       const snap = (await refreshRes.json()) as DashboardSnapshot;
       if (activeProvider === 'futu') {
+        futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
         renderTransportStatus(snap.transport, snap.live.liveTradingDate);
         panel.applySnapshot(snap);
       }

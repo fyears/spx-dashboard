@@ -1,5 +1,5 @@
 import { handleApiRequest } from './apiCore.ts';
-import { MarketEngine, parseTrackedSymbol } from './engine.ts';
+import { MarketEngine, getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
@@ -89,9 +89,10 @@ export default {
     // Lightweight SSE compatibility on CF Workers: pushes fresh snapshot from D1 + caller's own header token
     if (request.method === 'GET' && url.pathname === '/api/stream') {
       const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
+      const family = getFamilySpec(symbol).family;
       const engine = await createWorkerEngine(env, request);
       await engine.syncMarketStates();
-      await engine.runBackgroundSync(false);
+      await engine.runBackgroundSync(false, { family, skipFreshDaily: true });
       const snap = engine.getSnapshot(symbol);
       const body = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\nretry: 5000\n\n`;
       const headers = new Headers({
@@ -109,8 +110,13 @@ export default {
     if (url.pathname.startsWith('/api/')) {
       const engine = await createWorkerEngine(env, request);
       if (url.pathname === '/api/snapshot' && url.searchParams.get('provider') !== 'yehangshe') {
+        const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
+        const family = getFamilySpec(symbol).family;
         await engine.syncMarketStates();
-        await engine.runBackgroundSync(false);
+        await engine.runBackgroundSync(false, { family, skipFreshDaily: true });
+        if (url.searchParams.get('repairVol') === '1') {
+          await engine.repairZeroVolumeIndexBarsFromFutu(true);
+        }
       }
       const apiRes = await handleApiRequest(request, engine, {
         waitUntil,

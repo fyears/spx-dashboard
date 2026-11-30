@@ -207,6 +207,13 @@ export class FutuCloudRestClient {
     const prevClose = item.prev_close_price ?? 0;
     const changeVal = prevClose > 0 ? +(item.last_price - prevClose).toFixed(4) : 0;
     const changeRate = prevClose > 0 ? +((changeVal / prevClose) * 100).toFixed(4) : 0;
+    const rawDataTime = Number(item.data_time ?? 0);
+    const dataTimeMs =
+      Number.isFinite(rawDataTime) && rawDataTime > 0
+        ? rawDataTime > 1e11
+          ? rawDataTime
+          : rawDataTime * 1000
+        : Date.now();
     return {
       latencyMs,
       quote: {
@@ -223,7 +230,7 @@ export class FutuCloudRestClient {
         amplitude: item.amplitude ?? 0,
         volume: item.volume ?? 0,
         dataDate: item.data_date ?? '',
-        dataTimeMs: item.data_time ?? Date.now(),
+        dataTimeMs,
         secStatus: item.sec_status ?? 'NORMAL',
         preMarket: mapSessionPrice(item.pre_market),
         afterMarket: mapSessionPrice(item.after_market),

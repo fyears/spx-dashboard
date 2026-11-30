@@ -1852,8 +1852,30 @@ export class UnifiedSpxChartPanel {
 
     if (snap.bars.length > 0) {
       const incomingFirstTime = snap.bars[0]!.time;
+      const incomingLast = snap.bars[snap.bars.length - 1]!;
+      const existingLast = this.bars1mCache[this.bars1mCache.length - 1] ?? null;
       const preservedOlder = this.bars1mCache.filter((b) => b.time < incomingFirstTime);
-      this.bars1mCache = [...preservedOlder, ...snap.bars];
+      const nextBars = [...preservedOlder, ...snap.bars];
+      if (existingLast) {
+        if (existingLast.time === incomingLast.time) {
+          nextBars[nextBars.length - 1] = {
+            ...incomingLast,
+            high: Math.max(incomingLast.high, existingLast.high),
+            low: Math.min(incomingLast.low, existingLast.low),
+            close: existingLast.close,
+            volume: Math.max(incomingLast.volume, existingLast.volume),
+            ...(existingLast.volEtf !== undefined || incomingLast.volEtf !== undefined
+              ? { volEtf: Math.max(incomingLast.volEtf ?? 0, existingLast.volEtf ?? 0) }
+              : {}),
+          };
+        } else if (existingLast.time > incomingLast.time && existingLast.time - incomingLast.time <= 180) {
+          const newerTail = this.bars1mCache.filter(
+            (b) => b.time > incomingLast.time && b.time - incomingLast.time <= 180,
+          );
+          nextBars.push(...newerTail);
+        }
+      }
+      this.bars1mCache = nextBars;
 
       if (isHigherTimeframe(this.timeframe)) {
         if (this.dailyLoadedForSymbol !== this.activeSymbol) {
@@ -1946,44 +1968,88 @@ export class UnifiedSpxChartPanel {
   }): void {
     if (!Number.isFinite(tick.price) || tick.price <= 0) return;
 
+    const minuteSec = Math.floor(tick.timeMs / 60_000) * 60;
+    const isRth = isRegularTradingHourBar(minuteSec);
+    const mapping = this.resolveMappingForDate(getTradingDayKey(minuteSec));
+
     if (this.latestLive) {
       if (
         (tick.symbol === 'US..SPX' && this.latestLive.family === 'spx') ||
         (tick.symbol === 'US..NDX' && this.latestLive.family === 'ndx')
       ) {
-        this.latestLive.spxPrice = tick.price;
-        this.latestLive.spxDataTimeMs = tick.timeMs;
-        if (this.latestLive.spxPrevClose && this.latestLive.spxPrevClose > 0) {
-          this.latestLive.spxChangeVal = +(tick.price - this.latestLive.spxPrevClose).toFixed(2);
-          this.latestLive.spxChangeRate = +(
-            (this.latestLive.spxChangeVal / this.latestLive.spxPrevClose) *
+        if (isRth) {
+          this.latestLive.spxPrice = tick.price;
+          this.latestLive.spxDataTimeMs = tick.timeMs;
+          if (this.latestLive.spxPrevClose && this.latestLive.spxPrevClose > 0) {
+            this.latestLive.spxChangeVal = +(tick.price - this.latestLive.spxPrevClose).toFixed(2);
+            this.latestLive.spxChangeRate = +(
+              (this.latestLive.spxChangeVal / this.latestLive.spxPrevClose) *
+              100
+            ).toFixed(2);
+          }
+          if (!this.latestLive.esHalted && mapping.basis !== null) {
+            const impliedFut = roundEsTick(tick.price + mapping.basis);
+            this.latestLive.esImpliedPrice = impliedFut;
+            this.latestLive.esPrice = impliedFut;
+            if (this.latestLive.esPrevClose && this.latestLive.esPrevClose > 0) {
+              this.latestLive.esChangeVal = +(impliedFut - this.latestLive.esPrevClose).toFixed(2);
+              this.latestLive.esChangeRate = +(
+                (this.latestLive.esChangeVal / this.latestLive.esPrevClose) *
+                100
+              ).toFixed(2);
+            }
+          }
+        }
+      } else if (
+        (this.latestLive.family === 'spx' && tick.symbol === 'US.SPY') ||
+        (this.latestLive.family === 'ndx' && tick.symbol === 'US.QQQ')
+      ) {
+        this.latestLive.spyPrice = tick.price;
+        if (this.latestLive.spyPrevClose && this.latestLive.spyPrevClose > 0) {
+          this.latestLive.spyChangeVal = +(tick.price - this.latestLive.spyPrevClose).toFixed(2);
+          this.latestLive.spyChangeRate = +(
+            (this.latestLive.spyChangeVal / this.latestLive.spyPrevClose) *
             100
           ).toFixed(2);
         }
-      } else if (tick.symbol === 'US.SPY' || tick.symbol === 'US.QQQ') {
-        if (
-          (this.latestLive.family === 'spx' && tick.symbol === 'US.SPY') ||
-          (this.latestLive.family === 'ndx' && tick.symbol === 'US.QQQ')
-        ) {
-          this.latestLive.spyPrice = tick.price;
-          if (this.latestLive.spyPrevClose && this.latestLive.spyPrevClose > 0) {
-            this.latestLive.spyChangeVal = +(tick.price - this.latestLive.spyPrevClose).toFixed(2);
-            this.latestLive.spyChangeRate = +(
-              (this.latestLive.spyChangeVal / this.latestLive.spyPrevClose) *
+        if (!isRth && mapping.ratio !== null && mapping.ratio > 0) {
+          const synthIdx = +(tick.price * mapping.ratio).toFixed(2);
+          this.latestLive.spxPrice = synthIdx;
+          this.latestLive.spxSource = 'spy-synth';
+          this.latestLive.spxDataTimeMs = tick.timeMs;
+          if (this.latestLive.spxPrevClose && this.latestLive.spxPrevClose > 0) {
+            this.latestLive.spxChangeVal = +(synthIdx - this.latestLive.spxPrevClose).toFixed(2);
+            this.latestLive.spxChangeRate = +(
+              (this.latestLive.spxChangeVal / this.latestLive.spxPrevClose) *
               100
             ).toFixed(2);
+          }
+          if (mapping.basis !== null) {
+            const impliedFut = roundEsTick(synthIdx + mapping.basis);
+            this.latestLive.esImpliedPrice = impliedFut;
+            if (!this.latestLive.esHalted) {
+              this.latestLive.esPrice = impliedFut;
+              if (this.latestLive.esPrevClose && this.latestLive.esPrevClose > 0) {
+                this.latestLive.esChangeVal = +(impliedFut - this.latestLive.esPrevClose).toFixed(2);
+                this.latestLive.esChangeRate = +(
+                  (this.latestLive.esChangeVal / this.latestLive.esPrevClose) *
+                  100
+                ).toFixed(2);
+              }
+            }
           }
         }
       }
     }
 
-    const minuteSec = Math.floor(tick.timeMs / 60_000) * 60;
     const last = this.bars1mCache[this.bars1mCache.length - 1];
 
     if (tick.symbol === this.activeSymbol) {
-      const targetPrice = tick.price;
-      // Yehangshe SPX index has no volume; SPY/QQQ use their own real native trade volume.
       const isIndex = this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US..NDX';
+      if (isIndex && !isRth) {
+        return;
+      }
+      const targetPrice = tick.price;
       const nativeSize = isIndex ? 0 : Math.max(0, tick.size);
       if (last && last.time === minuteSec) {
         this.upsert1mBar({
@@ -2012,11 +2078,14 @@ export class UnifiedSpxChartPanel {
           synthetic: false,
         });
       }
-    } else if (this.activeSymbol === 'US..SPX' && tick.symbol === 'US.SPY') {
+    } else if (
+      (this.activeSymbol === 'US..SPX' && tick.symbol === 'US.SPY') ||
+      (this.activeSymbol === 'US..NDX' && tick.symbol === 'US.QQQ')
+    ) {
       const spySize = Math.max(0, tick.size);
-      const ratio = this.resolveMappingForDate(getTradingDayKey(minuteSec)).ratio;
-      if (isRegularTradingHourBar(minuteSec)) {
-        // Cash hours: never alter real SPX price or native volume; only update the pure SPY volume channel.
+      const ratio = mapping.ratio;
+      if (isRth) {
+        // Cash hours: never alter real index price or native volume; only update the pure ETF volume channel.
         if (last && last.time === minuteSec && spySize > 0) {
           this.upsert1mBar({
             ...last,
@@ -2024,21 +2093,28 @@ export class UnifiedSpxChartPanel {
           });
         }
       } else if (ratio && ratio > 0) {
-        // Extended hours: synthetic SPX price from SPY, native volume STRICTLY 0, pure SPY volume in volEtf!
+        // Extended hours: synthetic index price from ETF unless es-synth already owns this minute; pure ETF volume in volEtf.
         const targetPrice = +(tick.price * ratio).toFixed(2);
         if (last && last.time === minuteSec) {
-          this.upsert1mBar({
-            time: minuteSec,
-            open: last.open,
-            high: Math.max(last.high, targetPrice),
-            low: Math.min(last.low, targetPrice),
-            close: targetPrice,
-            volume: last.synthetic ? 0 : last.volume,
-            volFuture: last.volFuture ?? 0,
-            volEtf: (last.volEtf ?? 0) + spySize,
-            source: last.synthetic ? 'spy-synth' : last.source ?? 'spy-synth',
-            synthetic: last.synthetic,
-          });
+          if (last.synthetic && last.source === 'spy-synth') {
+            this.upsert1mBar({
+              time: minuteSec,
+              open: last.open,
+              high: Math.max(last.high, targetPrice),
+              low: Math.min(last.low, targetPrice),
+              close: targetPrice,
+              volume: 0,
+              volFuture: last.volFuture ?? 0,
+              volEtf: (last.volEtf ?? 0) + spySize,
+              source: 'spy-synth',
+              synthetic: true,
+            });
+          } else if (spySize > 0) {
+            this.upsert1mBar({
+              ...last,
+              volEtf: (last.volEtf ?? 0) + spySize,
+            });
+          }
         } else if (!last || minuteSec > last.time) {
           this.upsert1mBar({
             time: minuteSec,
@@ -2049,6 +2125,70 @@ export class UnifiedSpxChartPanel {
             volume: 0,
             volFuture: 0,
             volEtf: spySize,
+            source: 'spy-synth',
+            synthetic: true,
+          });
+        }
+      }
+    } else if (
+      (this.activeSymbol === 'US.ESmain' && tick.symbol === 'US..SPX') ||
+      (this.activeSymbol === 'US.NQmain' && tick.symbol === 'US..NDX')
+    ) {
+      if (isRth && mapping.basis !== null) {
+        const targetPrice = roundEsTick(tick.price + mapping.basis);
+        if (last && last.time === minuteSec) {
+          if (last.synthetic) {
+            this.upsert1mBar({
+              time: minuteSec,
+              open: last.open,
+              high: Math.max(last.high, targetPrice),
+              low: Math.min(last.low, targetPrice),
+              close: targetPrice,
+              volume: 0,
+              source: 'spx-synth',
+              synthetic: true,
+            });
+          }
+        } else if (!last || minuteSec > last.time) {
+          this.upsert1mBar({
+            time: minuteSec,
+            open: targetPrice,
+            high: targetPrice,
+            low: targetPrice,
+            close: targetPrice,
+            volume: 0,
+            source: 'spx-synth',
+            synthetic: true,
+          });
+        }
+      }
+    } else if (
+      (this.activeSymbol === 'US.ESmain' && tick.symbol === 'US.SPY') ||
+      (this.activeSymbol === 'US.NQmain' && tick.symbol === 'US.QQQ')
+    ) {
+      if (!isRth && mapping.basis !== null && mapping.ratio !== null && mapping.ratio > 0) {
+        const targetPrice = roundEsTick(tick.price * mapping.ratio + mapping.basis);
+        if (last && last.time === minuteSec) {
+          if (last.synthetic && last.source === 'spy-synth') {
+            this.upsert1mBar({
+              time: minuteSec,
+              open: last.open,
+              high: Math.max(last.high, targetPrice),
+              low: Math.min(last.low, targetPrice),
+              close: targetPrice,
+              volume: 0,
+              source: 'spy-synth',
+              synthetic: true,
+            });
+          }
+        } else if (!last || minuteSec > last.time) {
+          this.upsert1mBar({
+            time: minuteSec,
+            open: targetPrice,
+            high: targetPrice,
+            low: targetPrice,
+            close: targetPrice,
+            volume: 0,
             source: 'spy-synth',
             synthetic: true,
           });

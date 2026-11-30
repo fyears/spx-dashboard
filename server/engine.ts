@@ -513,6 +513,11 @@ export class MarketEngine {
       mappings: fs.dailyMappings,
       fallbackBasis: fs.liveBasis,
       fallbackRatio: fs.liveRatio,
+      liveIdxPrice: idxT.quote?.lastPrice ?? null,
+      liveIdxTimeMs: idxT.quote?.dataTimeMs ?? null,
+      liveSpyPrice: etfLive.price,
+      liveSpyTimeMs: etfLive.dataTimeMs,
+      marketPhase: fs.marketPhase,
     });
 
     fs.unifiedEtfBars = synthesizeUnifiedEtfBars({
@@ -521,6 +526,9 @@ export class MarketEngine {
       mappings: fs.dailyMappings,
       fallbackBasis: fs.liveBasis,
       fallbackRatio: fs.liveRatio,
+      liveEtfPrice: etfLive.price,
+      liveEtfTimeMs: etfLive.dataTimeMs,
+      marketPhase: fs.marketPhase,
     });
   }
 
@@ -626,9 +634,17 @@ export class MarketEngine {
         : futObservedPrice;
 
     const refLiveTimeMs = etfLive.dataTimeMs ?? idxDataTimeMs;
+    const futStateUpper = (futT.marketState || '').toUpperCase();
+    const futExplicitlyActive =
+      futStateUpper === 'MORNING' ||
+      futStateUpper === 'AFTERNOON' ||
+      futStateUpper === 'NIGHT_OPEN' ||
+      futStateUpper === 'OVERNIGHT';
     const futHalted =
       fs.marketPhase === 'CLOSED' ||
-      (futObservedTimeMs > 0 && refLiveTimeMs - futObservedTimeMs > 12 * 60_000);
+      (!futExplicitlyActive &&
+        futObservedTimeMs > 0 &&
+        refLiveTimeMs - futObservedTimeMs > 25 * 60_000);
     const futPrice = futHalted
       ? futObservedPrice ?? futImpliedPrice
       : futImpliedPrice ?? futObservedPrice;
@@ -1028,11 +1044,16 @@ export class MarketEngine {
       sessionKey = `CASH:${formatEtDate(partial.dataTimeMs)}`;
       cumVol = partial.volume;
     } else if (code === 'US.SPY' || code === 'US.QQQ') {
-      const etfLive = extractLiveSpyPrice(track.quote, fs.marketPhase);
+      const etfLive = extractLiveSpyPrice(track.quote, fs.marketPhase, partial.pushTimestampMs);
       if (etfLive.price !== null && etfLive.dataTimeMs !== null) {
         tickPrice = etfLive.price;
-        tickTimeMs = etfLive.dataTimeMs;
-        sessionKey = `${fs.marketPhase}:${formatEtDate(etfLive.dataTimeMs)}`;
+        tickTimeMs =
+          fs.marketPhase !== 'CASH' &&
+          fs.marketPhase !== 'CLOSED' &&
+          etfLive.dataTimeMs < partial.pushTimestampMs - 5 * 60_000
+            ? partial.pushTimestampMs
+            : etfLive.dataTimeMs;
+        sessionKey = `${fs.marketPhase}:${formatEtDate(tickTimeMs)}`;
         cumVol =
           fs.marketPhase === 'PRE_MARKET'
             ? track.quote.preMarket?.volume
@@ -1407,10 +1428,20 @@ export class MarketEngine {
     }
   }
 
-  async syncDailyBarsIfNeeded(code: TrackedSymbol, force = false): Promise<void> {
+  async syncDailyBarsIfNeeded(
+    code: TrackedSymbol,
+    force = false,
+    skipFreshDaily = false,
+  ): Promise<void> {
     if (!this.oauth.getState().authorized) return;
     const track = this.tracks[code];
     const now = Date.now();
+    if (skipFreshDaily && !force && track.barsDaily.length > 0) {
+      const lastDaily = track.barsDaily[track.barsDaily.length - 1]!;
+      if (now / 1000 - lastDaily.time < 4 * 86_400) {
+        return;
+      }
+    }
     if (!force && track.barsDaily.length > 0 && now - track.lastDailySyncAt < DAILY_SYNC_MS) {
       return;
     }
@@ -1430,9 +1461,27 @@ export class MarketEngine {
     }
   }
 
+  private getExtModesForSync(code: TrackedSymbol, force: boolean): readonly number[] {
+    const base = EXTENDED_TIME_MODES[code] ?? [0];
+    if (code !== 'US.SPY' && code !== 'US.QQQ') return base;
+    const phase = this.families[getFamilySpec(code).family].marketPhase;
+    const track = this.tracks[code];
+    if (!force && track.bars1m.length > 0) {
+      if (phase === 'OVERNIGHT') return [2];
+      if (phase === 'PRE_MARKET' || phase === 'AFTER_HOURS' || phase === 'CASH') return [1];
+      return [];
+    }
+    return phase === 'OVERNIGHT' ? [2, 1] : [1, 2];
+  }
+
   async sync1mKlinesIfNeeded(code: TrackedSymbol, force = false): Promise<boolean> {
     if (!this.oauth.getState().authorized) return false;
     const track = this.tracks[code];
+    const spec = getFamilySpec(code);
+    const phase = this.families[spec.family].marketPhase;
+    if (!force && isIndexSymbol(code) && phase !== 'CASH' && track.bars1m.length > 0) {
+      return false;
+    }
     const now = Date.now();
     const wsConnId = this.wsProvider?.getConnectionId?.() ?? 0;
     const wsActive =
@@ -1457,7 +1506,8 @@ export class MarketEngine {
     ) {
       return false;
     }
-    const extModes = EXTENDED_TIME_MODES[code] ?? [0];
+    const extModes = this.getExtModesForSync(code, force);
+    if (extModes.length === 0) return false;
     const mergedByTime = new Map<number, CandleBar>();
     let usedSource = 'futu-hist-1m';
 
@@ -1497,11 +1547,25 @@ export class MarketEngine {
     return true;
   }
 
-  async runBackgroundSync(force = false): Promise<void> {
+  async runBackgroundSync(
+    force = false,
+    opts?: { family?: SymbolFamily; skipFreshDaily?: boolean },
+  ): Promise<void> {
     if (!this.oauth.getState().authorized) return;
 
-    const quoteJobs = TRACKED_SYMBOLS.map(async (code) => {
+    const targetSymbols: TrackedSymbol[] = opts?.family
+      ? (() => {
+          const spec = getFamilySpec(opts.family === 'ndx' ? 'US..NDX' : 'US..SPX');
+          return [spec.indexSymbol, spec.futureSymbol, spec.etfSymbol];
+        })()
+      : TRACKED_SYMBOLS;
+
+    const quoteJobs = targetSymbols.map(async (code) => {
       const track = this.tracks[code];
+      const phase = this.families[getFamilySpec(code).family].marketPhase;
+      if (!force && isIndexSymbol(code) && phase !== 'CASH' && track.bars1m.length > 0) {
+        return false;
+      }
       if (!force && !isFutureSymbol(code) && this.wsProvider?.hasFreshPush(code)) {
         return false;
       }
@@ -1532,22 +1596,27 @@ export class MarketEngine {
 
     const [quoteRes, klineRes] = await Promise.all([
       Promise.allSettled(quoteJobs),
-      Promise.allSettled(TRACKED_SYMBOLS.map((code) => this.sync1mKlinesIfNeeded(code, force))),
+      Promise.allSettled(targetSymbols.map((code) => this.sync1mKlinesIfNeeded(code, force))),
     ]);
-    await Promise.allSettled(TRACKED_SYMBOLS.map((code) => this.syncDailyBarsIfNeeded(code, force)));
+    await Promise.allSettled(
+      targetSymbols.map((code) => this.syncDailyBarsIfNeeded(code, force, opts?.skipFreshDaily)),
+    );
 
     const anyKline = klineRes.some((r) => r.status === 'fulfilled' && r.value);
     const anyQuote = quoteRes.some((r) => r.status === 'fulfilled' && r.value);
 
     if (anyKline) {
-      this.recomputeFamilyState('spx');
-      this.recomputeFamilyState('ndx');
-      await Promise.all([this.persistFamilyMappings('spx'), this.persistFamilyMappings('ndx')]);
-      this.onEvent?.('snapshot', null);
+      if (!opts?.family || opts.family === 'spx') this.recomputeFamilyState('spx');
+      if (!opts?.family || opts.family === 'ndx') this.recomputeFamilyState('ndx');
+      await Promise.all([
+        ...(!opts?.family || opts.family === 'spx' ? [this.persistFamilyMappings('spx')] : []),
+        ...(!opts?.family || opts.family === 'ndx' ? [this.persistFamilyMappings('ndx')] : []),
+      ]);
+      this.onEvent?.('snapshot', null, opts?.family);
     } else if (anyQuote) {
-      this.recomputeFamilyState('spx');
-      this.recomputeFamilyState('ndx');
-      this.onEvent?.('tick', null);
+      if (!opts?.family || opts.family === 'spx') this.recomputeFamilyState('spx');
+      if (!opts?.family || opts.family === 'ndx') this.recomputeFamilyState('ndx');
+      this.onEvent?.('tick', null, opts?.family);
     }
   }
 
