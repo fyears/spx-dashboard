@@ -57,6 +57,49 @@ const etPartsFmt = new Intl.DateTimeFormat('en-US', {
   hour12: false,
 });
 
+export function isUsTradingDayStr(dateStr: string): boolean {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = dt.getUTCDay();
+  if (dow === 0 || dow === 6) return false;
+  return !US_HOLIDAYS.has(dateStr);
+}
+
+export function addUsTradingDays(dateStr: string, offset: number): string {
+  if (offset <= 0) return dateStr;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return dateStr;
+  const cur = new Date(Date.UTC(y, m - 1, d));
+  let rem = offset;
+  let guard = 0;
+  while (rem > 0 && guard < 100) {
+    cur.setUTCDate(cur.getUTCDate() + 1);
+    const iso = cur.toISOString().slice(0, 10);
+    if (isUsTradingDayStr(iso)) rem -= 1;
+    guard += 1;
+  }
+  return cur.toISOString().slice(0, 10);
+}
+
+export function getEtBucketInfo(epochSec: number): {
+  dateStr: string;
+  isTradingDay: boolean;
+  mins: number;
+  isRth: boolean;
+} {
+  const parts = etPartsFmt.formatToParts(new Date(epochSec * 1000));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  const dateStr = `${get('year')}-${get('month')}-${get('day')}`;
+  const weekday = get('weekday');
+  const h = Number(get('hour')) % 24;
+  const m = Number(get('minute'));
+  const mins = h * 60 + m;
+  const isTradingDay = weekday !== 'Sat' && weekday !== 'Sun' && !US_HOLIDAYS.has(dateStr);
+  const isRth = isTradingDay && mins >= 9 * 60 + 30 && mins < 16 * 60;
+  return { dateStr, isTradingDay, mins, isRth };
+}
+
 function getEtClockInfo(nowMs: number): {
   dateStr: string;
   isTradingDay: boolean;
