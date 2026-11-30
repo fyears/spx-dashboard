@@ -36,6 +36,9 @@ export class YehangsheBrowserWsClient {
   private active = false;
   private reconnectTimer: number | null = null;
   private attempt = 0;
+  private connectSeq = 0;
+  private connecting = false;
+  private conflictRetries = 0;
 
   constructor(callbacks: YehangsheWsCallbacks) {
     this.callbacks = callbacks;
@@ -50,12 +53,16 @@ export class YehangsheBrowserWsClient {
     this.apiKey = clean;
     this.active = true;
     this.attempt = 0;
+    this.conflictRetries = 0;
     this.clearReconnect();
     void this.connectOnce();
   }
 
   stop(reason = '已断开'): void {
     this.active = false;
+    this.connectSeq += 1;
+    this.connecting = false;
+    this.conflictRetries = 0;
     this.clearReconnect();
     if (this.ws) {
       try {
@@ -72,7 +79,7 @@ export class YehangsheBrowserWsClient {
   }
 
   reconnectIfNeeded(): void {
-    if (!this.active || !this.apiKey) return;
+    if (!this.active || !this.apiKey || this.connecting) return;
     if (
       this.ws &&
       (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
@@ -80,6 +87,7 @@ export class YehangsheBrowserWsClient {
       return;
     }
     this.attempt = 0;
+    this.conflictRetries = 0;
     this.clearReconnect();
     void this.connectOnce();
   }
@@ -106,9 +114,13 @@ export class YehangsheBrowserWsClient {
 
   private async connectOnce(): Promise<void> {
     if (!this.active || !this.apiKey) return;
+    const seq = ++this.connectSeq;
+    this.connecting = true;
     if (this.ws) {
       try {
         this.ws.onclose = null;
+        this.ws.onerror = null;
+        this.ws.onmessage = null;
         this.ws.close();
       } catch {
         // ignore
@@ -124,6 +136,9 @@ export class YehangsheBrowserWsClient {
         method: 'POST',
         headers: { 'X-Yehangshe-Api-Key': this.apiKey },
       });
+      if (seq !== this.connectSeq || !this.active) {
+        return;
+      }
       const data = (await res.json()) as Partial<YehangsheStreamTokenResponse> & {
         ok?: boolean;
         error?: string;
@@ -145,12 +160,31 @@ export class YehangsheBrowserWsClient {
         flowUrl: data.flowUrl,
       };
     } catch (err) {
+      if (seq !== this.connectSeq || !this.active) {
+        return;
+      }
       this.callbacks.onStatus('error', err instanceof Error ? err.message : 'Token 请求失败');
       this.scheduleReconnect();
       return;
+    } finally {
+      if (seq === this.connectSeq) {
+        this.connecting = false;
+      }
     }
 
-    if (!this.active) return;
+    if (seq !== this.connectSeq || !this.active) return;
+    const leftoverWs = this.ws as WebSocket | null;
+    if (leftoverWs) {
+      try {
+        leftoverWs.onclose = null;
+        leftoverWs.onerror = null;
+        leftoverWs.onmessage = null;
+        leftoverWs.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
     this.callbacks.onStatus('connecting', '连接夜航社 WS...');
 
     try {
@@ -162,6 +196,7 @@ export class YehangsheBrowserWsClient {
       };
 
       ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
         if (typeof ev.data !== 'string') return;
         let msg: Record<string, unknown>;
         try {
@@ -180,6 +215,7 @@ export class YehangsheBrowserWsClient {
         }
         if (type === 'hello') {
           this.attempt = 0;
+          this.conflictRetries = 0;
           this.callbacks.onStatus('connected', '夜航社 WS 实时 (SPX/SPY/QQQ)');
           try {
             ws.send(
@@ -243,7 +279,8 @@ export class YehangsheBrowserWsClient {
       };
 
       ws.onclose = (ev) => {
-        if (this.ws === ws) this.ws = null;
+        if (this.ws !== ws) return;
+        this.ws = null;
         if (!this.active) return;
         const code = ev.code;
         if (code === 4003) {
@@ -257,6 +294,12 @@ export class YehangsheBrowserWsClient {
           return;
         }
         if (code === 4409) {
+          if (this.conflictRetries < 2) {
+            this.conflictRetries += 1;
+            this.callbacks.onStatus('connecting', '旧连接清理中，重试 (4409)...');
+            this.scheduleReconnect(3000);
+            return;
+          }
           this.active = false;
           this.callbacks.onStatus('error', '同账户已有其他 WS 连接在线 (4409)');
           return;

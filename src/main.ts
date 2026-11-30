@@ -2395,9 +2395,13 @@ function initMobileViewportZoomGuard(): void {
 }
 
 function initMobileLifecycleRecovery(): void {
-  let lastWakeRecoverAt = 0;
-  const handleWake = () => {
+  const initAt = Date.now();
+  let lastWakeRecoverAt = initAt;
+  const handleWake = (ev?: Event) => {
     if (document.visibilityState !== 'visible') return;
+    if (ev?.type === 'pageshow' && !(ev as PageTransitionEvent).persisted && Date.now() - initAt < 3000) {
+      return;
+    }
     const now = Date.now();
     if (now - lastWakeRecoverAt < 2000) return;
     lastWakeRecoverAt = now;

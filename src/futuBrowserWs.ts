@@ -157,6 +157,8 @@ export class FutuBrowserWsClient {
   private active = false;
   private reconnectTimer: number | null = null;
   private attempt = 0;
+  private connectSeq = 0;
+  private connecting = false;
   private lastCumulativeVolume = new Map<string, number>();
   private lastTickerPushBySymbol = new Map<TrackedSymbol, number>();
   private tickerActive = false;
@@ -175,7 +177,13 @@ export class FutuBrowserWsClient {
   }
 
   start(): void {
-    if (this.active && (this.state === 'connected' || this.state === 'connecting' || this.state === 'authenticating')) {
+    if (
+      this.active &&
+      (this.connecting ||
+        this.state === 'connected' ||
+        this.state === 'connecting' ||
+        this.state === 'authenticating')
+    ) {
       return;
     }
     this.active = true;
@@ -186,6 +194,8 @@ export class FutuBrowserWsClient {
 
   stop(reason = '已断开'): void {
     this.active = false;
+    this.connectSeq += 1;
+    this.connecting = false;
     this.clearReconnect();
     this.lastCumulativeVolume.clear();
     this.lastTickerPushBySymbol.clear();
@@ -206,7 +216,7 @@ export class FutuBrowserWsClient {
   }
 
   reconnectIfNeeded(): void {
-    if (!this.active) return;
+    if (!this.active || this.connecting) return;
     if (
       this.ws &&
       (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
@@ -258,16 +268,28 @@ export class FutuBrowserWsClient {
 
   private async connectOnce(forceRefresh = false): Promise<void> {
     if (!this.active) return;
-    const token = await this.resolveAccessToken(forceRefresh);
+    const seq = ++this.connectSeq;
+    this.connecting = true;
+    let token: string | null = null;
+    try {
+      token = await this.resolveAccessToken(forceRefresh);
+    } finally {
+      if (seq === this.connectSeq) {
+        this.connecting = false;
+      }
+    }
+    if (seq !== this.connectSeq || !this.active) return;
     if (!token) {
       this.active = false;
       this.setState('disconnected', '未授权 Futu OAuth');
       return;
     }
-    if (!this.active) return;
 
     if (this.ws) {
       try {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onerror = null;
         this.ws.onclose = null;
         this.ws.close();
       } catch {
