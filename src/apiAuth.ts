@@ -129,6 +129,10 @@ export function installApiAuthFetchInterceptor(): void {
     }
 
     const res = await origFetch(input, { ...init, headers });
+    if (res.status === 401 && res.headers.get('X-Site-Auth-Required') === '1') {
+      window.location.reload();
+      return res;
+    }
     const refreshed = res.headers.get('X-Futu-OAuth-Refreshed');
     if (refreshed) {
       try {

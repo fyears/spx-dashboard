@@ -3,6 +3,9 @@ import type { VisitStatsResponse } from '../shared/types.ts';
 
 const ACTION_LABELS: Record<string, string> = {
   visit_site: '访问网站',
+  auth_password_attempt: '尝试输入密码',
+  auth_password_success: '输入密码成功',
+  auth_password_fail: '输入密码失败',
   futu_auth_start: '授权 Futu',
   futu_auth_success: '授权 Futu 成功',
   yehangshe_market_key_save: '夜航社行情 Key 保存',

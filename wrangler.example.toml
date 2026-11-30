@@ -5,7 +5,10 @@ compatibility_date = "2026-01-01"
 [assets]
 directory = "./dist"
 binding = "ASSETS"
-run_worker_first = ["/", "/index.html", "/visits", "/visits/", "/api/*"]
+run_worker_first = true
+
+# Required in production: set site access password as a Worker secret (never commit to git):
+# npx wrangler secret put SITE_PASSWORD
 
 # Bind your Cloudflare D1 database (create via: npx wrangler d1 create spx-dashboard-db)
 [[d1_databases]]

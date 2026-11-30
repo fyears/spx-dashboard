@@ -20,10 +20,12 @@ import type { MarketStore } from './store/types.ts';
 import { createD1HttpVisitStore } from './store/visitsD1Store.ts';
 import { SqliteVisitStore } from './store/visitsSqliteStore.ts';
 import type { VisitStore } from './store/visitsTypes.ts';
+import { handleSiteAuthGate } from './siteAuth.ts';
 import { handleVisitsStatsRequest, recordVisitNonBlocking } from './visitsApi.ts';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const HOST = process.env.HOST ?? '127.0.0.1';
+const SITE_PASSWORD = process.env.SITE_PASSWORD?.trim() || '';
 const DIST_DIR = resolve(process.cwd(), 'dist');
 const EXTENSIONS_DIR = resolve(process.cwd(), 'extensions');
 const AUTH_STORE_PATH = resolve(process.cwd(), '.futu-dashboard-auth.json');
@@ -329,6 +331,32 @@ async function bootstrap(): Promise<void> {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
 
+    if (SITE_PASSWORD) {
+      const fallbackIp = req.socket.remoteAddress ?? undefined;
+      let authReq: Request;
+      if ((req.method ?? 'GET').toUpperCase() === 'POST' && url.pathname === '/api/auth/login') {
+        authReq = await toWebRequest(req);
+      } else {
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (Array.isArray(v)) headers.set(k, v.join(', '));
+          else if (typeof v === 'string') headers.set(k, v);
+        }
+        authReq = new Request(url, { method: req.method ?? 'GET', headers });
+      }
+      const authRes = await handleSiteAuthGate(authReq, {
+        password: SITE_PASSWORD,
+        failClosedIfUnset: false,
+        fallbackIp,
+        recordVisit: (request, action) =>
+          recordVisitNonBlocking(visitStore, request, action, undefined, fallbackIp),
+      });
+      if (authRes) {
+        await writeWebResponse(authRes, res);
+        return;
+      }
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/visits/stats') {
       const webRes = await handleVisitsStatsRequest(url, visitStore);
       await writeWebResponse(webRes, res);
@@ -406,6 +434,11 @@ async function bootstrap(): Promise<void> {
 
   server.listen(PORT, HOST, () => {
     console.log(`[spx-dashboard] Pure-cloud WS+REST dashboard ready at http://${HOST}:${PORT}`);
+    console.log(
+      SITE_PASSWORD
+        ? '[site-auth] Password gate ENABLED via SITE_PASSWORD.'
+        : '[site-auth] SITE_PASSWORD not set; running in open local dev mode.',
+    );
   });
 
   if (oauth.getState().authorized && !disableFutuAutoSync) {

@@ -7,6 +7,7 @@ import { createD1BindingStore } from './store/d1Store.ts';
 import type { D1DatabaseLike } from './store/d1Store.ts';
 import { createD1BindingHeatmapStore } from './store/heatmapD1Store.ts';
 import { createD1BindingVisitStore } from './store/visitsD1Store.ts';
+import { handleSiteAuthGate } from './siteAuth.ts';
 import { handleVisitsStatsRequest, recordVisitNonBlocking } from './visitsApi.ts';
 
 export interface WorkerEnv {
@@ -14,6 +15,7 @@ export interface WorkerEnv {
   HEATMAP_DB?: D1DatabaseLike;
   VISITS_DB?: D1DatabaseLike;
   ASSETS?: { fetch(req: Request): Promise<Response> };
+  SITE_PASSWORD?: string;
 }
 
 interface WorkerExecutionContext {
@@ -152,6 +154,16 @@ export default {
     const url = new URL(request.url);
     const visitStore = env.VISITS_DB ? createD1BindingVisitStore(env.VISITS_DB, 'spx-visits-db') : null;
     const waitUntil = (p: Promise<unknown>) => ctx.waitUntil(p);
+
+    const authRes = await handleSiteAuthGate(request, {
+      password: env.SITE_PASSWORD,
+      failClosedIfUnset: true,
+      recordVisit: (req, action) => recordVisitNonBlocking(visitStore, req, action, waitUntil),
+    });
+    if (authRes) {
+      authRes.headers.set('X-Dashboard-Runtime', 'worker');
+      return authRes;
+    }
 
     // Standalone visits analytics API (uses dedicated VISITS_DB only; never touches market/heatmap DBs)
     if (request.method === 'GET' && url.pathname === '/api/visits/stats') {

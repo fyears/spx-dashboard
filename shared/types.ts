@@ -438,6 +438,9 @@ export interface HeatmapBackfillStepResponse {
 
 export type VisitAction =
   | 'visit_site'
+  | 'auth_password_attempt'
+  | 'auth_password_success'
+  | 'auth_password_fail'
   | 'futu_auth_start'
   | 'futu_auth_success'
   | 'yehangshe_market_key_save'
@@ -448,6 +451,9 @@ export type VisitAction =
 
 export const VISIT_ACTIONS: readonly VisitAction[] = [
   'visit_site',
+  'auth_password_attempt',
+  'auth_password_success',
+  'auth_password_fail',
   'futu_auth_start',
   'futu_auth_success',
   'yehangshe_market_key_save',
