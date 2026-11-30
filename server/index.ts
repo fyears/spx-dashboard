@@ -281,6 +281,9 @@ async function bootstrap(): Promise<void> {
       onQuotePush(code, partial) {
         engine.handleWsQuotePush(code, partial);
       },
+      onTickerPush(code, tick) {
+        engine.handleWsTickerPush(code, tick);
+      },
       onStatusChange() {
         broadcastSymbolAware(engine, 'snapshot');
       },

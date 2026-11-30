@@ -124,14 +124,23 @@ export function determineMarketPhase(states: Record<string, string>, family: 'sp
     es === 'NIGHT_OPEN' ||
     es === 'TRADING' ||
     es === 'FUTURE_DAY_OPEN' ||
+    es === 'FUTURE_OPEN' ||
     isActiveSessionState(es, 'OVERNIGHT') ||
     isActiveSessionState(es, 'NIGHT')
   ) {
     return 'OVERNIGHT';
   }
   const isUnresolved = (st: string) => !st || st === 'CHECKING' || st === 'UNKNOWN';
+  const clockPhase = inferUsMarketPhaseFromClock();
   if (isUnresolved(spx) && isUnresolved(spy) && isUnresolved(es)) {
-    return inferUsMarketPhaseFromClock();
+    return clockPhase;
+  }
+  if (
+    (clockPhase === 'OVERNIGHT' || clockPhase === 'PRE_MARKET' || clockPhase === 'AFTER_HOURS') &&
+    !spy.includes('HOLIDAY') &&
+    !es.includes('HOLIDAY')
+  ) {
+    return clockPhase;
   }
   return 'CLOSED';
 }
@@ -656,13 +665,13 @@ export function synthesizeUnifiedSpxBars(input: SynthesizeUnifiedInput): CandleB
             source: 'spy-synth',
             synthetic: true,
           });
-        } else if (existing.synthetic && existing.source === 'spy-synth') {
+        } else if (existing.synthetic) {
           byTime.set(minuteSec, {
             ...existing,
             high: Math.max(existing.high, synthPrice),
             low: Math.min(existing.low, synthPrice),
             close: synthPrice,
-            source: 'spy-synth',
+            source: existing.source,
             synthetic: true,
           });
         }
@@ -876,13 +885,13 @@ export function synthesizeUnifiedFutureBars(input: {
             source: 'spy-synth',
             synthetic: true,
           });
-        } else if (existing.synthetic && existing.source === 'spy-synth') {
+        } else if (existing.synthetic) {
           byTime.set(minuteSec, {
             ...existing,
             high: Math.max(existing.high, synthPrice),
             low: Math.min(existing.low, synthPrice),
             close: synthPrice,
-            source: 'spy-synth',
+            source: existing.source,
             synthetic: true,
           });
         }

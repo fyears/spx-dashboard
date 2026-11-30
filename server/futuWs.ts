@@ -16,14 +16,35 @@ const VALID_WS_SYMBOLS = new Set<TrackedSymbol>([
   'US.QQQ',
 ]);
 
+const TICKER_WS_SYMBOLS = new Set<TrackedSymbol>(['US.SPY', 'US.QQQ']);
+
 function isTrackedSymbol(sym: string): sym is TrackedSymbol {
   return VALID_WS_SYMBOLS.has(sym as TrackedSymbol);
+}
+
+function normalizeWsTimeMs(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'string') {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum > 1e11 ? asNum : asNum * 1000;
+    }
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n > 1e11 ? n : n * 1000;
 }
 
 export interface WsQuotePushCallbacks {
   onQuotePush: (
     symbol: TrackedSymbol,
     partial: Partial<QuoteData> & { lastPrice: number; dataTimeMs: number; pushTimestampMs: number },
+  ) => void;
+  onTickerPush?: (
+    symbol: TrackedSymbol,
+    tick: { price: number; volume: number; timeMs: number; pushTimestampMs: number },
   ) => void;
   onStatusChange: () => void;
   onConnected?: (connectionId: number, connectedAtMs: number) => void;
@@ -73,6 +94,7 @@ export class FutuQuoteWsClient {
   private reconnectAttempt = 0;
   private stopped = true;
   private lastPushBySymbol = new Map<TrackedSymbol, number>();
+  private lastTickerPushBySymbol = new Map<TrackedSymbol, number>();
   private connectionId = 0;
   private activeConnNotified = false;
 
@@ -114,6 +136,12 @@ export class FutuQuoteWsClient {
     return typeof last === 'number' && Date.now() - last <= maxAgeMs;
   }
 
+  hasFreshTickerPush(symbol: TrackedSymbol, maxAgeMs = 10_000): boolean {
+    if (this.state !== 'connected') return false;
+    const last = this.lastTickerPushBySymbol.get(symbol);
+    return typeof last === 'number' && Date.now() - last <= maxAgeMs;
+  }
+
   async start(): Promise<void> {
     this.stopped = false;
     await this.connect();
@@ -137,6 +165,7 @@ export class FutuQuoteWsClient {
     }
     this.subscribed.clear();
     this.lastPushBySymbol.clear();
+    this.lastTickerPushBySymbol.clear();
     this.setState('disconnected', null);
     if (wasNotified) {
       this.callbacks.onDisconnected?.(this.connectionId);
@@ -211,6 +240,8 @@ export class FutuQuoteWsClient {
         if (this.ws !== ws) return;
         this.ws = null;
         this.subscribed.clear();
+        this.lastPushBySymbol.clear();
+        this.lastTickerPushBySymbol.clear();
         const wasNotified = this.activeConnNotified;
         this.activeConnNotified = false;
         if (wasNotified) {
@@ -251,7 +282,7 @@ export class FutuQuoteWsClient {
             ? msg.ret_msg
             : '';
 
-    if (this.state === 'authenticating' && msgType !== 'QUOTE' && msgType !== 'MARKET_STATE') {
+    if (this.state === 'authenticating' && msgType !== 'QUOTE' && msgType !== 'TICKER' && msgType !== 'MARKET_STATE') {
       console.log('[futu-ws] Auth response:', raw.slice(0, 240));
       const statusLower = String(msg.status ?? '').toLowerCase();
       const failed =
@@ -273,7 +304,7 @@ export class FutuQuoteWsClient {
       this.connectionId += 1;
       this.activeConnNotified = true;
       this.setState('connected', null);
-      console.log('[futu-ws] Authenticated, subscribing:', this.symbols.join(', '));
+      console.log('[futu-ws] Authenticated, subscribing quote:', this.symbols.join(', '));
       ws.send(
         JSON.stringify({
           id: `sub-quote-${Date.now()}`,
@@ -281,30 +312,96 @@ export class FutuQuoteWsClient {
           quote: this.symbols,
         }),
       );
+      const tickerSymbols = this.symbols.filter((s) => TICKER_WS_SYMBOLS.has(s));
+      if (tickerSymbols.length > 0) {
+        console.log('[futu-ws] Subscribing ticker:', tickerSymbols.join(', '));
+        ws.send(
+          JSON.stringify({
+            id: `sub-ticker-${Date.now()}`,
+            action: 'subscribe',
+            ticker: tickerSymbols,
+          }),
+        );
+      }
       this.callbacks.onConnected?.(this.connectionId, Date.now());
       return;
     }
 
-    // Subscribe ack (ret_code === 0 with data.id starting with sub-quote)
+    // Subscribe ack (ret_code === 0 with data.id starting with sub-quote/sub-ticker)
     if (
       msgType === 'SUBSCRIBE' ||
       msgType === 'SUBSCRIBE_ACK' ||
       msg.action === 'subscribe' ||
-      (msg.ret_code === 0 && msg.data && typeof (msg.data as Record<string, unknown>).id === 'string')
+      (msg.data && typeof (msg.data as Record<string, unknown>).id === 'string')
     ) {
+      const dataObj = msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, unknown>) : null;
+      const reqId = typeof dataObj?.id === 'string' ? dataObj.id : typeof msg.id === 'string' ? msg.id : '';
       const skipped = Array.isArray(msg.skipped)
         ? new Set(
             (msg.skipped as Array<Record<string, unknown>>)
-              .map((x) => String(x.code ?? ''))
+              .map((x) => String(x.code ?? x.symbol ?? ''))
               .filter(Boolean),
           )
         : new Set<string>();
-      for (const s of this.symbols) {
-        if (!skipped.has(s)) {
-          this.subscribed.add(s);
+      if (errCode !== 0 || skipped.size > 0) {
+        console.warn('[futu-ws] Subscribe warning:', {
+          id: reqId,
+          errCode,
+          errText,
+          skipped: Array.from(skipped),
+        });
+      }
+      if (!reqId.startsWith('sub-ticker') && errCode === 0) {
+        for (const s of this.symbols) {
+          if (!skipped.has(s)) {
+            this.subscribed.add(s);
+          }
         }
       }
       this.callbacks.onStatusChange();
+      return;
+    }
+
+    const pushTimestampMs = normalizeWsTimeMs(msg.timestamp) ?? Date.now();
+
+    if (msgType === 'TICKER') {
+      const payload = ((msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data)
+        ? msg.data
+        : msg) ?? {}) as Record<string, unknown>;
+      const rawItems = Array.isArray(msg.data)
+        ? msg.data
+        : Array.isArray(payload.ticker_list)
+          ? payload.ticker_list
+          : Array.isArray(payload.tickers)
+            ? payload.tickers
+            : Array.isArray(msg.ticker_list)
+              ? msg.ticker_list
+              : [payload];
+      const now = Date.now();
+      for (const rawItem of rawItems) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const sym = String(item.code ?? item.symbol ?? msg.symbol ?? payload.symbol ?? payload.code ?? '');
+        if (!isTrackedSymbol(sym)) continue;
+        const price = Number(item.price ?? item.last_price);
+        if (!Number.isFinite(price) || price <= 0) continue;
+        const rawVol = Number(item.volume ?? item.size ?? 0);
+        const volume = Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 0;
+        const timeMs =
+          normalizeWsTimeMs(item.time_ms ?? item.data_time_ms ?? item.timestamp ?? item.time) ??
+          pushTimestampMs;
+
+        this.subscribed.add(sym);
+        this.lastPushMs = now;
+        this.lastPushBySymbol.set(sym, now);
+        this.lastTickerPushBySymbol.set(sym, now);
+        this.callbacks.onTickerPush?.(sym, {
+          price,
+          volume,
+          timeMs,
+          pushTimestampMs,
+        });
+      }
       return;
     }
 
@@ -313,22 +410,6 @@ export class FutuQuoteWsClient {
         {}) as Record<string, unknown>;
       const sym = String(msg.symbol ?? payload.symbol ?? payload.code ?? '');
       if (!isTrackedSymbol(sym)) return;
-      const lastPrice = Number(payload.last_price ?? payload.price);
-      if (!Number.isFinite(lastPrice) || lastPrice <= 0) return;
-
-      const rawTime = Number(payload.data_time_ms ?? payload.data_time ?? Date.now());
-      const dataTimeMs = rawTime > 1e11 ? rawTime : rawTime * 1000;
-      const rawPush = Number(msg.timestamp ?? Date.now());
-      const pushTimestampMs =
-        Number.isFinite(rawPush) && rawPush > 0
-          ? rawPush > 1e11
-            ? rawPush
-            : rawPush * 1000
-          : Date.now();
-
-      this.subscribed.add(sym);
-      this.lastPushMs = Date.now();
-      this.lastPushBySymbol.set(sym, this.lastPushMs);
 
       const numOrUndef = (v: unknown): number | undefined => {
         const n = Number(v);
@@ -336,9 +417,29 @@ export class FutuQuoteWsClient {
       };
 
       const prevClosePrice = numOrUndef(payload.prev_close_price);
+      const rawLastPrice = Number(payload.last_price ?? payload.price);
+      const regLastPrice = Number.isFinite(rawLastPrice) && rawLastPrice > 0 ? rawLastPrice : undefined;
+      const preMarket = parseWsSessionPrice(payload.pre_market, prevClosePrice, regLastPrice);
+      const afterMarket = parseWsSessionPrice(payload.after_market, prevClosePrice, regLastPrice);
+      const overnight = parseWsSessionPrice(payload.overnight, prevClosePrice, regLastPrice);
+
+      const effectiveLastPrice =
+        regLastPrice ?? overnight?.price ?? afterMarket?.price ?? preMarket?.price ?? 0;
+      if (!Number.isFinite(effectiveLastPrice) || effectiveLastPrice <= 0) return;
+
+      const dataTimeMs =
+        normalizeWsTimeMs(payload.data_time_ms ?? payload.data_time) ??
+        overnight?.dataTimeMs ??
+        afterMarket?.dataTimeMs ??
+        preMarket?.dataTimeMs ??
+        pushTimestampMs;
+
+      this.subscribed.add(sym);
+      this.lastPushMs = Date.now();
+      this.lastPushBySymbol.set(sym, this.lastPushMs);
 
       this.callbacks.onQuotePush(sym, {
-        lastPrice,
+        lastPrice: effectiveLastPrice,
         openPrice: numOrUndef(payload.open_price),
         highPrice: numOrUndef(payload.high_price),
         lowPrice: numOrUndef(payload.low_price),
@@ -346,9 +447,9 @@ export class FutuQuoteWsClient {
         volume: numOrUndef(payload.volume),
         dataTimeMs,
         pushTimestampMs,
-        preMarket: parseWsSessionPrice(payload.pre_market, prevClosePrice, lastPrice),
-        afterMarket: parseWsSessionPrice(payload.after_market, prevClosePrice, lastPrice),
-        overnight: parseWsSessionPrice(payload.overnight, prevClosePrice, lastPrice),
+        preMarket,
+        afterMarket,
+        overnight,
       });
     }
   }

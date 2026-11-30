@@ -2096,7 +2096,7 @@ export class UnifiedSpxChartPanel {
         // Extended hours: synthetic index price from ETF unless es-synth already owns this minute; pure ETF volume in volEtf.
         const targetPrice = +(tick.price * ratio).toFixed(2);
         if (last && last.time === minuteSec) {
-          if (last.synthetic && last.source === 'spy-synth') {
+          if (last.synthetic) {
             this.upsert1mBar({
               time: minuteSec,
               open: last.open,
@@ -2106,7 +2106,7 @@ export class UnifiedSpxChartPanel {
               volume: 0,
               volFuture: last.volFuture ?? 0,
               volEtf: (last.volEtf ?? 0) + spySize,
-              source: 'spy-synth',
+              source: last.source ?? 'spy-synth',
               synthetic: true,
             });
           } else if (spySize > 0) {

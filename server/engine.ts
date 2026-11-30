@@ -206,6 +206,7 @@ export interface WsStatusProvider {
     wsError: string | null;
   };
   hasFreshPush(symbol: TrackedSymbol, maxAgeMs?: number): boolean;
+  hasFreshTickerPush?(symbol: TrackedSymbol, maxAgeMs?: number): boolean;
   getConnectionId?(): number;
   isSymbolSubscribed?(symbol: TrackedSymbol): boolean;
 }
@@ -293,6 +294,8 @@ export class MarketEngine {
   private volumeRepairInFlight = false;
   private readonly futuWsAggregator = new WsBarAggregator({ graceMs: 3000 });
   private readonly futuWsCumVol = new Map<TrackedSymbol, { sessionKey: string; volume: number }>();
+  private readonly familyTickTimers = new Map<SymbolFamily, ReturnType<typeof setTimeout>>();
+  private readonly familyLastBroadcastAt = new Map<SymbolFamily, number>();
   private wsPersistChain: Promise<void> = Promise.resolve();
   private lastWsMappingPersistAt = 0;
 
@@ -1038,39 +1041,41 @@ export class MarketEngine {
     let tickTimeMs: number | null = null;
     let sessionKey = '';
     let cumVol: number | undefined;
+    const effectivePhase =
+      fs.marketPhase !== 'CLOSED' ? fs.marketPhase : inferUsMarketPhaseFromClock(partial.pushTimestampMs);
 
-    if (isIndexSymbol(code) && fs.marketPhase === 'CASH') {
+    if (isIndexSymbol(code) && effectivePhase === 'CASH') {
       tickPrice = lastPrice;
       tickTimeMs = partial.dataTimeMs;
       sessionKey = `CASH:${formatEtDate(partial.dataTimeMs)}`;
       cumVol = partial.volume;
     } else if (code === 'US.SPY' || code === 'US.QQQ') {
-      const etfLive = extractLiveSpyPrice(track.quote, fs.marketPhase, partial.pushTimestampMs);
+      const etfLive = extractLiveSpyPrice(track.quote, effectivePhase, partial.pushTimestampMs);
       if (etfLive.price !== null && etfLive.dataTimeMs !== null) {
         tickPrice = etfLive.price;
         tickTimeMs =
-          fs.marketPhase !== 'CASH' &&
-          fs.marketPhase !== 'CLOSED' &&
+          effectivePhase !== 'CASH' &&
           etfLive.dataTimeMs < partial.pushTimestampMs - 5 * 60_000
             ? partial.pushTimestampMs
             : etfLive.dataTimeMs;
-        sessionKey = `${fs.marketPhase}:${formatEtDate(tickTimeMs)}`;
+        sessionKey = `${effectivePhase}:${formatEtDate(tickTimeMs)}`;
         cumVol =
-          fs.marketPhase === 'PRE_MARKET'
+          effectivePhase === 'PRE_MARKET'
             ? track.quote.preMarket?.volume
-            : fs.marketPhase === 'AFTER_HOURS'
+            : effectivePhase === 'AFTER_HOURS'
               ? track.quote.afterMarket?.volume
-              : fs.marketPhase === 'OVERNIGHT'
+              : effectivePhase === 'OVERNIGHT'
                 ? track.quote.overnight?.volume
                 : partial.volume;
       }
     }
 
     if (tickPrice !== null && tickTimeMs !== null) {
+      const hasFreshTicker = Boolean(this.wsProvider?.hasFreshTickerPush?.(code, 10_000));
       let volumeDelta = 0;
       if (typeof cumVol === 'number' && Number.isFinite(cumVol) && cumVol >= 0) {
         const prev = this.futuWsCumVol.get(code);
-        if (prev && prev.sessionKey === sessionKey && cumVol >= prev.volume) {
+        if (!hasFreshTicker && prev && prev.sessionKey === sessionKey && cumVol >= prev.volume) {
           volumeDelta = cumVol - prev.volume;
         }
         this.futuWsCumVol.set(code, { sessionKey, volume: cumVol });
@@ -1087,8 +1092,110 @@ export class MarketEngine {
       }
     }
 
-    this.recomputeFamilyState(spec.family);
-    this.onEvent?.('tick', null, spec.family);
+    this.scheduleFamilyTickBroadcast(spec.family);
+  }
+
+  handleWsTickerPush(
+    code: TrackedSymbol,
+    tick: { price: number; volume: number; timeMs: number; pushTimestampMs: number },
+  ): void {
+    if (!Number.isFinite(tick.price) || tick.price <= 0 || !Number.isFinite(tick.timeMs) || tick.timeMs <= 0) {
+      return;
+    }
+    if (isIndexSymbol(code) && !isUsRegularTradingHour(Math.floor(tick.timeMs / 1000))) {
+      return;
+    }
+
+    const track = this.tracks[code];
+    const spec = getFamilySpec(code);
+    const fs = this.families[spec.family];
+    const effectivePhase =
+      fs.marketPhase !== 'CLOSED' ? fs.marketPhase : inferUsMarketPhaseFromClock(tick.timeMs);
+
+    track.dataSource = 'ws';
+    const pushDelta = Date.now() - tick.pushTimestampMs;
+    if (pushDelta >= 0 && pushDelta < 4000) {
+      track.latencyMs = Math.max(1, pushDelta);
+    }
+
+    const q = track.quote;
+    if (q) {
+      if (effectivePhase === 'CASH') {
+        const base = q.prevClosePrice > 0 ? q.prevClosePrice : 0;
+        q.lastPrice = tick.price;
+        q.highPrice = Math.max(q.highPrice, tick.price);
+        q.lowPrice = Math.min(q.lowPrice, tick.price);
+        q.dataTimeMs = tick.timeMs;
+        if (base > 0) {
+          q.changeVal = +(tick.price - base).toFixed(4);
+          q.changeRate = +((q.changeVal / base) * 100).toFixed(4);
+        }
+      } else {
+        const sessionField =
+          effectivePhase === 'PRE_MARKET'
+            ? 'preMarket'
+            : effectivePhase === 'AFTER_HOURS'
+              ? 'afterMarket'
+              : effectivePhase === 'OVERNIGHT'
+                ? 'overnight'
+                : null;
+        if (sessionField) {
+          const prevSession = q[sessionField];
+          const base = prevSession
+            ? q.lastPrice > 0
+              ? q.lastPrice
+              : q.prevClosePrice
+            : q.prevClosePrice;
+          const changeVal = base > 0 ? +(tick.price - base).toFixed(4) : 0;
+          const changeRate = base > 0 ? +((changeVal / base) * 100).toFixed(4) : 0;
+          q[sessionField] = {
+            price: tick.price,
+            highPrice: prevSession ? Math.max(prevSession.highPrice, tick.price) : tick.price,
+            lowPrice: prevSession ? Math.min(prevSession.lowPrice, tick.price) : tick.price,
+            volume: (prevSession?.volume ?? 0) + Math.max(0, tick.volume),
+            changeVal,
+            changeRate,
+            dataTimeMs: tick.timeMs,
+          };
+        }
+      }
+    }
+
+    const safeVol = Number.isFinite(tick.volume) && tick.volume > 0 ? tick.volume : 0;
+    this.upsertInMemoryTick(code, tick.price, tick.timeMs, safeVol);
+    const emitted = this.futuWsAggregator.ingestTick({
+      symbol: code,
+      price: tick.price,
+      volumeDelta: safeVol,
+      timeMs: tick.timeMs,
+    });
+    if (emitted.length > 0) {
+      this.enqueueWsPersist(() => this.persistWsAggregatedBars('futu', emitted));
+    }
+
+    this.scheduleFamilyTickBroadcast(spec.family);
+  }
+
+  private scheduleFamilyTickBroadcast(family: SymbolFamily, minIntervalMs = 250): void {
+    const now = Date.now();
+    const last = this.familyLastBroadcastAt.get(family) ?? 0;
+    const elapsed = now - last;
+    const existingTimer = this.familyTickTimers.get(family);
+    if (elapsed >= minIntervalMs && !existingTimer) {
+      this.recomputeFamilyState(family);
+      this.familyLastBroadcastAt.set(family, now);
+      this.onEvent?.('tick', null, family);
+      return;
+    }
+    if (existingTimer) return;
+    const delayMs = Math.max(10, minIntervalMs - elapsed);
+    const timer = setTimeout(() => {
+      this.familyTickTimers.delete(family);
+      this.recomputeFamilyState(family);
+      this.familyLastBroadcastAt.set(family, Date.now());
+      this.onEvent?.('tick', null, family);
+    }, delayMs);
+    this.familyTickTimers.set(family, timer);
   }
 
   private upsertInMemoryTick(
@@ -1191,6 +1298,10 @@ export class MarketEngine {
   }
 
   onFutuWsDisconnected(): void {
+    for (const timer of this.familyTickTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.familyTickTimers.clear();
     const flushed = this.futuWsAggregator.flushAllOnDisconnect(Date.now());
     this.futuWsCumVol.clear();
     if (flushed.length > 0) {
@@ -1211,6 +1322,10 @@ export class MarketEngine {
   }
 
   async flushFutuWsShutdown(): Promise<void> {
+    for (const timer of this.familyTickTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.familyTickTimers.clear();
     const flushed = this.futuWsAggregator.flushAllOnDisconnect(Date.now());
     this.futuWsCumVol.clear();
     if (flushed.length > 0) {

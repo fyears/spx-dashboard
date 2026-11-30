@@ -4,6 +4,7 @@ import { getStoredFutuOAuthData } from './apiAuth.ts';
 
 const WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
 const FUTU_WS_SYMBOLS: TrackedSymbol[] = ['US..SPX', 'US.SPY', 'US..NDX', 'US.QQQ'];
+const FUTU_TICKER_SYMBOLS: TrackedSymbol[] = ['US.SPY', 'US.QQQ'];
 const VALID_WS_SYMBOLS = new Set<TrackedSymbol>([
   'US..SPX',
   'US.ESmain',
@@ -34,6 +35,15 @@ function isIndexSymbol(sym: TrackedSymbol): boolean {
 }
 
 function normalizeTimeMs(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'string') {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum > 1e11 ? asNum : asNum * 1000;
+    }
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return null;
   return n > 1e11 ? n : n * 1000;
@@ -148,6 +158,8 @@ export class FutuBrowserWsClient {
   private reconnectTimer: number | null = null;
   private attempt = 0;
   private lastCumulativeVolume = new Map<string, number>();
+  private lastTickerPushBySymbol = new Map<TrackedSymbol, number>();
+  private tickerActive = false;
   private marketPhase: MarketPhase = 'CLOSED';
 
   constructor(callbacks: FutuBrowserWsCallbacks) {
@@ -176,6 +188,8 @@ export class FutuBrowserWsClient {
     this.active = false;
     this.clearReconnect();
     this.lastCumulativeVolume.clear();
+    this.lastTickerPushBySymbol.clear();
+    this.tickerActive = false;
     if (this.ws) {
       try {
         this.ws.onopen = null;
@@ -286,6 +300,8 @@ export class FutuBrowserWsClient {
       ws.onclose = () => {
         if (this.ws !== ws) return;
         this.ws = null;
+        this.lastTickerPushBySymbol.clear();
+        this.tickerActive = false;
         if (!this.active) return;
         this.setState('disconnected', 'WS 重连中...');
         this.scheduleReconnect();
@@ -320,7 +336,7 @@ export class FutuBrowserWsClient {
             ? msg.ret_msg
             : '';
 
-    if (this.state === 'authenticating' && msgType !== 'QUOTE' && msgType !== 'MARKET_STATE') {
+    if (this.state === 'authenticating' && msgType !== 'QUOTE' && msgType !== 'TICKER' && msgType !== 'MARKET_STATE') {
       const statusLower = String(msg.status ?? '').toLowerCase();
       const failed =
         errCode !== 0 ||
@@ -339,6 +355,7 @@ export class FutuBrowserWsClient {
         return;
       }
       this.attempt = 0;
+      this.tickerActive = false;
       this.setState('connected', '富途云端 WS 实时');
       try {
         ws.send(
@@ -348,8 +365,87 @@ export class FutuBrowserWsClient {
             quote: FUTU_WS_SYMBOLS,
           }),
         );
+        ws.send(
+          JSON.stringify({
+            id: `sub-ticker-${Date.now()}`,
+            action: 'subscribe',
+            ticker: FUTU_TICKER_SYMBOLS,
+          }),
+        );
       } catch {
         // ignore
+      }
+      return;
+    }
+
+    if (
+      msgType === 'SUBSCRIBE' ||
+      msgType === 'SUBSCRIBE_ACK' ||
+      msg.action === 'subscribe' ||
+      (msg.data && typeof (msg.data as Record<string, unknown>).id === 'string')
+    ) {
+      const dataObj = msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, unknown>) : null;
+      const reqId = typeof dataObj?.id === 'string' ? dataObj.id : typeof msg.id === 'string' ? msg.id : '';
+      const skippedList = Array.isArray(msg.skipped)
+        ? (msg.skipped as Array<Record<string, unknown>>)
+            .map((x) => String(x.code ?? x.symbol ?? ''))
+            .filter(Boolean)
+        : [];
+      if (errCode !== 0 || skippedList.length > 0) {
+        console.warn('[futu-browser-ws] Subscribe warning:', {
+          id: reqId,
+          errCode,
+          errText,
+          skipped: skippedList,
+        });
+      }
+      if (!reqId.startsWith('sub-ticker') && skippedList.length > 0) {
+        this.setState('connected', `富途云端 WS 实时 (跳过: ${skippedList.join(', ')})`);
+      }
+      return;
+    }
+
+    if (msgType === 'TICKER') {
+      const pushTimeMs = normalizeTimeMs(msg.timestamp) ?? Date.now();
+      const payload = ((msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data)
+        ? msg.data
+        : msg) ?? {}) as Record<string, unknown>;
+      const rawItems = Array.isArray(msg.data)
+        ? msg.data
+        : Array.isArray(payload.ticker_list)
+          ? payload.ticker_list
+          : Array.isArray(payload.tickers)
+            ? payload.tickers
+            : Array.isArray(msg.ticker_list)
+              ? msg.ticker_list
+              : [payload];
+      const now = Date.now();
+      for (const rawItem of rawItems) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const sym = String(item.code ?? item.symbol ?? msg.symbol ?? payload.symbol ?? payload.code ?? '');
+        if (!isTrackedSymbol(sym)) continue;
+        const price = Number(item.price ?? item.last_price);
+        if (!Number.isFinite(price) || price <= 0) continue;
+        const rawVol = Number(item.volume ?? item.size ?? 0);
+        const size = Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 0;
+        const timeMs =
+          normalizeTimeMs(item.time_ms ?? item.data_time_ms ?? item.timestamp ?? item.time) ??
+          pushTimeMs;
+        if (isIndexSymbol(sym) && !isUsRegularTradingHour(Math.floor(timeMs / 1000))) {
+          continue;
+        }
+        this.lastTickerPushBySymbol.set(sym, now);
+        if (!this.tickerActive) {
+          this.tickerActive = true;
+          this.setState('connected', '富途云端 WS 实时 (逐笔)');
+        }
+        this.callbacks.onTick({
+          symbol: sym,
+          price,
+          size,
+          timeMs,
+        });
       }
       return;
     }
@@ -370,11 +466,14 @@ export class FutuBrowserWsClient {
         return;
       }
 
+      const lastTickerAt = this.lastTickerPushBySymbol.get(sym);
+      const hasFreshTicker = typeof lastTickerAt === 'number' && Date.now() - lastTickerAt <= 10_000;
+
       let deltaVol = 0;
       if (best.cumVol > 0) {
         const volKey = `${sym}|${best.sessionKey}`;
         const prevVol = this.lastCumulativeVolume.get(volKey);
-        if (prevVol !== undefined && best.cumVol >= prevVol) {
+        if (!hasFreshTicker && prevVol !== undefined && best.cumVol >= prevVol) {
           deltaVol = best.cumVol - prevVol;
         }
         this.lastCumulativeVolume.set(volKey, best.cumVol);
