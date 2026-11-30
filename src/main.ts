@@ -3,6 +3,8 @@ import type {
   DashboardSnapshot,
   DataProvider,
   HeatmapBackfillEstimateResponse,
+  HeatmapBackfillPlanResponse,
+  HeatmapBackfillStepResponse,
   HeatmapDteFilter,
   HeatmapStatsResponse,
   HeatmapTicker,
@@ -2069,6 +2071,12 @@ function initHeatmapControls(): void {
     return out.length > 0 ? out : ['SPX'];
   };
 
+  let heatmapStatsInFlight = false;
+  let heatmapEstInFlight = false;
+  let clientBackfillRunning = false;
+  let clientBackfillAbort: AbortController | null = null;
+  let clientBackfillProgress: string | null = null;
+
   const refreshBackfillEstimate = async () => {
     const start = hmBfStart.value;
     const end = hmBfEnd.value;
@@ -2076,6 +2084,8 @@ function initHeatmapControls(): void {
       hmBfEstPill.textContent = '日期无效';
       return;
     }
+    if (heatmapEstInFlight) return;
+    heatmapEstInFlight = true;
     try {
       const res = await fetch('/api/heatmap/backfill/estimate', {
         method: 'POST',
@@ -2096,6 +2106,8 @@ function initHeatmapControls(): void {
       hmBfEstPill.classList.toggle('warn', est.estimatedCredits > 0);
     } catch {
       hmBfEstPill.textContent = '预估失败';
+    } finally {
+      heatmapEstInFlight = false;
     }
   };
 
@@ -2104,6 +2116,8 @@ function initHeatmapControls(): void {
   }
 
   const fetchHeatmapStats = async () => {
+    if (heatmapStatsInFlight) return;
+    heatmapStatsInFlight = true;
     try {
       const res = await fetch('/api/heatmap/stats');
       if (!res.ok) return;
@@ -2118,26 +2132,31 @@ function initHeatmapControls(): void {
         )
         .join('');
 
-      if (stats.backfillProgress) {
-        hmBfProgress.textContent = stats.backfillProgress;
-        hmBfProgress.classList.remove('hidden');
-      } else {
-        hmBfProgress.classList.add('hidden');
-      }
-      hmBfStartBtn.disabled = stats.backfillRunning;
-      hmBfStartBtn.textContent = stats.backfillRunning ? '补录中...' : '确认补录 (扣Credit)';
+      if (!clientBackfillRunning) {
+        const displayProgress = clientBackfillProgress ?? stats.backfillProgress;
+        if (displayProgress) {
+          hmBfProgress.textContent = displayProgress;
+          hmBfProgress.classList.remove('hidden');
+        } else {
+          hmBfProgress.classList.add('hidden');
+        }
+        hmBfStartBtn.disabled = stats.backfillRunning;
+        hmBfStartBtn.textContent = stats.backfillRunning ? '补录中...' : '确认补录 (扣Credit)';
 
-      if (stats.backfillRunning && heatmapBackfillTimer === null) {
-        heatmapBackfillTimer = window.setInterval(() => void fetchHeatmapStats(), 2500);
-      } else if (!stats.backfillRunning && heatmapBackfillTimer !== null) {
-        window.clearInterval(heatmapBackfillTimer);
-        heatmapBackfillTimer = null;
-        panel.invalidateHeatmapCache();
-        void refreshBackfillEstimate();
-        if (yehangsheHeatmapApiKey) void fetchHeatmapKeyQuota(true);
+        if (stats.backfillRunning && heatmapBackfillTimer === null) {
+          heatmapBackfillTimer = window.setInterval(() => void fetchHeatmapStats(), 2500);
+        } else if (!stats.backfillRunning && heatmapBackfillTimer !== null) {
+          window.clearInterval(heatmapBackfillTimer);
+          heatmapBackfillTimer = null;
+          panel.invalidateHeatmapCache();
+          void refreshBackfillEstimate();
+          if (yehangsheHeatmapApiKey) void fetchHeatmapKeyQuota(true);
+        }
       }
     } catch (err) {
       console.warn('[heatmap:stats]', err);
+    } finally {
+      heatmapStatsInFlight = false;
     }
   };
   fetchHeatmapStatsFn = async () => {
@@ -2147,7 +2166,14 @@ function initHeatmapControls(): void {
 
   hmStatsRefreshBtn.addEventListener('click', () => void fetchHeatmapStatsFn?.());
 
-  hmBfStartBtn.addEventListener('click', async () => {
+  hmBfStartBtn.addEventListener('click', () => {
+    if (clientBackfillRunning) {
+      clientBackfillAbort?.abort();
+      hmBfStartBtn.disabled = true;
+      clientBackfillProgress = '正在停止补录...';
+      hmBfProgress.textContent = clientBackfillProgress;
+      return;
+    }
     if (!yehangsheHeatmapApiKey) {
       heatmapPopover.classList.add('hidden');
       yehangshePopover.classList.remove('hidden');
@@ -2165,23 +2191,101 @@ function initHeatmapControls(): void {
     if (!window.confirm(`确认手动补录 ${tickers.join(', ')} (${startDate} ~ ${endDate}, ${dteMode})?\n预估参考: ${hmBfEstPill.textContent}`)) {
       return;
     }
-    hmBfStartBtn.disabled = true;
-    try {
-      const res = await fetch('/api/heatmap/backfill', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
-        },
-        body: JSON.stringify({ tickers, startDate, endDate, dteMode }),
-      });
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        window.alert(err.error ?? `启动补录失败 (HTTP ${res.status})`);
+
+    const abort = new AbortController();
+    clientBackfillRunning = true;
+    clientBackfillAbort = abort;
+    clientBackfillProgress = '正在规划异步补录任务...';
+    hmBfStartBtn.disabled = false;
+    hmBfStartBtn.textContent = '停止补录';
+    hmBfProgress.classList.remove('hidden');
+    hmBfProgress.textContent = clientBackfillProgress;
+
+    void (async () => {
+      let totalBuckets = 0;
+      let totalCredits = 0;
+      let isFirstStep = true;
+      try {
+        const planRes = await fetch('/api/heatmap/backfill/plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tickers, startDate, endDate, dteMode }),
+          signal: abort.signal,
+        });
+        if (!planRes.ok) {
+          const err = (await planRes.json().catch(() => ({}))) as { error?: string };
+          throw new Error(err.error ?? `规划任务失败 (HTTP ${planRes.status})`);
+        }
+        const plan = (await planRes.json()) as HeatmapBackfillPlanResponse;
+        if (plan.tasks.length === 0) {
+          clientBackfillProgress = `所选区间已完整覆盖 (跳过 ${plan.skipExistingCount} 天 · 0 credits)`;
+          return;
+        }
+
+        for (let ti = 0; ti < plan.tasks.length; ti++) {
+          const task = plan.tasks[ti]!;
+          let cursor: string | null = null;
+          while (true) {
+            if (abort.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            clientBackfillProgress = `${task.ticker} 到期 ${task.expiration} (${ti + 1}/${plan.tasks.length}) · 已写 ${totalBuckets} 桶 · 消耗 ${totalCredits} credits`;
+            hmBfProgress.textContent = clientBackfillProgress;
+
+            const stepRes = await fetch('/api/heatmap/backfill/step', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
+              },
+              body: JSON.stringify({
+                ...task,
+                cursor,
+                maxPages: 2,
+                isFirstStep,
+              }),
+              signal: abort.signal,
+            });
+            isFirstStep = false;
+            const stepData = (await stepRes.json().catch(() => ({}))) as Partial<HeatmapBackfillStepResponse>;
+            if (!stepRes.ok || stepData.ok === false) {
+              throw new Error(stepData.error ?? `补录步骤失败 (HTTP ${stepRes.status})`);
+            }
+            totalBuckets += stepData.bucketsWritten ?? 0;
+            totalCredits += stepData.creditsUsed ?? 0;
+
+            if (stepData.done || !stepData.nextCursor) {
+              break;
+            }
+            cursor = stepData.nextCursor;
+            await new Promise<void>((r) => window.setTimeout(r, 120));
+          }
+          void fetchHeatmapStats();
+          await new Promise<void>((r) => window.setTimeout(r, 120));
+        }
+
+        clientBackfillProgress = `补录完成：写入 ${totalBuckets} 桶 · 消耗 ${totalCredits} credits`;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          clientBackfillProgress = `已停止补录：已写入 ${totalBuckets} 桶 · 消耗 ${totalCredits} credits`;
+        } else {
+          clientBackfillProgress = `补录中断：${err instanceof Error ? err.message : String(err)}`;
+        }
+      } finally {
+        clientBackfillRunning = false;
+        clientBackfillAbort = null;
+        hmBfStartBtn.disabled = false;
+        hmBfStartBtn.textContent = '确认补录 (扣Credit)';
+        if (clientBackfillProgress) {
+          hmBfProgress.textContent = clientBackfillProgress;
+          hmBfProgress.classList.remove('hidden');
+        }
+        panel.invalidateHeatmapCache();
+        void fetchHeatmapStats();
+        void refreshBackfillEstimate();
+        if (yehangsheHeatmapApiKey) void fetchHeatmapKeyQuota(true);
       }
-    } finally {
-      await fetchHeatmapStats();
-    }
+    })();
   });
 }
 

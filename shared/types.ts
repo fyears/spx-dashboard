@@ -394,6 +394,48 @@ export interface HeatmapBackfillEstimateResponse {
 
 export interface HeatmapBackfillRunRequest extends HeatmapBackfillEstimateRequest {}
 
+export interface HeatmapBackfillTask {
+  ticker: HeatmapTicker;
+  expiration: string;
+  fromIso: string;
+  toIso: string;
+  winStart: string;
+  winEnd: string;
+  estPages: number;
+}
+
+export interface HeatmapBackfillPlanResponse {
+  tickers: HeatmapTicker[];
+  tradingDays: number;
+  tasks: HeatmapBackfillTask[];
+  totalPagesEstimate: number;
+  estimatedCredits: number;
+  skipExistingCount: number;
+}
+
+export interface HeatmapBackfillStepRequest {
+  ticker: HeatmapTicker;
+  expiration: string;
+  fromIso: string;
+  toIso: string;
+  winStart: string;
+  winEnd: string;
+  cursor?: string | null;
+  maxPages?: number;
+  isFirstStep?: boolean;
+}
+
+export interface HeatmapBackfillStepResponse {
+  ok: boolean;
+  ticker: HeatmapTicker;
+  expiration: string;
+  bucketsWritten: number;
+  creditsUsed: number;
+  nextCursor: string | null;
+  done: boolean;
+  error?: string;
+}
+
 export type VisitAction =
   | 'visit_site'
   | 'futu_auth_start'

@@ -78,12 +78,6 @@ export class SqliteHeatmapStore implements HeatmapStore {
 
   async upsertBuckets(buckets: readonly HeatmapBucketRecord[]): Promise<number> {
     if (buckets.length === 0) return 0;
-    const encoded = await Promise.all(
-      buckets.map(async (b) => ({
-        b,
-        packed: await encodeHeatmapPayload(b.cells),
-      })),
-    );
 
     const stmt = this.db.prepare(`
       INSERT INTO heatmap_buckets (
@@ -101,31 +95,50 @@ export class SqliteHeatmapStore implements HeatmapStore {
         updated_at = excluded.updated_at
     `);
 
-    const now = Date.now();
-    this.db.exec('BEGIN');
-    try {
-      for (const { b, packed } of encoded) {
-        stmt.run(
-          b.ticker,
-          b.intervalSec,
-          b.timeSec,
-          b.sessionDate,
-          b.expiration,
-          b.dteTd,
-          b.spotUsd,
-          packed.cellCount,
-          packed.codec,
-          packed.payload,
-          b.source,
-          now,
-        );
+    const chunkSize = 24;
+    let totalWritten = 0;
+
+    for (let i = 0; i < buckets.length; i += chunkSize) {
+      const slice = buckets.slice(i, i + chunkSize);
+      const encoded = await Promise.all(
+        slice.map(async (b) => ({
+          b,
+          packed: await encodeHeatmapPayload(b.cells),
+        })),
+      );
+
+      const now = Date.now();
+      this.db.exec('BEGIN');
+      try {
+        for (const { b, packed } of encoded) {
+          stmt.run(
+            b.ticker,
+            b.intervalSec,
+            b.timeSec,
+            b.sessionDate,
+            b.expiration,
+            b.dteTd,
+            b.spotUsd,
+            packed.cellCount,
+            packed.codec,
+            packed.payload,
+            b.source,
+            now,
+          );
+        }
+        this.db.exec('COMMIT');
+        totalWritten += encoded.length;
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
       }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
+
+      if (i + chunkSize < buckets.length) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
     }
-    return encoded.length;
+
+    return totalWritten;
   }
 
   async getBucketsRange(query: HeatmapRangeQuery): Promise<HeatmapBucketRecord[]> {

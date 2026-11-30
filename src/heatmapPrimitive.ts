@@ -87,6 +87,17 @@ function lowerBound(arr: readonly number[], target: number): number {
   return lo;
 }
 
+function lowerBoundBuckets(buckets: readonly RenderedHeatmapBucket[], targetSec: number): number {
+  let lo = 0;
+  let hi = buckets.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (buckets[mid]!.timeSec < targetSec) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 function lerp(a: number, b: number, t: number): number {
   return Math.round(a + (b - a) * t);
 }
@@ -198,11 +209,13 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
   private hoveredCol: PositionedColumn | null = null;
   private wallCallouts: WallCallout[] = [];
   private cachedPaneViews: readonly IPrimitivePaneView[] | null = null;
+  private lastViewKey = '';
 
   attached(param: SeriesAttachedParameter<Time>): void {
     this.chart = param.chart;
     this.series = param.series;
     this.requestUpdateFn = param.requestUpdate;
+    this.lastViewKey = '';
     this.updateAllViews();
     this.requestUpdateFn();
   }
@@ -211,6 +224,7 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
     this.chart = null;
     this.series = null;
     this.requestUpdateFn = null;
+    this.lastViewKey = '';
   }
 
   autoscaleInfo(): AutoscaleInfo | null {
@@ -218,12 +232,14 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
   }
 
   refresh(): void {
+    this.lastViewKey = '';
     this.updateAllViews();
     this.requestUpdateFn?.();
   }
 
   setData(config: HeatmapRenderConfig): void {
     this.config = config;
+    this.lastViewKey = '';
     this.updateAllViews();
     this.requestUpdateFn?.();
   }
@@ -231,6 +247,7 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
   setHoveredBucket(timeSec: number | null): void {
     if (this.config.hoveredBucketTimeSec === timeSec) return;
     this.config = { ...this.config, hoveredBucketTimeSec: timeSec };
+    this.lastViewKey = '';
     this.updateAllViews();
     this.requestUpdateFn?.();
   }
@@ -250,35 +267,91 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
       this.ribbons = [];
       this.hoveredCol = null;
       this.wallCallouts = [];
+      this.lastViewKey = '';
       return;
     }
 
     const ts = this.chart.timeScale();
+    const visRange = ts.getVisibleLogicalRange();
     const barSpacing = ts.options().barSpacing ?? 6;
+
+    const lastBucket = buckets[buckets.length - 1]!;
+    const refStrike = lastBucket.spotUsd ?? lastBucket.cells[0]?.strike ?? 0;
+    const refY0 = refStrike > 0 ? this.series.priceToCoordinate(refStrike) : null;
+    const refY1 = refStrike > 0 ? this.series.priceToCoordinate(refStrike + strikeStep) : null;
+    const viewKey = [
+      visRange ? `${visRange.from.toFixed(2)},${visRange.to.toFixed(2)}` : 'full',
+      barSpacing.toFixed(2),
+      candleTimesSec.length,
+      buckets.length,
+      lastBucket.timeSec,
+      hoveredBucketTimeSec ?? '',
+      refY0 !== null ? refY0.toFixed(1) : 'n',
+      refY1 !== null ? refY1.toFixed(1) : 'n',
+    ].join('|');
+    if (viewKey === this.lastViewKey) {
+      return;
+    }
+    this.lastViewKey = viewKey;
+
     const halfBar = barSpacing * 0.5;
     const stepHalf = Math.max(0.25, strikeStep * 0.5);
-    const lastBucketTimeSec = buckets[buckets.length - 1]!.timeSec;
+    const lastBucketTimeSec = lastBucket.timeSec;
+
+    // Cache priceToCoordinate(strike) and strike row gap once per frame instead of per-cell
+    const yCache = new Map<number, number | null>();
+    const getStrikeY = (strike: number): number | null => {
+      let y = yCache.get(strike);
+      if (y === undefined) {
+        const raw = this.series!.priceToCoordinate(strike);
+        y = raw !== null && Number.isFinite(raw) ? raw : null;
+        yCache.set(strike, y);
+      }
+      return y;
+    };
+
+    let frameRawGap = Math.max(12, strikeStep * 4);
+    if (refStrike > 0) {
+      const yTopRef = this.series.priceToCoordinate(refStrike + stepHalf);
+      const yBotRef = this.series.priceToCoordinate(refStrike - stepHalf);
+      if (yTopRef !== null && yBotRef !== null && Number.isFinite(yTopRef) && Number.isFinite(yBotRef)) {
+        frameRawGap = Math.abs(yBotRef - yTopRef);
+      }
+    }
+    const maxHalf = Math.min(6.0, Math.max(2.6, frameRawGap * 0.22));
+
+    let startBucketIdx = 0;
+    let maxVisTimeSec = Infinity;
+    if (visRange) {
+      const fromIdx = Math.max(0, Math.floor(visRange.from) - 6);
+      const toIdx = Math.min(candleTimesSec.length - 1, Math.ceil(visRange.to) + 6);
+      if (fromIdx <= toIdx) {
+        const minVisTimeSec = candleTimesSec[fromIdx]! - 3600;
+        maxVisTimeSec = candleTimesSec[toIdx]! + 3600;
+        startBucketIdx = lowerBoundBuckets(buckets, minVisTimeSec);
+      }
+    }
 
     const nodesByTrack = new Map<string, { strike: number; positive: boolean; yMid: number; nodes: RibbonNode[] }>();
     let nextHovered: PositionedColumn | null = null;
     let activeBucket: RenderedHeatmapBucket | null = null;
 
-    for (const bucket of buckets) {
+    const processBucket = (bucket: RenderedHeatmapBucket) => {
       const startSec = bucket.timeSec;
       const durSec = bucket.durationSec ?? 300;
       const endSec = startSec + durSec;
       const startIdx = lowerBound(candleTimesSec, startSec);
-      if (startIdx >= candleTimesSec.length) continue;
+      if (startIdx >= candleTimesSec.length) return;
 
       let endIdx = lowerBound(candleTimesSec, endSec) - 1;
       if (endIdx < startIdx) {
-        if (candleTimesSec[startIdx]! >= endSec) continue;
+        if (candleTimesSec[startIdx]! >= endSec) return;
         endIdx = startIdx;
       }
 
       const x1 = ts.logicalToCoordinate(startIdx as Logical);
       const x2 = ts.logicalToCoordinate(endIdx as Logical);
-      if (x1 === null && x2 === null) continue;
+      if (x1 === null && x2 === null) return;
 
       const xLeft = (x1 ?? x2!) - halfBar;
       const xRight = (x2 ?? x1!) + halfBar;
@@ -299,13 +372,8 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
       const isLastBucket = startSec === lastBucketTimeSec;
       for (const cell of bucket.cells) {
         if (cell.gex === 0) continue;
-        const yMid = this.series.priceToCoordinate(cell.strike);
-        if (yMid === null || !Number.isFinite(yMid)) continue;
-
-        const yTop = this.series.priceToCoordinate(cell.strike + stepHalf);
-        const yBot = this.series.priceToCoordinate(cell.strike - stepHalf);
-        const rawGap =
-          yTop !== null && yBot !== null ? Math.abs(yBot - yTop) : Math.max(12, strikeStep * 4);
+        const yMid = getStrikeY(cell.strike);
+        if (yMid === null) continue;
 
         const intensity = computeHybridIntensity(
           Math.abs(cell.gex),
@@ -313,7 +381,6 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
           dayP50AbsGex,
           dayP90AbsGex,
         );
-        const maxHalf = Math.min(6.0, Math.max(2.6, rawGap * 0.22));
         const halfH = 0.9 + (maxHalf - 0.9) * Math.pow(intensity, 0.88);
 
         const positive = cell.gex > 0;
@@ -335,6 +402,20 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
           gex: cell.gex,
           isLastBucket,
         });
+      }
+    };
+
+    for (let bi = startBucketIdx; bi < buckets.length; bi++) {
+      const bucket = buckets[bi]!;
+      if (bucket.timeSec > maxVisTimeSec) break;
+      processBucket(bucket);
+    }
+
+    if (hoveredBucketTimeSec !== null && !activeBucket) {
+      const hi = lowerBoundBuckets(buckets, hoveredBucketTimeSec);
+      const cand = buckets[hi] ?? (hi > 0 ? buckets[hi - 1] : undefined);
+      if (cand && hoveredBucketTimeSec >= cand.timeSec && hoveredBucketTimeSec < cand.timeSec + (cand.durationSec ?? 300)) {
+        activeBucket = cand;
       }
     }
 

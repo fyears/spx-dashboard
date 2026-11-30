@@ -37,22 +37,33 @@ const etDateFmt = new Intl.DateTimeFormat('en-CA', {
   day: '2-digit',
 });
 
+const tradingDayKeyCache = new Map<number, string>();
+
 /**
  * Trading day key YYYY-MM-DD using CME 18:00 ET rollover (+6h aligns 18:00 ET to 00:00 next day).
  * Friday 18:00-20:00 ET after-hours equities/ETF bars roll onto Saturday chronologically, so we clamp
  * Saturday back to Friday (no Saturday trading session exists; Sunday 18:00 ET -> Monday is preserved).
  */
 export function getTradingDayKey(timeSec: number): string {
+  const hourBucket = Math.floor(timeSec / 3600);
+  const cached = tradingDayKeyCache.get(hourBucket);
+  if (cached !== undefined) return cached;
+
   const shiftedDate = etDateFmt.format(new Date((timeSec + 6 * 3600) * 1000));
+  let result = shiftedDate;
   const [y, m, d] = shiftedDate.split('-').map(Number);
   if (y && m && d) {
     const dt = new Date(Date.UTC(y, m - 1, d));
     if (dt.getUTCDay() === 6) {
       dt.setUTCDate(dt.getUTCDate() - 1);
-      return dt.toISOString().slice(0, 10);
+      result = dt.toISOString().slice(0, 10);
     }
   }
-  return shiftedDate;
+  if (tradingDayKeyCache.size >= 4096) {
+    tradingDayKeyCache.clear();
+  }
+  tradingDayKeyCache.set(hourBucket, result);
+  return result;
 }
 
 /** Calendar date YYYY-MM-DD in US Eastern (for daily/weekly/monthly/yearly bar grouping). */

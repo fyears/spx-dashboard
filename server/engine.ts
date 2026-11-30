@@ -7,7 +7,11 @@ import type {
   DataProvider,
   HeatmapBackfillEstimateRequest,
   HeatmapBackfillEstimateResponse,
+  HeatmapBackfillPlanResponse,
   HeatmapBackfillRunRequest,
+  HeatmapBackfillStepRequest,
+  HeatmapBackfillStepResponse,
+  HeatmapBackfillTask,
   HeatmapBucketRecord,
   HeatmapDteFilter,
   HeatmapIntervalSec,
@@ -328,7 +332,11 @@ export class MarketEngine {
     this.wsProvider = provider;
   }
 
-  async init(): Promise<void> {
+  async init(opts?: { skipMarketHydrate?: boolean }): Promise<void> {
+    if (opts?.skipMarketHydrate) {
+      await this.heatmapStore?.init();
+      return;
+    }
     await this.store.init();
     await this.heatmapStore?.init();
     await this.oauth.ensureLoaded();
@@ -2822,6 +2830,103 @@ export class MarketEngine {
       totalPagesEstimate,
       estimatedCredits: totalPagesEstimate * 10,
       skipExistingCount,
+    };
+  }
+
+  async planHeatmapBackfill(
+    req: HeatmapBackfillEstimateRequest,
+  ): Promise<HeatmapBackfillPlanResponse> {
+    const todayEt = formatEtDate(Date.now());
+    const startDate = req.startDate < '2026-08-31' ? '2026-08-31' : req.startDate;
+    const endDate = req.endDate > todayEt ? todayEt : req.endDate;
+    const tradingDays = startDate <= endDate ? this.enumerateTradingDaysInRange(startDate, endDate) : [];
+    const tickers = Array.from(new Set(req.tickers));
+    const tasks: HeatmapBackfillTask[] = [];
+    let totalPagesEstimate = 0;
+    let skipExistingCount = 0;
+
+    for (const ticker of tickers) {
+      const existing = this.heatmapStore
+        ? await this.heatmapStore.getExistingDates(ticker, 300, startDate, endDate, 40)
+        : new Set<string>();
+      const missingDays = tradingDays.filter((d) => !existing.has(d));
+      skipExistingCount += tradingDays.length - missingDays.length;
+      const tickerTasks = this.buildHeatmapBackfillPlan(tradingDays, missingDays, req.dteMode);
+      for (const t of tickerTasks) {
+        totalPagesEstimate += t.estPages;
+        tasks.push({
+          ticker,
+          expiration: t.expiration,
+          fromIso: t.fromIso,
+          toIso: t.toIso,
+          winStart: t.winStart,
+          winEnd: t.winEnd,
+          estPages: t.estPages,
+        });
+      }
+    }
+
+    return {
+      tickers,
+      tradingDays: tradingDays.length,
+      tasks,
+      totalPagesEstimate,
+      estimatedCredits: totalPagesEstimate * 10,
+      skipExistingCount,
+    };
+  }
+
+  async runHeatmapBackfillStep(
+    apiKey: string,
+    req: HeatmapBackfillStepRequest,
+  ): Promise<HeatmapBackfillStepResponse> {
+    if (!this.heatmapStore) {
+      throw new Error('Heatmap store unavailable');
+    }
+    const maxPages = Math.max(1, Math.min(4, Math.floor(req.maxPages ?? 2)));
+    const res = await this.yehangshe.fetchHeatmapHistoryWindow(
+      apiKey,
+      req.ticker,
+      req.expiration,
+      req.fromIso,
+      req.toIso,
+      maxPages,
+      req.cursor ?? undefined,
+    );
+
+    const toInsert: HeatmapBucketRecord[] = [];
+    for (const row of res.rows) {
+      const ms = Date.parse(row.minuteAt);
+      if (!Number.isFinite(ms)) continue;
+      const timeSec = Math.floor(ms / 1000 / 300) * 300;
+      const sessDate = formatEtDate(ms);
+      if (sessDate < req.winStart || sessDate > req.winEnd) continue;
+      if (row.cells.length === 0) continue;
+      toInsert.push({
+        ticker: req.ticker,
+        intervalSec: 300,
+        timeSec,
+        sessionDate: sessDate,
+        expiration: row.expiration,
+        dteTd: computeTradingDaysDte(sessDate, row.expiration),
+        spotUsd: row.spotUsd,
+        source: 'yehangshe-5m-rest',
+        cells: row.cells,
+      });
+    }
+
+    if (toInsert.length > 0) {
+      await this.heatmapStore.upsertBuckets(toInsert);
+    }
+
+    return {
+      ok: true,
+      ticker: req.ticker,
+      expiration: req.expiration,
+      bucketsWritten: toInsert.length,
+      creditsUsed: res.creditsUsed,
+      nextCursor: res.nextCursor,
+      done: !res.nextCursor,
     };
   }
 

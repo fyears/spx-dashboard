@@ -528,6 +528,10 @@ export class UnifiedSpxChartPanel {
   private hoveredBar: CandleBar | null = null;
   private isDraggingChart = false;
   private auxRafPending = false;
+  private liveTickFlushTimer: number | null = null;
+  private liveTickLastFlushMs = 0;
+  private pendingLiveBar1m: CandleBar | null = null;
+  private pendingLiveUiOnly = false;
   private resizeObserver: ResizeObserver;
   private readonly keyDownHandler: (ev: KeyboardEvent) => void;
   private readonly pointerUpHandler: () => void;
@@ -1107,6 +1111,12 @@ export class UnifiedSpxChartPanel {
       window.clearTimeout(this.loadDebounceTimer);
       this.loadDebounceTimer = null;
     }
+    if (this.liveTickFlushTimer !== null) {
+      window.clearTimeout(this.liveTickFlushTimer);
+      this.liveTickFlushTimer = null;
+    }
+    this.pendingLiveBar1m = null;
+    this.pendingLiveUiOnly = false;
     this.isLoadingHistory = false;
     this.isLoadingDaily = false;
     this.elHistoryPill.classList.add('hidden');
@@ -1847,6 +1857,12 @@ export class UnifiedSpxChartPanel {
     if (snap.activeSymbol && snap.activeSymbol !== this.activeSymbol) {
       return;
     }
+    if (this.liveTickFlushTimer !== null) {
+      window.clearTimeout(this.liveTickFlushTimer);
+      this.liveTickFlushTimer = null;
+    }
+    this.pendingLiveBar1m = null;
+    this.pendingLiveUiOnly = false;
     this.dailyMappings = { ...this.dailyMappings, ...snap.dailyMappings };
     this.latestLive = snap.live;
 
@@ -2043,6 +2059,7 @@ export class UnifiedSpxChartPanel {
     }
 
     const last = this.bars1mCache[this.bars1mCache.length - 1];
+    let nextLiveBar: CandleBar | null = null;
 
     if (tick.symbol === this.activeSymbol) {
       const isIndex = this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US..NDX';
@@ -2052,7 +2069,7 @@ export class UnifiedSpxChartPanel {
       const targetPrice = tick.price;
       const nativeSize = isIndex ? 0 : Math.max(0, tick.size);
       if (last && last.time === minuteSec) {
-        this.upsert1mBar({
+        nextLiveBar = {
           time: minuteSec,
           open: last.open,
           high: Math.max(last.high, targetPrice),
@@ -2063,9 +2080,9 @@ export class UnifiedSpxChartPanel {
           volEtf: last.volEtf,
           source: last.synthetic ? 'spx' : last.source ?? 'spx',
           synthetic: false,
-        });
+        };
       } else if (!last || minuteSec > last.time) {
-        this.upsert1mBar({
+        nextLiveBar = {
           time: minuteSec,
           open: targetPrice,
           high: targetPrice,
@@ -2076,7 +2093,7 @@ export class UnifiedSpxChartPanel {
           volEtf: 0,
           source: 'spx',
           synthetic: false,
-        });
+        };
       }
     } else if (
       (this.activeSymbol === 'US..SPX' && tick.symbol === 'US.SPY') ||
@@ -2087,17 +2104,17 @@ export class UnifiedSpxChartPanel {
       if (isRth) {
         // Cash hours: never alter real index price or native volume; only update the pure ETF volume channel.
         if (last && last.time === minuteSec && spySize > 0) {
-          this.upsert1mBar({
+          nextLiveBar = {
             ...last,
             volEtf: (last.volEtf ?? 0) + spySize,
-          });
+          };
         }
       } else if (ratio && ratio > 0) {
         // Extended hours: synthetic index price from ETF unless es-synth already owns this minute; pure ETF volume in volEtf.
         const targetPrice = +(tick.price * ratio).toFixed(2);
         if (last && last.time === minuteSec) {
           if (last.synthetic) {
-            this.upsert1mBar({
+            nextLiveBar = {
               time: minuteSec,
               open: last.open,
               high: Math.max(last.high, targetPrice),
@@ -2108,15 +2125,15 @@ export class UnifiedSpxChartPanel {
               volEtf: (last.volEtf ?? 0) + spySize,
               source: last.source ?? 'spy-synth',
               synthetic: true,
-            });
+            };
           } else if (spySize > 0) {
-            this.upsert1mBar({
+            nextLiveBar = {
               ...last,
               volEtf: (last.volEtf ?? 0) + spySize,
-            });
+            };
           }
         } else if (!last || minuteSec > last.time) {
-          this.upsert1mBar({
+          nextLiveBar = {
             time: minuteSec,
             open: targetPrice,
             high: targetPrice,
@@ -2127,7 +2144,7 @@ export class UnifiedSpxChartPanel {
             volEtf: spySize,
             source: 'spy-synth',
             synthetic: true,
-          });
+          };
         }
       }
     } else if (
@@ -2138,7 +2155,7 @@ export class UnifiedSpxChartPanel {
         const targetPrice = roundEsTick(tick.price + mapping.basis);
         if (last && last.time === minuteSec) {
           if (last.synthetic) {
-            this.upsert1mBar({
+            nextLiveBar = {
               time: minuteSec,
               open: last.open,
               high: Math.max(last.high, targetPrice),
@@ -2147,10 +2164,10 @@ export class UnifiedSpxChartPanel {
               volume: 0,
               source: 'spx-synth',
               synthetic: true,
-            });
+            };
           }
         } else if (!last || minuteSec > last.time) {
-          this.upsert1mBar({
+          nextLiveBar = {
             time: minuteSec,
             open: targetPrice,
             high: targetPrice,
@@ -2159,7 +2176,7 @@ export class UnifiedSpxChartPanel {
             volume: 0,
             source: 'spx-synth',
             synthetic: true,
-          });
+          };
         }
       }
     } else if (
@@ -2170,7 +2187,7 @@ export class UnifiedSpxChartPanel {
         const targetPrice = roundEsTick(tick.price * mapping.ratio + mapping.basis);
         if (last && last.time === minuteSec) {
           if (last.synthetic && last.source === 'spy-synth') {
-            this.upsert1mBar({
+            nextLiveBar = {
               time: minuteSec,
               open: last.open,
               high: Math.max(last.high, targetPrice),
@@ -2179,10 +2196,10 @@ export class UnifiedSpxChartPanel {
               volume: 0,
               source: 'spy-synth',
               synthetic: true,
-            });
+            };
           }
         } else if (!last || minuteSec > last.time) {
-          this.upsert1mBar({
+          nextLiveBar = {
             time: minuteSec,
             open: targetPrice,
             high: targetPrice,
@@ -2191,13 +2208,95 @@ export class UnifiedSpxChartPanel {
             volume: 0,
             source: 'spy-synth',
             synthetic: true,
-          });
+          };
         }
       }
     }
 
-    this.renderLegend();
-    this.scheduleAuxAxisRender();
+    this.scheduleLiveTickFlush(nextLiveBar);
+  }
+
+  private scheduleLiveTickFlush(bar1m: CandleBar | null): void {
+    let isNewMinute = false;
+    if (bar1m) {
+      const last1m = this.bars1mCache[this.bars1mCache.length - 1];
+      if (last1m && bar1m.time < last1m.time) return;
+      if (last1m && bar1m.time === last1m.time) {
+        this.bars1mCache[this.bars1mCache.length - 1] = bar1m;
+      } else {
+        this.bars1mCache.push(bar1m);
+        isNewMinute = true;
+      }
+      this.pendingLiveBar1m = bar1m;
+    } else {
+      this.pendingLiveUiOnly = true;
+    }
+
+    if (isNewMinute) {
+      if (this.liveTickFlushTimer !== null) {
+        window.clearTimeout(this.liveTickFlushTimer);
+        this.liveTickFlushTimer = null;
+      }
+      this.flushPendingLiveBar1m();
+      return;
+    }
+
+    const elapsed = performance.now() - this.liveTickLastFlushMs;
+    if (elapsed >= 100 && this.liveTickFlushTimer === null) {
+      this.flushPendingLiveBar1m();
+      return;
+    }
+
+    if (this.liveTickFlushTimer === null) {
+      const delayMs = Math.max(16, 100 - elapsed);
+      this.liveTickFlushTimer = window.setTimeout(() => {
+        this.liveTickFlushTimer = null;
+        this.flushPendingLiveBar1m();
+      }, delayMs);
+    }
+  }
+
+  private flushPendingLiveBar1m(): void {
+    const bar1m = this.pendingLiveBar1m;
+    const uiOnly = this.pendingLiveUiOnly;
+    this.pendingLiveBar1m = null;
+    this.pendingLiveUiOnly = false;
+    this.liveTickLastFlushMs = performance.now();
+    if (bar1m) {
+      this.upsert1mBar(bar1m);
+    }
+    if (bar1m || uiOnly) {
+      this.renderLegend();
+      this.scheduleAuxAxisRender();
+    }
+  }
+
+  private computeTrailingDayLastVwap(
+    targetBucketTime: number,
+    volMode: VolumeSourceMode,
+  ): number | null {
+    if (volMode === 'none' || this.bars1mCache.length === 0) return null;
+    const targetDay = getTradingDayKey(targetBucketTime);
+    let startIdx = this.bars1mCache.length - 1;
+    while (startIdx > 0 && getTradingDayKey(this.bars1mCache[startIdx - 1]!.time) === targetDay) {
+      startIdx -= 1;
+    }
+    let cumPV = 0;
+    let cumVol = 0;
+    let lastVwap: number | null = null;
+    for (let i = startIdx; i < this.bars1mCache.length; i++) {
+      const b = this.bars1mCache[i]!;
+      if (this.dataFilter === 'real-only' && b.synthetic) continue;
+      if (this.sessionFilter === 'rth' && !isRegularTradingHourBar(b.time)) continue;
+      const vol = getBarSelectedVolume(b, volMode);
+      if (vol > 0) {
+        const typical = (b.high + b.low + b.close) / 3;
+        cumPV += typical * vol;
+        cumVol += vol;
+        lastVwap = +(cumPV / cumVol).toFixed(2);
+      }
+    }
+    return lastVwap;
   }
 
   private upsert1mBar(bar1m: CandleBar): void {
@@ -2229,6 +2328,51 @@ export class UnifiedSpxChartPanel {
 
     if (this.dataFilter === 'real-only' && bar1m.synthetic) return;
     if (this.sessionFilter === 'rth' && !isRegularTradingHourBar(bar1m.time)) return;
+
+    const bucketSec = TIMEFRAME_SECONDS[this.timeframe];
+    const targetBucketTime = Math.floor(bar1m.time / bucketSec) * bucketSec;
+    const prevDisplayLast = this.displayBars[this.displayBars.length - 1];
+    if (prevDisplayLast && prevDisplayLast.time === targetBucketTime) {
+      let tailStart = this.bars1mCache.length - 1;
+      while (tailStart > 0 && this.bars1mCache[tailStart - 1]!.time >= targetBucketTime) {
+        tailStart -= 1;
+      }
+      const trailing1m: CandleBar[] = [];
+      for (let i = tailStart; i < this.bars1mCache.length; i++) {
+        const b = this.bars1mCache[i]!;
+        if (this.dataFilter === 'real-only' && b.synthetic) continue;
+        if (this.sessionFilter === 'rth' && !isRegularTradingHourBar(b.time)) continue;
+        trailing1m.push(b);
+      }
+      const resampledTail = resampleBars(trailing1m, this.timeframe);
+      const updatedBar = resampledTail[resampledTail.length - 1];
+      if (!updatedBar) return;
+
+      const lastIdx = this.displayBars.length - 1;
+      this.displayBars[lastIdx] = updatedBar;
+      const t = updatedBar.time as UTCTimestamp;
+      this.candleSeries.update(this.toCandlePoint(updatedBar, lastIdx));
+      this.areaSeries.update({ time: t, value: updatedBar.close });
+      this.volumeSeries.update(this.toVolumePoint(updatedBar));
+
+      const volMode = this.getEffectiveVolumeMode();
+      if (volMode !== 'none') {
+        const lastVol = getBarSelectedVolume(updatedBar, volMode);
+        if (lastVol > 0) {
+          const v = this.computeTrailingDayLastVwap(targetBucketTime, volMode);
+          if (v !== null) {
+            this.vwapByDisplayTime.set(updatedBar.time, v);
+            this.vwapSeries.update({ time: t, value: v, color: '#eab308' });
+            this.latestVwapSpx = v;
+            this.lastBarHasVwap = true;
+          }
+        } else {
+          this.vwapByDisplayTime.delete(updatedBar.time);
+          this.lastBarHasVwap = false;
+        }
+      }
+      return;
+    }
 
     const prevRange = this.hasFittedOnce
       ? this.chart.timeScale().getVisibleLogicalRange()
@@ -3106,6 +3250,10 @@ export class UnifiedSpxChartPanel {
   }
 
   destroy(): void {
+    if (this.liveTickFlushTimer !== null) {
+      window.clearTimeout(this.liveTickFlushTimer);
+      this.liveTickFlushTimer = null;
+    }
     window.removeEventListener('keydown', this.keyDownHandler);
     window.removeEventListener('pointerup', this.pointerUpHandler);
     window.removeEventListener('pointercancel', this.pointerUpHandler);

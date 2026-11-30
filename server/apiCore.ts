@@ -3,6 +3,7 @@ import type {
   DataProvider,
   HeatmapBackfillEstimateRequest,
   HeatmapBackfillRunRequest,
+  HeatmapBackfillStepRequest,
   HeatmapDteFilter,
   HeatmapIntervalSec,
   HeatmapPollSnapshotRequest,
@@ -452,6 +453,64 @@ async function routeApiRequest(
         dteMode: body.dteMode === '0dte' ? '0dte' : 'nearest3',
       }),
     );
+  }
+
+  if (method === 'POST' && pathname === '/api/heatmap/backfill/plan') {
+    const body = (await request.json().catch(() => null)) as Partial<HeatmapBackfillEstimateRequest> | null;
+    if (!body?.startDate || !body?.endDate || !Array.isArray(body.tickers)) {
+      return jsonResponse({ error: 'Invalid plan request' }, 400);
+    }
+    const tickers = body.tickers
+      .map((t) => (typeof t === 'string' ? t.trim().toUpperCase() : ''))
+      .filter((t): t is HeatmapTicker => t === 'SPX' || t === 'SPY' || t === 'QQQ');
+    return jsonResponse(
+      await engine.planHeatmapBackfill({
+        tickers: tickers.length > 0 ? tickers : ['SPX'],
+        startDate: body.startDate,
+        endDate: body.endDate,
+        dteMode: body.dteMode === '0dte' ? '0dte' : 'nearest3',
+      }),
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/heatmap/backfill/step') {
+    const apiKey = getYehangsheApiKey(request);
+    if (!apiKey) {
+      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+    }
+    const body = (await request.json().catch(() => null)) as Partial<HeatmapBackfillStepRequest> | null;
+    const tickerRaw = typeof body?.ticker === 'string' ? body.ticker.trim().toUpperCase() : '';
+    const ticker = tickerRaw === 'SPX' || tickerRaw === 'SPY' || tickerRaw === 'QQQ' ? tickerRaw : null;
+    if (
+      !ticker ||
+      !body?.expiration ||
+      !body?.fromIso ||
+      !body?.toIso ||
+      !body?.winStart ||
+      !body?.winEnd
+    ) {
+      return jsonResponse({ ok: false, error: 'Invalid backfill step request' }, 400);
+    }
+    if (body.isFirstStep && !body.cursor) {
+      hooks.recordVisit?.(request, 'manual_backfill_db');
+    }
+    try {
+      const result = await engine.runHeatmapBackfillStep(apiKey, {
+        ticker,
+        expiration: body.expiration,
+        fromIso: body.fromIso,
+        toIso: body.toIso,
+        winStart: body.winStart,
+        winEnd: body.winEnd,
+        cursor: body.cursor ?? null,
+        maxPages: typeof body.maxPages === 'number' ? body.maxPages : 2,
+        isFirstStep: Boolean(body.isFirstStep),
+      });
+      return jsonResponse(result);
+    } catch (err) {
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, status);
+    }
   }
 
   if (method === 'POST' && pathname === '/api/heatmap/backfill') {

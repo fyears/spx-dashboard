@@ -540,6 +540,7 @@ export class YehangsheRestClient {
     fromIso: string,
     toIso: string,
     maxPages = 16,
+    startCursor?: string,
   ): Promise<{
     rows: Array<{
       minuteAt: string;
@@ -549,6 +550,7 @@ export class YehangsheRestClient {
     }>;
     nonEmptyPages: number;
     creditsUsed: number;
+    nextCursor: string | null;
   }> {
     const outRows: Array<{
       minuteAt: string;
@@ -556,7 +558,8 @@ export class YehangsheRestClient {
       spotUsd: number | null;
       cells: Array<{ strike: number; gex: number }>;
     }> = [];
-    let cursor: string | undefined;
+    let cursor: string | undefined = startCursor;
+    let nextCursorOut: string | null = null;
     let nonEmptyPages = 0;
 
     for (let page = 0; page < maxPages; page++) {
@@ -607,11 +610,18 @@ export class YehangsheRestClient {
         }
 
         const nextCursor = meta?.next_cursor ?? null;
-        if (!nextCursor) break;
+        if (!nextCursor) {
+          nextCursorOut = null;
+          break;
+        }
+        nextCursorOut = nextCursor;
         cursor = nextCursor;
-        await sleep(160);
+        if (page + 1 < maxPages) {
+          await sleep(160);
+        }
       } catch (err) {
         if (err instanceof YehangsheApiError && err.notFound) {
+          nextCursorOut = null;
           break;
         }
         throw err;
@@ -622,6 +632,7 @@ export class YehangsheRestClient {
       rows: outRows,
       nonEmptyPages,
       creditsUsed: nonEmptyPages * 10,
+      nextCursor: nextCursorOut,
     };
   }
 }

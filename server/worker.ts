@@ -45,7 +45,11 @@ class RequestScopedTokenPersistence implements OAuthTokenPersistence {
   }
 }
 
-async function createWorkerEngine(env: WorkerEnv, request: Request): Promise<MarketEngine> {
+async function createWorkerEngine(
+  env: WorkerEnv,
+  request: Request,
+  opts?: { skipMarketHydrate?: boolean },
+): Promise<MarketEngine> {
   const store = createD1BindingStore(env.DB, 'spx-dashboard-db');
   const heatmapStore = createD1BindingHeatmapStore(
     env.HEATMAP_DB ?? env.DB,
@@ -55,7 +59,7 @@ async function createWorkerEngine(env: WorkerEnv, request: Request): Promise<Mar
   const oauth = new FutuOAuthManager(new RequestScopedTokenPersistence(headerToken));
   const rest = new FutuCloudRestClient(() => oauth.getValidAccessToken());
   const engine = new MarketEngine({ store, heatmapStore, oauth, rest });
-  await engine.init();
+  await engine.init(opts);
   return engine;
 }
 
@@ -108,7 +112,8 @@ export default {
     }
 
     if (url.pathname.startsWith('/api/')) {
-      const engine = await createWorkerEngine(env, request);
+      const skipMarketHydrate = url.pathname.startsWith('/api/heatmap/');
+      const engine = await createWorkerEngine(env, request, { skipMarketHydrate });
       if (url.pathname === '/api/snapshot' && url.searchParams.get('provider') !== 'yehangshe') {
         const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
         const family = getFamilySpec(symbol).family;
