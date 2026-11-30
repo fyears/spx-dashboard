@@ -46,6 +46,7 @@
             <button type="button" class="tv-tool-btn desktop-only" id="levels-popover-btn">点位库</button>
             <button type="button" class="tv-tool-btn desktop-only" id="storage-popover-btn">数据库</button>
             <button type="button" class="tv-tool-btn desktop-only" id="heatmap-popover-btn">热力图</button>
+            <button type="button" class="tv-tool-btn desktop-only" id="smc-popover-btn">SMC设置</button>
             <span class="tv-sep desktop-only"></span>
             <button
               type="button"
@@ -95,6 +96,9 @@
           </button>
           <button type="button" class="tv-toggle-btn" id="toggle-heatmap-btn" title="叠加/关闭 Dealer GEX Heatmap（兼容 1m / 5m K线）">
             Heatmap
+          </button>
+          <button type="button" class="tv-toggle-btn" id="toggle-smc-btn" title="叠加/关闭 Smart Money Concepts [LuxAlgo]">
+            SMC
           </button>
           <button type="button" class="tv-toggle-btn" id="toggle-chart-mode-btn" title="切换 K线 / 分时面积图">
             K线
@@ -362,6 +366,9 @@
         </div>
       </div>
 
+      <!-- Floating Smart Money Concepts [LuxAlgo] Settings Popover -->
+      <div class="tv-popover smc-popover hidden" id="smc-popover"></div>
+
       <!-- Full-bleed K-line chart area -->
       <main class="tv-main" id="panel-main"></main>
 
@@ -518,6 +525,10 @@
                 <span>Heatmap</span>
                 <span class="tv-sheet-pill">关</span>
               </button>
+              <button type="button" class="tv-sheet-toggle" id="mob-toggle-smc">
+                <span>SMC [LuxAlgo]</span>
+                <span class="tv-sheet-pill">关</span>
+              </button>
             </div>
           </div>
 
@@ -559,6 +570,10 @@
         </div>
         <div class="tv-sheet-body">
           <div class="tv-sheet-list">
+            <button type="button" class="tv-sheet-row-btn" id="mob-smc-settings-btn">
+              <span class="tv-sheet-row-title">SMC [LuxAlgo] 参数设置</span>
+              <span class="tv-meta-pill" id="mob-smc-val">关</span>
+            </button>
             <button type="button" class="tv-sheet-row-btn" id="mob-tz-toggle-btn">
               <span class="tv-sheet-row-title">图表时区</span>
               <span class="tv-meta-pill" id="mob-tz-val">ET (美东)</span>

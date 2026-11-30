@@ -24,6 +24,8 @@ import type {
   SessionFilterMode,
   TimezoneId,
 } from './chartPanel.ts';
+import { SmcSettingsPopover, loadSmcOptions, saveSmcOptions } from './smc/index.ts';
+import type { SmcOptions } from './smc/index.ts';
 import { HeatmapLivePoller } from './heatmapPoller.ts';
 import type { HeatmapPollSelection, HeatmapPollerStatus } from './heatmapPoller.ts';
 import {
@@ -77,6 +79,7 @@ const toggleSessionsBtn = document.getElementById('toggle-sessions-btn') as HTML
 const toggleLevelsBtn = document.getElementById('toggle-levels-btn') as HTMLButtonElement;
 const toggleVwapBtn = document.getElementById('toggle-vwap-btn') as HTMLButtonElement;
 const toggleHeatmapBtn = document.getElementById('toggle-heatmap-btn') as HTMLButtonElement;
+const toggleSmcBtn = document.getElementById('toggle-smc-btn') as HTMLButtonElement;
 const toggleChartModeBtn = document.getElementById('toggle-chart-mode-btn') as HTMLButtonElement;
 const toggleSessionFilterBtn = document.getElementById(
   'toggle-session-filter-btn',
@@ -88,6 +91,7 @@ const tzToggleBtn = document.getElementById('tz-toggle-btn') as HTMLButtonElemen
 const levelsPopoverBtn = document.getElementById('levels-popover-btn') as HTMLButtonElement;
 const storagePopoverBtn = document.getElementById('storage-popover-btn') as HTMLButtonElement;
 const heatmapPopoverBtn = document.getElementById('heatmap-popover-btn') as HTMLButtonElement;
+const smcPopoverBtn = document.getElementById('smc-popover-btn') as HTMLButtonElement;
 const yehangsheCreditBtn = document.getElementById('yehangshe-credit-btn') as HTMLButtonElement;
 const oauthFastBtn = document.getElementById('oauth-fast-btn') as HTMLButtonElement;
 const refreshBtn = document.getElementById('refresh-btn') as HTMLButtonElement;
@@ -115,6 +119,7 @@ const mobToggleSessions = document.getElementById('mob-toggle-sessions') as HTML
 const mobToggleLevels = document.getElementById('mob-toggle-levels') as HTMLButtonElement;
 const mobToggleVwap = document.getElementById('mob-toggle-vwap') as HTMLButtonElement;
 const mobToggleHeatmap = document.getElementById('mob-toggle-heatmap') as HTMLButtonElement;
+const mobToggleSmc = document.getElementById('mob-toggle-smc') as HTMLButtonElement;
 const mobToggleChartMode = document.getElementById('mob-toggle-chart-mode') as HTMLButtonElement;
 const mobChartModeVal = document.getElementById('mob-chart-mode-val')!;
 const mobToggleAux = document.getElementById('mob-toggle-aux') as HTMLButtonElement;
@@ -127,6 +132,8 @@ const mobVolSourceSection = document.getElementById('mob-vol-source-section')!;
 const mobVolSourceGroup = document.getElementById('mob-vol-source-group')!;
 const mobTzToggleBtn = document.getElementById('mob-tz-toggle-btn') as HTMLButtonElement;
 const mobTzVal = document.getElementById('mob-tz-val')!;
+const mobSmcSettingsBtn = document.getElementById('mob-smc-settings-btn') as HTMLButtonElement;
+const mobSmcVal = document.getElementById('mob-smc-val')!;
 const mobYhsKeysBtn = document.getElementById('mob-yhs-keys-btn') as HTMLButtonElement;
 const mobYhsKeysVal = document.getElementById('mob-yhs-keys-val')!;
 const mobWsBtn = document.getElementById('mob-ws-btn') as HTMLButtonElement;
@@ -152,6 +159,7 @@ const yhsHmQuotaPill = document.getElementById('yhs-hm-quota-pill')!;
 const yhsHmStatusLine = document.getElementById('yhs-hm-status-line')!;
 
 const heatmapPopover = document.getElementById('heatmap-popover')!;
+const smcPopover = document.getElementById('smc-popover')!;
 const heatmapPopoverClose = document.getElementById('heatmap-popover-close') as HTMLButtonElement;
 const hmOpenKeysBtn = document.getElementById('hm-open-keys-btn') as HTMLButtonElement;
 const hmStatsRefreshBtn = document.getElementById('hm-stats-refresh-btn') as HTMLButtonElement;
@@ -1312,6 +1320,7 @@ function initToolbarControls(): void {
     storagePopover,
     yehangshePopover,
     heatmapPopover,
+    smcPopover,
     ...mobileSheets,
   ];
 
@@ -1330,7 +1339,8 @@ function initToolbarControls(): void {
     mobNavMore.classList.toggle(
       'active',
       !mobileMoreSheet.classList.contains('hidden') ||
-        !yehangshePopover.classList.contains('hidden'),
+        !yehangshePopover.classList.contains('hidden') ||
+        !smcPopover.classList.contains('hidden'),
     );
   };
 
@@ -1361,6 +1371,11 @@ function initToolbarControls(): void {
   });
 
   mobToggleHeatmap.addEventListener('click', () => toggleHeatmapBtn.click());
+  mobToggleSmc.addEventListener('click', () => toggleSmcBtn.click());
+  mobSmcSettingsBtn.addEventListener('click', () => {
+    closeAllPopovers();
+    smcPopover.classList.remove('hidden');
+  });
   mobYhsKeysBtn.addEventListener('click', () => {
     closeAllPopovers();
     yehangshePopover.classList.remove('hidden');
@@ -1411,6 +1426,11 @@ function initToolbarControls(): void {
   mobNavHeatmap.addEventListener('click', toggleHeatmapPopover);
   heatmapPopoverClose.addEventListener('click', () => {
     heatmapPopover.classList.add('hidden');
+  });
+  smcPopoverBtn.addEventListener('click', () => {
+    const wasHidden = smcPopover.classList.contains('hidden');
+    closeAllPopovers();
+    if (wasHidden) smcPopover.classList.remove('hidden');
   });
   hmOpenKeysBtn.addEventListener('click', () => {
     closeAllPopovers();
@@ -2155,6 +2175,36 @@ function initHeatmapControls(): void {
   });
 }
 
+function initSmcControls(): void {
+  let smcOpts: SmcOptions = loadSmcOptions();
+  let smcUi: SmcSettingsPopover | null = null;
+
+  const syncSmcUi = (next: SmcOptions) => {
+    smcOpts = next;
+    saveSmcOptions(smcOpts);
+    toggleSmcBtn.classList.toggle('active', smcOpts.enabled);
+    mobToggleSmc.classList.toggle('active', smcOpts.enabled);
+    const pill = mobToggleSmc.querySelector('.tv-sheet-pill');
+    if (pill) pill.textContent = smcOpts.enabled ? '开' : '关';
+    mobSmcVal.textContent = smcOpts.enabled ? '开' : '关';
+    smcUi?.syncFromOptions(smcOpts);
+    panel.setSmcOptions(smcOpts);
+  };
+
+  smcUi = new SmcSettingsPopover(smcPopover, smcOpts, {
+    onChange: (next) => syncSmcUi(next),
+    onClose: () => {
+      smcPopover.classList.add('hidden');
+    },
+  });
+
+  syncSmcUi(smcOpts);
+
+  toggleSmcBtn.addEventListener('click', () => {
+    syncSmcUi({ ...smcOpts, enabled: !smcOpts.enabled });
+  });
+}
+
 function initMobileViewportZoomGuard(): void {
   const preventGesture = (ev: Event) => {
     ev.preventDefault();
@@ -2200,6 +2250,7 @@ initToolbarControls();
 initKeyLevels();
 initStoragePanel();
 initHeatmapControls();
+initSmcControls();
 const applyInitProvider = (window as unknown as { __applyInitialProvider?: () => void })
   .__applyInitialProvider;
 if (applyInitProvider) {

@@ -54,6 +54,8 @@ import type { NonCashSpan } from './nonCashPrimitive.ts';
 import { SessionsPrimitive, computeSessionBoxes } from './sessionsPrimitive.ts';
 import { GexHeatmapPrimitive } from './heatmapPrimitive.ts';
 import type { RenderedHeatmapBucket } from './heatmapPrimitive.ts';
+import { SmcPrimitive, computeSmc, DEFAULT_SMC_OPTIONS } from './smc/index.ts';
+import type { SmcOptions, SmcResult } from './smc/index.ts';
 import { symbolToHeatmapTicker } from './heatmapPoller.ts';
 import { buildLevelPriceLines, roundEsTick } from './keyLevels.ts';
 import type { KeyLevel } from './keyLevels.ts';
@@ -444,6 +446,7 @@ export class UnifiedSpxChartPanel {
   private readonly nonCashPrimitive: NonCashRegionPrimitive;
   private readonly sessionsPrimitive: SessionsPrimitive;
   private readonly heatmapPrimitive: GexHeatmapPrimitive;
+  private readonly smcPrimitive: SmcPrimitive;
   private readonly levelsPrimitive: LevelsPrimitive;
 
   private readonly elLegTitle: HTMLElement;
@@ -495,6 +498,9 @@ export class UnifiedSpxChartPanel {
   private heatmapActiveBucketDurSec = 300;
   private heatmapFetchTimer: number | null = null;
   private heatmapReqSeq = 0;
+
+  private smcOptions: SmcOptions = { ...DEFAULT_SMC_OPTIONS };
+  private smcResult: SmcResult | null = null;
 
   private levelsByDate = new Map<string, KeyLevel[]>();
   private levelSegmentsSignature = '';
@@ -654,11 +660,13 @@ export class UnifiedSpxChartPanel {
     this.nonCashPrimitive = new NonCashRegionPrimitive();
     this.sessionsPrimitive = new SessionsPrimitive();
     this.heatmapPrimitive = new GexHeatmapPrimitive();
+    this.smcPrimitive = new SmcPrimitive();
     this.levelsPrimitive = new LevelsPrimitive();
 
     this.candleSeries.attachPrimitive(this.nonCashPrimitive);
     this.candleSeries.attachPrimitive(this.sessionsPrimitive);
     this.candleSeries.attachPrimitive(this.heatmapPrimitive);
+    this.candleSeries.attachPrimitive(this.smcPrimitive);
     this.candleSeries.attachPrimitive(this.levelsPrimitive);
 
     this.elResetBtn.addEventListener('click', () => {
@@ -1126,6 +1134,8 @@ export class UnifiedSpxChartPanel {
     this.areaSeries.setData([]);
     this.vwapSeries.setData([]);
     this.clearHeatmapPrimitive();
+    this.smcResult = null;
+    this.smcPrimitive.clear();
     this.volumeSeries.setData([]);
     this.levelsPrimitive.setSegments([]);
     this.sessionsPrimitive.setSessions([]);
@@ -1278,6 +1288,8 @@ export class UnifiedSpxChartPanel {
         this.renderLegend();
         this.mappingsUpdatedHandler?.();
         this.scheduleAuxAxisRender();
+      } else if (this.smcOptions.enabled) {
+        this.recomputeSmc(false);
       }
     } catch (err) {
       console.warn('[daily]', err);
@@ -1525,6 +1537,58 @@ export class UnifiedSpxChartPanel {
       this.scheduleHeatmapRefresh(true);
     } else {
       this.renderHeatmapFromCacheOrFetch();
+    }
+  }
+
+  setSmcOptions(opts: SmcOptions): void {
+    const prevColoring = this.smcOptions.enabled && this.smcOptions.colorCandles;
+    const prevStyle = this.smcOptions.style;
+    const prevBull = this.smcOptions.swingBullColor;
+    const prevBear = this.smcOptions.swingBearColor;
+    this.smcOptions = { ...opts };
+    const nextColoring = this.smcOptions.enabled && this.smcOptions.colorCandles;
+
+    const needCandleRefresh =
+      prevColoring !== nextColoring ||
+      (nextColoring &&
+        (prevStyle !== this.smcOptions.style ||
+          prevBull !== this.smcOptions.swingBullColor ||
+          prevBear !== this.smcOptions.swingBearColor ||
+          this.smcOptions.swingsLength !== opts.swingsLength));
+
+    if (
+      this.smcOptions.enabled &&
+      (this.smcOptions.showWeeklyHL ||
+        this.smcOptions.showMonthlyHL ||
+        this.smcOptions.fvgTimeframe === '1D' ||
+        this.smcOptions.fvgTimeframe === '1W' ||
+        this.smcOptions.fvgTimeframe === '1M') &&
+      this.dailyLoadedForSymbol !== this.activeSymbol &&
+      !this.isLoadingDaily
+    ) {
+      void this.loadDailyBarsForActiveSymbol();
+    }
+
+    this.recomputeSmc(needCandleRefresh || nextColoring);
+  }
+
+  private recomputeSmc(refreshCandles = false): void {
+    if (!this.smcOptions.enabled || this.displayBars.length === 0) {
+      this.smcResult = null;
+      this.smcPrimitive.clear();
+      if (refreshCandles && this.displayBars.length > 0) {
+        this.candleSeries.setData(this.displayBars.map((b, idx) => this.toCandlePoint(b, idx)));
+      }
+      return;
+    }
+    const dailySource =
+      this.dailyLoadedForSymbol === this.activeSymbol && this.barsDailyCache.length > 0
+        ? this.getEffectiveDailyBars()
+        : undefined;
+    this.smcResult = computeSmc(this.displayBars, this.smcOptions, this.timeframe, dailySource);
+    this.smcPrimitive.setData(this.smcResult, this.displayBars.length);
+    if (refreshCandles) {
+      this.candleSeries.setData(this.displayBars.map((b, idx) => this.toCandlePoint(b, idx)));
     }
   }
 
@@ -2011,8 +2075,11 @@ export class UnifiedSpxChartPanel {
         const updatedBar = nextDisplay[nextDisplay.length - 1];
         if (updatedBar && nextDisplay.length === this.displayBars.length) {
           this.displayBars = nextDisplay;
+          if (this.smcOptions.enabled) {
+            this.recomputeSmc(false);
+          }
           const t = updatedBar.time as UTCTimestamp;
-          this.candleSeries.update(this.toCandlePoint(updatedBar));
+          this.candleSeries.update(this.toCandlePoint(updatedBar, this.displayBars.length - 1));
           this.areaSeries.update({ time: t, value: updatedBar.close });
           this.volumeSeries.update(this.toVolumePoint(updatedBar));
         }
@@ -2036,9 +2103,12 @@ export class UnifiedSpxChartPanel {
 
     const isNewDisplayBar = nextDisplay.length > prevDisplayLen;
     this.displayBars = nextDisplay;
+    if (this.smcOptions.enabled) {
+      this.recomputeSmc(false);
+    }
 
     const t = updatedBar.time as UTCTimestamp;
-    this.candleSeries.update(this.toCandlePoint(updatedBar));
+    this.candleSeries.update(this.toCandlePoint(updatedBar, this.displayBars.length - 1));
     this.areaSeries.update({ time: t, value: updatedBar.close });
     this.volumeSeries.update(this.toVolumePoint(updatedBar));
 
@@ -2076,7 +2146,23 @@ export class UnifiedSpxChartPanel {
     }
   }
 
-  private toCandlePoint(b: CandleBar): CandlestickData<UTCTimestamp> {
+  private toCandlePoint(b: CandleBar, idx?: number): CandlestickData<UTCTimestamp> {
+    const customColor =
+      this.smcOptions.enabled && this.smcOptions.colorCandles && idx !== undefined
+        ? this.smcResult?.candleColors[idx] ?? null
+        : null;
+    if (customColor) {
+      return {
+        time: b.time as UTCTimestamp,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        color: customColor,
+        wickColor: customColor,
+        borderColor: customColor,
+      };
+    }
     return {
       time: b.time as UTCTimestamp,
       open: b.open,
@@ -2132,13 +2218,15 @@ export class UnifiedSpxChartPanel {
     }
     const volMode = this.getEffectiveVolumeMode();
     this.syncSeriesVisibilityForVolumeMode();
+    this.recomputeSmc(false);
     const candles: CandlestickData<UTCTimestamp>[] = [];
     const areas: AreaData<UTCTimestamp>[] = [];
     const volumes: HistogramData<UTCTimestamp>[] = [];
 
-    for (const b of this.displayBars) {
+    for (let i = 0; i < this.displayBars.length; i++) {
+      const b = this.displayBars[i]!;
       const t = b.time as UTCTimestamp;
-      candles.push(this.toCandlePoint(b));
+      candles.push(this.toCandlePoint(b, i));
       areas.push({ time: t, value: b.close });
       if (volMode !== 'none') {
         volumes.push(this.toVolumePoint(b));
