@@ -86,7 +86,7 @@ const etHmFmt = new Intl.DateTimeFormat('en-GB', {
   hour12: false,
 });
 
-/** US Regular Trading Hours (RTH): 09:30 - 16:00 ET (inclusive of 16:00 close bar). */
+/** US Regular Trading Hours (RTH): 09:30 - 15:59 ET (half-open [09:30, 16:00) ET). */
 function isRegularTradingHourBar(timeSec: number): boolean {
   const parts = etHmFmt.formatToParts(new Date(timeSec * 1000));
   let h = 0;
@@ -96,7 +96,7 @@ function isRegularTradingHourBar(timeSec: number): boolean {
     if (p.type === 'minute') m = Number(p.value);
   }
   const mins = h * 60 + m;
-  return mins >= 9 * 60 + 30 && mins <= 16 * 60;
+  return mins >= 9 * 60 + 30 && mins < 16 * 60;
 }
 
 const SYMBOL_LABELS: Record<TrackedSymbol, { title: string; short: string; role: AxisRole; family: 'spx' | 'ndx' }> = {

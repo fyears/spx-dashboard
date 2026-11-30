@@ -9,8 +9,8 @@ const etWeekdayHmFmt = new Intl.DateTimeFormat('en-US', {
 });
 
 /**
- * Checks whether a 1m bar timestamp (Unix seconds) falls inside US Regular Trading Hours:
- * Monday–Friday, 09:30–16:00 ET (inclusive of the 16:00 close bar).
+ * Checks whether a 1m bar timestamp (Unix seconds, bar start) falls inside US Regular Trading Hours:
+ * Monday–Friday, 09:30–15:59 ET (half-open [09:30, 16:00) ET).
  */
 export function isUsRegularTradingHour(timeSec: number): boolean {
   if (!Number.isFinite(timeSec) || timeSec <= 0) return false;
@@ -25,7 +25,7 @@ export function isUsRegularTradingHour(timeSec: number): boolean {
   }
   if (weekday === 'Sat' || weekday === 'Sun') return false;
   const mins = hour * 60 + minute;
-  return mins >= 9 * 60 + 30 && mins <= 16 * 60;
+  return mins >= 9 * 60 + 30 && mins < 16 * 60;
 }
 
 export interface WsAggregatedBar {

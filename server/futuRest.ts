@@ -117,6 +117,35 @@ function mapSessionPrice(s?: RawSessionPrice): ExtendedSessionPrice | undefined 
   };
 }
 
+const FUTU_INTRADAY_BAR_DURATION_SEC: Record<number, number> = {
+  101: 1,
+  105: 5,
+  110: 10,
+  115: 15,
+  130: 30,
+  145: 45,
+  1: 60,
+  10: 180,
+  6: 300,
+  26: 600,
+  7: 900,
+  8: 1800,
+  9: 3600,
+  14: 7200,
+  29: 10800,
+  15: 14400,
+};
+
+/**
+ * Futu timestamps intraday bars by their right endpoint (bar close time), whereas Yehangshe
+ * and `WsBarAggregator` use the left endpoint (bar start time). Subtract bar duration for
+ * intraday ktypes; leave daily/weekly/monthly/yearly ktypes untouched.
+ */
+export function normalizeFutuKlineTimeSec(rawTimeKey: number, ktype: number): number {
+  const rawSec = rawTimeKey > 1e11 ? Math.floor(rawTimeKey / 1000) : Math.floor(rawTimeKey);
+  return rawSec - (FUTU_INTRADAY_BAR_DURATION_SEC[ktype] ?? 0);
+}
+
 function formatCompactDate(numDate?: number): string {
   if (!numDate) return '';
   const s = String(numDate);
@@ -255,7 +284,7 @@ export class FutuCloudRestClient {
     const byTime = new Map<number, CandleBar>();
     for (const row of data.kline_list ?? []) {
       if (typeof row.time_key !== 'number' || typeof row.close_price !== 'number') continue;
-      const sec = row.time_key > 1e11 ? Math.floor(row.time_key / 1000) : Math.floor(row.time_key);
+      const sec = normalizeFutuKlineTimeSec(row.time_key, 1);
       byTime.set(sec, {
         time: sec,
         open: row.open_price,
@@ -301,7 +330,7 @@ export class FutuCloudRestClient {
     );
     const byTime = new Map<number, CandleBar>();
     for (const row of rawList) {
-      const sec = row.time_key > 1e11 ? Math.floor(row.time_key / 1000) : Math.floor(row.time_key);
+      const sec = normalizeFutuKlineTimeSec(row.time_key, ktype);
       byTime.set(sec, {
         time: sec,
         open: row.open ?? row.close,

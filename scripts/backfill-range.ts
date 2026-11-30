@@ -149,7 +149,7 @@ async function main(): Promise<void> {
           const nextCursor =
             res.nextTimeMs !== null && res.nextTimeMs < cursorMs
               ? res.nextTimeMs
-              : earliestSec * 1000 - 1000;
+              : earliestSec * 1000;
           if (nextCursor >= cursorMs) break;
           cursorMs = nextCursor;
           await sleep(160);

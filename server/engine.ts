@@ -1792,7 +1792,7 @@ export class MarketEngine {
       const extModes = EXTENDED_TIME_MODES[sym] ?? [0];
       let anyHasMore = false;
       for (const ext of extModes) {
-        let cursorMs = Math.floor(fromSec * 1000) - 1000;
+        let cursorMs = Math.floor(fromSec * 1000);
         for (let p = 0; p < maxPages; p++) {
           try {
             const res = await this.rest.fetchHistoryKlines(sym, 1, 360, cursorMs, ext);
@@ -1804,7 +1804,7 @@ export class MarketEngine {
             const nextCursor =
               res.nextTimeMs !== null && res.nextTimeMs < cursorMs
                 ? res.nextTimeMs
-                : earliestSec * 1000 - 1000;
+                : earliestSec * 1000;
             if (nextCursor >= cursorMs) break;
             cursorMs = nextCursor;
           } catch (err) {
@@ -2135,7 +2135,7 @@ export class MarketEngine {
                   sym,
                   1,
                   120,
-                  res.bars[0].time * 1000 - 1000,
+                  res.bars[0].time * 1000,
                   0,
                 );
                 const mWithVol = morning.bars.filter((b) => (b.volume ?? 0) > 0);
@@ -2513,7 +2513,7 @@ export class MarketEngine {
               const nextCursor =
                 res.nextTimeMs !== null && res.nextTimeMs < cursorMs
                   ? res.nextTimeMs
-                  : earliestSec * 1000 - 1000;
+                  : earliestSec * 1000;
               if (nextCursor >= cursorMs) break;
               cursorMs = nextCursor;
             } catch (err) {
