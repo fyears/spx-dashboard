@@ -343,6 +343,28 @@ function fmtSigned(n: number | null | undefined, digits = 2): string {
   return `${sign}${n.toFixed(digits)}`;
 }
 
+function formatTabTitle(
+  short: string,
+  price: number | null,
+  changeRate: number | null,
+): string {
+  if (price === null || !Number.isFinite(price)) {
+    return `${short} · SPX Dashboard`;
+  }
+  const priceStr = price.toFixed(2);
+  if (changeRate === null || !Number.isFinite(changeRate)) {
+    return `${short} ${priceStr}`;
+  }
+  const roundedRate = Math.round(changeRate * 100) / 100;
+  if (roundedRate > 0) {
+    return `${short} ${priceStr} ▲ +${roundedRate.toFixed(2)}%`;
+  }
+  if (roundedRate < 0) {
+    return `${short} ${priceStr} ▼ ${roundedRate.toFixed(2)}%`;
+  }
+  return `${short} ${priceStr} 0.00%`;
+}
+
 function fmtVol(v: number | null | undefined): string {
   if (!v) return '0';
   if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
@@ -467,6 +489,7 @@ export class UnifiedSpxChartPanel {
   private latestLive: LiveFeedSummary | null = null;
   private latestVwapSpx: number | null = null;
   private lastBarHasVwap = false;
+  private lastDocumentTitle = '';
 
   private activeSymbol: TrackedSymbol = 'US..SPX';
   private dataProvider: DataProvider = 'futu';
@@ -919,6 +942,7 @@ export class UnifiedSpxChartPanel {
     this.syncAuxWrapWidth();
     this.syncSeriesVisibilityForVolumeMode();
     this.renderLegend();
+    this.updateDocumentTitle();
     this.scheduleAuxAxisRender();
   }
 
@@ -1163,6 +1187,7 @@ export class UnifiedSpxChartPanel {
     this.syncAuxWrapWidth();
     this.syncSeriesVisibilityForVolumeMode();
     this.renderLegend();
+    this.updateDocumentTitle();
     this.scheduleAuxAxisRender();
     if (isHigherTimeframe(this.timeframe)) {
       void this.loadDailyBarsForActiveSymbol();
@@ -1962,6 +1987,7 @@ export class UnifiedSpxChartPanel {
     }
 
     this.renderLegend();
+    this.updateDocumentTitle();
     this.mappingsUpdatedHandler?.();
     this.scheduleAuxAxisRender();
   }
@@ -1976,6 +2002,7 @@ export class UnifiedSpxChartPanel {
       this.upsert1mBar(tick.lastBar);
     }
     this.renderLegend();
+    this.updateDocumentTitle();
     this.scheduleAuxAxisRender();
   }
 
@@ -2275,6 +2302,7 @@ export class UnifiedSpxChartPanel {
     }
     if (bar1m || uiOnly) {
       this.renderLegend();
+      this.updateDocumentTitle();
       this.scheduleAuxAxisRender();
     }
   }
@@ -2564,6 +2592,41 @@ export class UnifiedSpxChartPanel {
     }
     if (!this.pendingSymbolView) {
       this.updateActiveVisibleDate();
+    }
+  }
+
+  private updateDocumentTitle(): void {
+    if (typeof document === 'undefined') return;
+    const symInfo = SYMBOL_LABELS[this.activeSymbol];
+    const live = this.latestLive;
+    let price: number | null = null;
+    let changeRate: number | null = null;
+
+    if (live && live.family === symInfo.family) {
+      if (symInfo.role === 'index') {
+        price = live.spxPrice;
+        changeRate = live.spxChangeRate;
+      } else if (symInfo.role === 'future') {
+        price = live.esPrice ?? live.esImpliedPrice;
+        changeRate = live.esChangeRate;
+      } else {
+        price = live.spyPrice;
+        changeRate = live.spyChangeRate;
+      }
+    }
+
+    if (price === null) {
+      price =
+        this.bars1mCache[this.bars1mCache.length - 1]?.close ??
+        this.displayBars[this.displayBars.length - 1]?.close ??
+        null;
+      changeRate = null;
+    }
+
+    const nextTitle = formatTabTitle(symInfo.short, price, changeRate);
+    if (this.lastDocumentTitle !== nextTitle) {
+      this.lastDocumentTitle = nextTitle;
+      document.title = nextTitle;
     }
   }
 
