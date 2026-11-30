@@ -154,6 +154,55 @@ async function routeApiRequest(
     }
   }
 
+  if (method === 'POST' && pathname === '/api/yehangshe/ws-lease') {
+    const body = (await request.json().catch(() => null)) as {
+      clientId?: string;
+      action?: 'claim' | 'check' | 'release';
+      label?: string;
+    } | null;
+    const clientId = typeof body?.clientId === 'string' ? body.clientId.trim().slice(0, 64) : '';
+    if (!clientId) {
+      return jsonResponse({ ok: false, error: 'Missing clientId' }, 400);
+    }
+    const LEASE_KEY = 'yhs_ws_lease';
+    const raw = await engine.store.getKv(LEASE_KEY);
+    let current: { clientId: string; label: string; updatedAt: number } | null = null;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as Partial<{ clientId: string; label: string; updatedAt: number }>;
+        if (parsed && typeof parsed.clientId === 'string') {
+          current = {
+            clientId: parsed.clientId,
+            label: typeof parsed.label === 'string' ? parsed.label : '其他设备',
+            updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+          };
+        }
+      } catch {
+        current = null;
+      }
+    }
+
+    const action = body?.action ?? 'check';
+    if (action === 'claim') {
+      const label = typeof body?.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 32) : '设备';
+      const next = { clientId, label, updatedAt: Date.now() };
+      await engine.store.setKv(LEASE_KEY, JSON.stringify(next));
+      return jsonResponse({ ok: true, ownerClientId: next.clientId, label: next.label, updatedAt: next.updatedAt });
+    }
+    if (action === 'release') {
+      if (current && current.clientId === clientId) {
+        await engine.store.deleteKv(LEASE_KEY);
+      }
+      return jsonResponse({ ok: true, ownerClientId: null });
+    }
+    return jsonResponse({
+      ok: true,
+      ownerClientId: current?.clientId ?? null,
+      label: current?.label ?? null,
+      updatedAt: current?.updatedAt ?? null,
+    });
+  }
+
   if (method === 'POST' && pathname === '/api/ws/bars') {
     const body = (await request.json().catch(() => null)) as Partial<WsIngestRequest> | null;
     if (!body || !Array.isArray(body.bars)) {

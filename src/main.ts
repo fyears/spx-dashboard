@@ -500,13 +500,19 @@ function renderYehangsheConnectionStatus(): void {
     oauthFastBtn.textContent = 'YHS 连接中';
     oauthFastBtn.title = yehangsheWsDetail;
     mobWsVal.textContent = 'YHS 连接中';
+  } else if (yehangsheWsDetail.includes('接管')) {
+    connDot.className = 'dot';
+    oauthFastBtn.classList.remove('active');
+    oauthFastBtn.textContent = '已被其他设备接管';
+    oauthFastBtn.title = `${yehangsheWsDetail}；点击重新接管夜航社实时 WS`;
+    mobWsVal.textContent = '已被接管(点此切回)';
   } else {
     connDot.className = 'dot offline';
     oauthFastBtn.classList.remove('active');
     const conflict = yehangsheWsDetail.includes('4409');
-    oauthFastBtn.textContent = conflict ? 'YHS 4409冲突' : 'YHS WS 断开';
+    oauthFastBtn.textContent = conflict ? 'YHS 4409(点此接管)' : 'YHS WS 断开';
     oauthFastBtn.title = yehangsheWsDetail;
-    mobWsVal.textContent = conflict ? 'YHS 4409冲突' : 'YHS WS 断开';
+    mobWsVal.textContent = conflict ? 'YHS 4409(点此接管)' : 'YHS WS 断开';
   }
 }
 
@@ -1841,6 +1847,10 @@ refreshBtn.addEventListener('click', async () => {
 
 oauthFastBtn.addEventListener('click', async () => {
   if (activeProvider === 'yehangshe') {
+    if (yehangsheApiKey && (yehangsheWsState === 'error' || yehangsheWsState === 'disconnected')) {
+      yhsWsClient.start(yehangsheApiKey);
+      return;
+    }
     levelsPopover.classList.add('hidden');
     storagePopover.classList.add('hidden');
     heatmapPopover.classList.add('hidden');

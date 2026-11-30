@@ -128,7 +128,7 @@ class RequestScopedTokenPersistence implements OAuthTokenPersistence {
 async function createWorkerEngine(
   env: WorkerEnv,
   request: Request,
-  opts?: { skipMarketHydrate?: boolean },
+  opts?: { skipMarketHydrate?: boolean; skipHeatmapInit?: boolean },
 ): Promise<MarketEngine> {
   const store = createD1BindingStore(env.DB, 'spx-dashboard-db');
   const heatmapStore = createD1BindingHeatmapStore(
@@ -197,8 +197,12 @@ export default {
     }
 
     if (url.pathname.startsWith('/api/')) {
-      const skipMarketHydrate = url.pathname.startsWith('/api/heatmap/');
-      const engine = await createWorkerEngine(env, request, { skipMarketHydrate });
+      const isLease = url.pathname === '/api/yehangshe/ws-lease';
+      const skipMarketHydrate = isLease || url.pathname.startsWith('/api/heatmap/');
+      const engine = await createWorkerEngine(env, request, {
+        skipMarketHydrate,
+        skipHeatmapInit: isLease,
+      });
       if (url.pathname === '/api/snapshot' && url.searchParams.get('provider') !== 'yehangshe') {
         const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
         const family = getFamilySpec(symbol).family;

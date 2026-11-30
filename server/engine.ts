@@ -332,9 +332,13 @@ export class MarketEngine {
     this.wsProvider = provider;
   }
 
-  async init(opts?: { skipMarketHydrate?: boolean }): Promise<void> {
+  async init(opts?: { skipMarketHydrate?: boolean; skipHeatmapInit?: boolean }): Promise<void> {
     if (opts?.skipMarketHydrate) {
-      await this.heatmapStore?.init();
+      if (opts.skipHeatmapInit) {
+        await this.store.init();
+      } else {
+        await this.heatmapStore?.init();
+      }
       return;
     }
     await this.store.init();

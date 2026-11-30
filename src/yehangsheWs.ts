@@ -39,9 +39,34 @@ export class YehangsheBrowserWsClient {
   private connectSeq = 0;
   private connecting = false;
   private conflictRetries = 0;
+  private readonly clientId: string;
+  private readonly deviceLabel: string;
+  private leaseCheckTimer: number | null = null;
+  private preemptedBy: string | null = null;
 
   constructor(callbacks: YehangsheWsCallbacks) {
     this.callbacks = callbacks;
+    const rand =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    this.clientId = rand.slice(0, 32);
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    this.deviceLabel = /iPhone/i.test(ua)
+      ? 'iPhone'
+      : /iPad/i.test(ua)
+        ? 'iPad'
+        : /Android/i.test(ua)
+          ? 'Android'
+          : '桌面端';
+  }
+
+  isPreempted(): boolean {
+    return this.preemptedBy !== null;
+  }
+
+  reclaim(apiKey: string): void {
+    this.start(apiKey);
   }
 
   start(apiKey: string): void {
@@ -54,16 +79,20 @@ export class YehangsheBrowserWsClient {
     this.active = true;
     this.attempt = 0;
     this.conflictRetries = 0;
+    this.preemptedBy = null;
     this.clearReconnect();
-    void this.connectOnce();
+    this.clearLeaseCheck();
+    void this.connectOnce(true);
   }
 
   stop(reason = '已断开'): void {
+    const wasPreempted = this.preemptedBy !== null;
     this.active = false;
     this.connectSeq += 1;
     this.connecting = false;
     this.conflictRetries = 0;
     this.clearReconnect();
+    this.clearLeaseCheck();
     if (this.ws) {
       try {
         this.ws.onclose = null;
@@ -74,6 +103,9 @@ export class YehangsheBrowserWsClient {
         // ignore
       }
       this.ws = null;
+    }
+    if (!wasPreempted) {
+      this.releaseLease();
     }
     this.callbacks.onStatus('disconnected', reason);
   }
@@ -89,7 +121,70 @@ export class YehangsheBrowserWsClient {
     this.attempt = 0;
     this.conflictRetries = 0;
     this.clearReconnect();
-    void this.connectOnce();
+    void this.connectOnce(true);
+  }
+
+  private clearLeaseCheck(): void {
+    if (this.leaseCheckTimer !== null) {
+      window.clearInterval(this.leaseCheckTimer);
+      this.leaseCheckTimer = null;
+    }
+  }
+
+  private startLeaseCheck(): void {
+    this.clearLeaseCheck();
+    this.leaseCheckTimer = window.setInterval(() => {
+      if (!this.active || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      void (async () => {
+        try {
+          const res = await fetch('/api/yehangshe/ws-lease', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clientId: this.clientId, action: 'check' }),
+          });
+          if (!res.ok || !this.active) return;
+          const data = (await res.json()) as {
+            ownerClientId?: string | null;
+            label?: string | null;
+          };
+          if (data.ownerClientId && data.ownerClientId !== this.clientId) {
+            this.preemptedBy = data.label || '其他设备';
+            this.stop(`已被${this.preemptedBy}接管`);
+          }
+        } catch {
+          // ignore transient check failures
+        }
+      })();
+    }, 4000);
+  }
+
+  private async claimLease(): Promise<void> {
+    try {
+      await fetch('/api/yehangshe/ws-lease', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: this.clientId,
+          action: 'claim',
+          label: this.deviceLabel,
+        }),
+      });
+    } catch {
+      // non-fatal if offline or local dev
+    }
+  }
+
+  private releaseLease(): void {
+    try {
+      void fetch('/api/yehangshe/ws-lease', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId: this.clientId, action: 'release' }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch {
+      // ignore
+    }
   }
 
   private clearReconnect(): void {
@@ -108,14 +203,15 @@ export class YehangsheBrowserWsClient {
       Math.round(Math.random() * 800);
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.active) void this.connectOnce();
+      if (this.active) void this.connectOnce(false);
     }, delay);
   }
 
-  private async connectOnce(): Promise<void> {
+  private async connectOnce(shouldClaimLease = false): Promise<void> {
     if (!this.active || !this.apiKey) return;
     const seq = ++this.connectSeq;
     this.connecting = true;
+    this.clearLeaseCheck();
     if (this.ws) {
       try {
         this.ws.onclose = null;
@@ -132,6 +228,12 @@ export class YehangsheBrowserWsClient {
 
     let tokenInfo: YehangsheStreamTokenResponse;
     try {
+      if (shouldClaimLease) {
+        await this.claimLease();
+        if (seq !== this.connectSeq || !this.active) {
+          return;
+        }
+      }
       const res = await fetch('/api/yehangshe/stream-token', {
         method: 'POST',
         headers: { 'X-Yehangshe-Api-Key': this.apiKey },
@@ -216,6 +318,8 @@ export class YehangsheBrowserWsClient {
         if (type === 'hello') {
           this.attempt = 0;
           this.conflictRetries = 0;
+          this.preemptedBy = null;
+          this.startLeaseCheck();
           this.callbacks.onStatus('connected', '夜航社 WS 实时 (SPX/SPY/QQQ)');
           try {
             ws.send(
@@ -281,6 +385,7 @@ export class YehangsheBrowserWsClient {
       ws.onclose = (ev) => {
         if (this.ws !== ws) return;
         this.ws = null;
+        this.clearLeaseCheck();
         if (!this.active) return;
         const code = ev.code;
         if (code === 4003) {
@@ -294,10 +399,10 @@ export class YehangsheBrowserWsClient {
           return;
         }
         if (code === 4409) {
-          if (this.conflictRetries < 2) {
+          if (this.conflictRetries < 4) {
             this.conflictRetries += 1;
-            this.callbacks.onStatus('connecting', '旧连接清理中，重试 (4409)...');
-            this.scheduleReconnect(3000);
+            this.callbacks.onStatus('connecting', '等待旧设备释放连接，重试 (4409)...');
+            this.scheduleReconnect(2500);
             return;
           }
           this.active = false;
