@@ -23,11 +23,15 @@ import type {
   ChartMode,
   DataFilterMode,
   HeatmapOverlayOptions,
+  HeatmapViewportGapRequest,
+  HeatmapViewportGapTask,
   SessionFilterMode,
   TimezoneId,
 } from './chartPanel.ts';
 import { SmcSettingsPopover, loadSmcOptions, saveSmcOptions } from './smc/index.ts';
 import type { SmcOptions } from './smc/index.ts';
+import { VrvpSettingsPopover, loadVrvpOptions, saveVrvpOptions } from './vrvp/index.ts';
+import type { VrvpOptions } from './vrvp/index.ts';
 import { HeatmapLivePoller } from './heatmapPoller.ts';
 import type { HeatmapPollSelection, HeatmapPollerStatus } from './heatmapPoller.ts';
 import {
@@ -81,6 +85,7 @@ const toggleSessionsBtn = document.getElementById('toggle-sessions-btn') as HTML
 const toggleLevelsBtn = document.getElementById('toggle-levels-btn') as HTMLButtonElement;
 const toggleVwapBtn = document.getElementById('toggle-vwap-btn') as HTMLButtonElement;
 const toggleHeatmapBtn = document.getElementById('toggle-heatmap-btn') as HTMLButtonElement;
+const toggleVrvpBtn = document.getElementById('toggle-vrvp-btn') as HTMLButtonElement;
 const toggleSmcBtn = document.getElementById('toggle-smc-btn') as HTMLButtonElement;
 const toggleChartModeBtn = document.getElementById('toggle-chart-mode-btn') as HTMLButtonElement;
 const toggleSessionFilterBtn = document.getElementById(
@@ -93,6 +98,7 @@ const tzToggleBtn = document.getElementById('tz-toggle-btn') as HTMLButtonElemen
 const levelsPopoverBtn = document.getElementById('levels-popover-btn') as HTMLButtonElement;
 const storagePopoverBtn = document.getElementById('storage-popover-btn') as HTMLButtonElement;
 const heatmapPopoverBtn = document.getElementById('heatmap-popover-btn') as HTMLButtonElement;
+const vrvpPopoverBtn = document.getElementById('vrvp-popover-btn') as HTMLButtonElement;
 const smcPopoverBtn = document.getElementById('smc-popover-btn') as HTMLButtonElement;
 const yehangsheCreditBtn = document.getElementById('yehangshe-credit-btn') as HTMLButtonElement;
 const oauthFastBtn = document.getElementById('oauth-fast-btn') as HTMLButtonElement;
@@ -121,6 +127,7 @@ const mobToggleSessions = document.getElementById('mob-toggle-sessions') as HTML
 const mobToggleLevels = document.getElementById('mob-toggle-levels') as HTMLButtonElement;
 const mobToggleVwap = document.getElementById('mob-toggle-vwap') as HTMLButtonElement;
 const mobToggleHeatmap = document.getElementById('mob-toggle-heatmap') as HTMLButtonElement;
+const mobToggleVrvp = document.getElementById('mob-toggle-vrvp') as HTMLButtonElement;
 const mobToggleSmc = document.getElementById('mob-toggle-smc') as HTMLButtonElement;
 const mobToggleChartMode = document.getElementById('mob-toggle-chart-mode') as HTMLButtonElement;
 const mobChartModeVal = document.getElementById('mob-chart-mode-val')!;
@@ -134,6 +141,8 @@ const mobVolSourceSection = document.getElementById('mob-vol-source-section')!;
 const mobVolSourceGroup = document.getElementById('mob-vol-source-group')!;
 const mobTzToggleBtn = document.getElementById('mob-tz-toggle-btn') as HTMLButtonElement;
 const mobTzVal = document.getElementById('mob-tz-val')!;
+const mobVrvpSettingsBtn = document.getElementById('mob-vrvp-settings-btn') as HTMLButtonElement;
+const mobVrvpVal = document.getElementById('mob-vrvp-val')!;
 const mobSmcSettingsBtn = document.getElementById('mob-smc-settings-btn') as HTMLButtonElement;
 const mobSmcVal = document.getElementById('mob-smc-val')!;
 const mobYhsKeysBtn = document.getElementById('mob-yhs-keys-btn') as HTMLButtonElement;
@@ -161,6 +170,7 @@ const yhsHmQuotaPill = document.getElementById('yhs-hm-quota-pill')!;
 const yhsHmStatusLine = document.getElementById('yhs-hm-status-line')!;
 
 const heatmapPopover = document.getElementById('heatmap-popover')!;
+const vrvpPopover = document.getElementById('vrvp-popover')!;
 const smcPopover = document.getElementById('smc-popover')!;
 const heatmapPopoverClose = document.getElementById('heatmap-popover-close') as HTMLButtonElement;
 const hmOpenKeysBtn = document.getElementById('hm-open-keys-btn') as HTMLButtonElement;
@@ -234,6 +244,9 @@ let heatmapPollSel: HeatmapPollSelection = {
   qqq: false,
 };
 let heatmapBackfillTimer: number | null = null;
+let clientBackfillRunning = false;
+let autoHeatmapFillRunning = false;
+const attemptedAutoHeatmapKeys = new Set<string>();
 let yehangsheWsState: YehangsheWsState = 'disconnected';
 let yehangsheWsDetail = '尚未连接';
 let yehangsheQuotaTimer: number | null = null;
@@ -302,6 +315,105 @@ const hmPoller = new HeatmapLivePoller({
   },
 });
 let fetchHeatmapStatsFn: (() => Promise<void>) | null = null;
+
+async function runAutoHeatmapViewportFill(req: HeatmapViewportGapRequest): Promise<void> {
+  const st = hmPoller.getStatus();
+  if (
+    !st.active ||
+    !st.selectedTickers.includes(req.ticker) ||
+    !yehangsheHeatmapApiKey ||
+    clientBackfillRunning ||
+    autoHeatmapFillRunning
+  ) {
+    return;
+  }
+
+  const filteredTasks: HeatmapViewportGapTask[] = [];
+  for (const task of req.tasks) {
+    const remaining = task.bucketSecs.filter(
+      (sec) => !attemptedAutoHeatmapKeys.has(`${task.ticker}|${task.expiration}|${sec}`),
+    );
+    if (remaining.length === 0) continue;
+    for (const sec of remaining) {
+      attemptedAutoHeatmapKeys.add(`${task.ticker}|${task.expiration}|${sec}`);
+    }
+    const minSec = remaining[0]!;
+    const maxSec = remaining[remaining.length - 1]!;
+    filteredTasks.push({
+      ...task,
+      fromIso: new Date(minSec * 1000).toISOString(),
+      toIso: new Date((maxSec + 300) * 1000).toISOString(),
+      bucketSecs: remaining,
+    });
+  }
+  if (filteredTasks.length === 0) return;
+
+  autoHeatmapFillRunning = true;
+  let totalBuckets = 0;
+  let totalPages = 0;
+  const MAX_PAGES_PER_RUN = 12;
+
+  try {
+    panel.setHeatmapAutoFillStatus(`⏳ 自动补拉视野内 ${req.ticker} Heatmap 缺口...`);
+    outer: for (let ti = 0; ti < filteredTasks.length; ti++) {
+      const task = filteredTasks[ti]!;
+      let cursor: string | null = null;
+      while (totalPages < MAX_PAGES_PER_RUN) {
+        panel.setHeatmapAutoFillStatus(
+          `⏳ 自动补拉 ${task.ticker} ${task.expiration} (${ti + 1}/${filteredTasks.length})...`,
+        );
+        const res = await fetch('/api/heatmap/backfill/step', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
+          },
+          body: JSON.stringify({
+            ticker: task.ticker,
+            expiration: task.expiration,
+            fromIso: task.fromIso,
+            toIso: task.toIso,
+            winStart: task.winStart,
+            winEnd: task.winEnd,
+            cursor,
+            maxPages: 2,
+            isFirstStep: false,
+          }),
+        });
+        totalPages += 2;
+        if (res.status === 401 || res.status === 402 || res.status === 403 || res.status === 429) {
+          break outer;
+        }
+        const data = (await res.json().catch(() => ({}))) as Partial<HeatmapBackfillStepResponse>;
+        if (!res.ok || data.ok === false) {
+          break;
+        }
+        totalBuckets += data.bucketsWritten ?? 0;
+        if (data.done || !data.nextCursor) {
+          break;
+        }
+        cursor = data.nextCursor;
+        await new Promise<void>((r) => window.setTimeout(r, 150));
+      }
+    }
+  } catch (err) {
+    console.warn('[heatmap:auto-fill]', err);
+  } finally {
+    autoHeatmapFillRunning = false;
+    panel.setHeatmapAutoFillStatus(null);
+    if (totalBuckets > 0) {
+      panel.invalidateHeatmapCache();
+      void fetchHeatmapKeyQuota(true);
+      if (!heatmapPopover.classList.contains('hidden')) {
+        void fetchHeatmapStatsFn?.();
+      }
+    }
+  }
+}
+
+panel.onHeatmapViewportGap((req) => {
+  void runAutoHeatmapViewportFill(req);
+});
 
 const yhsWsPersister = new YehangsheWsPersister();
 yhsWsPersister.init();
@@ -1102,8 +1214,12 @@ function initToolbarControls(): void {
       // ignore
     }
     renderHeatmapQuota(null);
-    if (val) void fetchHeatmapKeyQuota(false, 'save_heatmap_key');
+    if (val) {
+      void fetchHeatmapKeyQuota(false, 'save_heatmap_key');
+      attemptedAutoHeatmapKeys.clear();
+    }
     hmPoller.configure({ apiKey: val });
+    if (val) panel.triggerHeatmapViewportGapCheck(true);
   });
   yhsHmClearKeyBtn.addEventListener('click', () => {
     yehangsheHmKeyInput.value = '';
@@ -1335,6 +1451,7 @@ function initToolbarControls(): void {
     storagePopover,
     yehangshePopover,
     heatmapPopover,
+    vrvpPopover,
     smcPopover,
     ...mobileSheets,
   ];
@@ -1350,6 +1467,7 @@ function initToolbarControls(): void {
     levelsPopoverBtn.classList.toggle('active', !levelsPopover.classList.contains('hidden'));
     storagePopoverBtn.classList.toggle('active', !storagePopover.classList.contains('hidden'));
     heatmapPopoverBtn.classList.toggle('active', !heatmapPopover.classList.contains('hidden'));
+    vrvpPopoverBtn.classList.toggle('active', !vrvpPopover.classList.contains('hidden'));
     smcPopoverBtn.classList.toggle('active', !smcPopover.classList.contains('hidden'));
     yehangsheCreditBtn.classList.toggle('active', !yehangshePopover.classList.contains('hidden'));
     mobNavLayers.classList.toggle('active', !mobileLayersSheet.classList.contains('hidden'));
@@ -1360,6 +1478,7 @@ function initToolbarControls(): void {
       'active',
       !mobileMoreSheet.classList.contains('hidden') ||
         !yehangshePopover.classList.contains('hidden') ||
+        !vrvpPopover.classList.contains('hidden') ||
         !smcPopover.classList.contains('hidden'),
     );
   };
@@ -1391,7 +1510,12 @@ function initToolbarControls(): void {
   });
 
   mobToggleHeatmap.addEventListener('click', () => toggleHeatmapBtn.click());
+  mobToggleVrvp.addEventListener('click', () => toggleVrvpBtn.click());
   mobToggleSmc.addEventListener('click', () => toggleSmcBtn.click());
+  mobVrvpSettingsBtn.addEventListener('click', () => {
+    closeAllPopovers();
+    vrvpPopover.classList.remove('hidden');
+  });
   mobSmcSettingsBtn.addEventListener('click', () => {
     closeAllPopovers();
     smcPopover.classList.remove('hidden');
@@ -1446,6 +1570,11 @@ function initToolbarControls(): void {
   mobNavHeatmap.addEventListener('click', toggleHeatmapPopover);
   heatmapPopoverClose.addEventListener('click', () => {
     heatmapPopover.classList.add('hidden');
+  });
+  vrvpPopoverBtn.addEventListener('click', () => {
+    const wasHidden = vrvpPopover.classList.contains('hidden');
+    closeAllPopovers();
+    if (wasHidden) vrvpPopover.classList.remove('hidden');
   });
   smcPopoverBtn.addEventListener('click', () => {
     const wasHidden = smcPopover.classList.contains('hidden');
@@ -2089,6 +2218,7 @@ function initHeatmapControls(): void {
       activeSymbol,
       apiKey: yehangsheHeatmapApiKey,
     });
+    panel.triggerHeatmapViewportGapCheck(true);
   };
   for (const el of [hmPollCurrent, hmPollSpx, hmPollSpy, hmPollQqq]) {
     el.addEventListener('change', applyPollSel);
@@ -2106,7 +2236,9 @@ function initHeatmapControls(): void {
       yehangsheHmKeyInput.focus();
       return;
     }
+    attemptedAutoHeatmapKeys.clear();
     hmPoller.triggerImmediatePoll();
+    panel.triggerHeatmapViewportGapCheck(true);
   });
 
   // Heatmap DB stats + Manual range backfill
@@ -2132,7 +2264,6 @@ function initHeatmapControls(): void {
 
   let heatmapStatsInFlight = false;
   let heatmapEstInFlight = false;
-  let clientBackfillRunning = false;
   let clientBackfillAbort: AbortController | null = null;
   let clientBackfillProgress: string | null = null;
 
@@ -2378,6 +2509,36 @@ function initSmcControls(): void {
   });
 }
 
+function initVrvpControls(): void {
+  let vrvpOpts: VrvpOptions = loadVrvpOptions();
+  let vrvpUi: VrvpSettingsPopover | null = null;
+
+  const syncVrvpUi = (next: VrvpOptions) => {
+    vrvpOpts = next;
+    saveVrvpOptions(vrvpOpts);
+    toggleVrvpBtn.classList.toggle('active', vrvpOpts.enabled);
+    mobToggleVrvp.classList.toggle('active', vrvpOpts.enabled);
+    const pill = mobToggleVrvp.querySelector('.tv-sheet-pill');
+    if (pill) pill.textContent = vrvpOpts.enabled ? '开' : '关';
+    mobVrvpVal.textContent = vrvpOpts.enabled ? '开' : '关';
+    vrvpUi?.syncFromOptions(vrvpOpts);
+    panel.setVrvpOptions(vrvpOpts);
+  };
+
+  vrvpUi = new VrvpSettingsPopover(vrvpPopover, vrvpOpts, {
+    onChange: (next) => syncVrvpUi(next),
+    onClose: () => {
+      vrvpPopover.classList.add('hidden');
+    },
+  });
+
+  syncVrvpUi(vrvpOpts);
+
+  toggleVrvpBtn.addEventListener('click', () => {
+    syncVrvpUi({ ...vrvpOpts, enabled: !vrvpOpts.enabled });
+  });
+}
+
 function initMobileViewportZoomGuard(): void {
   const preventGesture = (ev: Event) => {
     ev.preventDefault();
@@ -2458,6 +2619,7 @@ initKeyLevels();
 initStoragePanel();
 initHeatmapControls();
 initSmcControls();
+initVrvpControls();
 const applyInitProvider = (window as unknown as { __applyInitialProvider?: () => void })
   .__applyInitialProvider;
 if (applyInitProvider) {

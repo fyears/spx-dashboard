@@ -46,6 +46,7 @@
             <button type="button" class="tv-tool-btn desktop-only" id="levels-popover-btn">点位库</button>
             <button type="button" class="tv-tool-btn desktop-only" id="storage-popover-btn">数据库</button>
             <button type="button" class="tv-tool-btn desktop-only" id="heatmap-popover-btn">热力图</button>
+            <button type="button" class="tv-tool-btn desktop-only" id="vrvp-popover-btn">VRVP设置</button>
             <button type="button" class="tv-tool-btn desktop-only" id="smc-popover-btn">SMC设置</button>
             <span class="tv-sep desktop-only"></span>
             <button
@@ -96,6 +97,9 @@
           </button>
           <button type="button" class="tv-toggle-btn" id="toggle-heatmap-btn" title="叠加/关闭 Dealer GEX Heatmap（兼容 1m / 5m K线）">
             Heatmap
+          </button>
+          <button type="button" class="tv-toggle-btn" id="toggle-vrvp-btn" title="叠加/关闭 VRVP 可视范围成交量分布 (Visible Range Volume Profile)">
+            VRVP
           </button>
           <button type="button" class="tv-toggle-btn" id="toggle-smc-btn" title="叠加/关闭 Smart Money Concepts [LuxAlgo]">
             SMC
@@ -368,6 +372,9 @@
         </div>
       </div>
 
+      <!-- Floating Visible Range Volume Profile (VRVP) Settings Popover -->
+      <div class="tv-popover vrvp-popover hidden" id="vrvp-popover"></div>
+
       <!-- Floating Smart Money Concepts [LuxAlgo] Settings Popover -->
       <div class="tv-popover smc-popover hidden" id="smc-popover"></div>
 
@@ -527,6 +534,10 @@
                 <span>Heatmap</span>
                 <span class="tv-sheet-pill">关</span>
               </button>
+              <button type="button" class="tv-sheet-toggle" id="mob-toggle-vrvp">
+                <span>VRVP</span>
+                <span class="tv-sheet-pill">关</span>
+              </button>
               <button type="button" class="tv-sheet-toggle" id="mob-toggle-smc">
                 <span>SMC [LuxAlgo]</span>
                 <span class="tv-sheet-pill">关</span>
@@ -572,6 +583,10 @@
         </div>
         <div class="tv-sheet-body">
           <div class="tv-sheet-list">
+            <button type="button" class="tv-sheet-row-btn" id="mob-vrvp-settings-btn">
+              <span class="tv-sheet-row-title">VRVP 成交量分布参数</span>
+              <span class="tv-meta-pill" id="mob-vrvp-val">关</span>
+            </button>
             <button type="button" class="tv-sheet-row-btn" id="mob-smc-settings-btn">
               <span class="tv-sheet-row-title">SMC [LuxAlgo] 参数设置</span>
               <span class="tv-meta-pill" id="mob-smc-val">关</span>

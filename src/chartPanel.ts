@@ -15,6 +15,7 @@ import type {
   IChartApi,
   ISeriesApi,
   LineData,
+  LogicalRange,
   Time,
   UTCTimestamp,
   WhitespaceData,
@@ -56,7 +57,9 @@ import { GexHeatmapPrimitive } from './heatmapPrimitive.ts';
 import type { RenderedHeatmapBucket } from './heatmapPrimitive.ts';
 import { SmcPrimitive, computeSmc, DEFAULT_SMC_OPTIONS } from './smc/index.ts';
 import type { SmcOptions, SmcResult } from './smc/index.ts';
-import { symbolToHeatmapTicker } from './heatmapPoller.ts';
+import { VrvpPrimitive, computeVrvp, DEFAULT_VRVP_OPTIONS } from './vrvp/index.ts';
+import type { VrvpOptions } from './vrvp/index.ts';
+import { addUsTradingDays, getEtBucketInfo, symbolToHeatmapTicker } from './heatmapPoller.ts';
 import { buildLevelPriceLines, roundEsTick } from './keyLevels.ts';
 import type { KeyLevel } from './keyLevels.ts';
 import {
@@ -76,6 +79,20 @@ export interface HeatmapOverlayOptions {
   sign: 'all' | 'pos' | 'neg';
   topPerSide: 5 | 10 | 20;
   opacity: number;
+}
+export interface HeatmapViewportGapTask {
+  ticker: HeatmapTicker;
+  expiration: string;
+  fromIso: string;
+  toIso: string;
+  winStart: string;
+  winEnd: string;
+  bucketSecs: number[];
+}
+export interface HeatmapViewportGapRequest {
+  ticker: HeatmapTicker;
+  dte: HeatmapDteFilter;
+  tasks: HeatmapViewportGapTask[];
 }
 type AxisRole = 'index' | 'future' | 'etf';
 
@@ -468,6 +485,7 @@ export class UnifiedSpxChartPanel {
   private readonly nonCashPrimitive: NonCashRegionPrimitive;
   private readonly sessionsPrimitive: SessionsPrimitive;
   private readonly heatmapPrimitive: GexHeatmapPrimitive;
+  private readonly vrvpPrimitive: VrvpPrimitive;
   private readonly smcPrimitive: SmcPrimitive;
   private readonly levelsPrimitive: LevelsPrimitive;
 
@@ -521,9 +539,13 @@ export class UnifiedSpxChartPanel {
   private heatmapActiveBucketDurSec = 300;
   private heatmapFetchTimer: number | null = null;
   private heatmapReqSeq = 0;
+  private heatmapGapHandler: ((req: HeatmapViewportGapRequest) => void) | null = null;
+  private heatmapGapTimer: number | null = null;
 
   private smcOptions: SmcOptions = { ...DEFAULT_SMC_OPTIONS };
   private smcResult: SmcResult | null = null;
+  private vrvpOptions: VrvpOptions = { ...DEFAULT_VRVP_OPTIONS };
+  private vrvpRangeKey = '';
 
   private levelsByDate = new Map<string, KeyLevel[]>();
   private levelSegmentsSignature = '';
@@ -688,12 +710,14 @@ export class UnifiedSpxChartPanel {
     this.nonCashPrimitive = new NonCashRegionPrimitive();
     this.sessionsPrimitive = new SessionsPrimitive();
     this.heatmapPrimitive = new GexHeatmapPrimitive();
+    this.vrvpPrimitive = new VrvpPrimitive();
     this.smcPrimitive = new SmcPrimitive();
     this.levelsPrimitive = new LevelsPrimitive();
 
     this.candleSeries.attachPrimitive(this.nonCashPrimitive);
     this.candleSeries.attachPrimitive(this.sessionsPrimitive);
     this.candleSeries.attachPrimitive(this.heatmapPrimitive);
+    this.candleSeries.attachPrimitive(this.vrvpPrimitive);
     this.candleSeries.attachPrimitive(this.smcPrimitive);
     this.candleSeries.attachPrimitive(this.levelsPrimitive);
 
@@ -732,10 +756,12 @@ export class UnifiedSpxChartPanel {
 
       const crosshairChanged = this.syncCrosshairToVisibleRange();
       this.updateActiveVisibleDate(logicalRange);
+      this.recomputeVrvp(logicalRange);
       if (crosshairChanged) {
         this.renderLegend();
       }
       this.scheduleAuxAxisRender();
+      this.triggerHeatmapViewportGapCheck(false);
     });
 
     this.chart.subscribeCrosshairMove((param) => {
@@ -915,6 +941,34 @@ export class UnifiedSpxChartPanel {
 
   onYehangsheQuota(handler: (quota: YehangsheQuotaInfo) => void): void {
     this.yehangsheQuotaHandler = handler;
+  }
+
+  onHeatmapViewportGap(handler: (req: HeatmapViewportGapRequest) => void): void {
+    this.heatmapGapHandler = handler;
+  }
+
+  triggerHeatmapViewportGapCheck(immediate = false): void {
+    if (this.heatmapGapTimer !== null) {
+      window.clearTimeout(this.heatmapGapTimer);
+      this.heatmapGapTimer = null;
+    }
+    this.heatmapGapTimer = window.setTimeout(
+      () => {
+        this.heatmapGapTimer = null;
+        this.checkVisibleHeatmapGaps();
+      },
+      immediate ? 50 : 800,
+    );
+  }
+
+  setHeatmapAutoFillStatus(text: string | null): void {
+    if (this.isLoadingHistory || this.isLoadingDaily) return;
+    if (text) {
+      this.elHistoryPill.textContent = text;
+      this.elHistoryPill.classList.remove('hidden');
+    } else {
+      this.elHistoryPill.classList.add('hidden');
+    }
   }
 
   setYehangsheApiKey(apiKey: string): void {
@@ -1174,6 +1228,8 @@ export class UnifiedSpxChartPanel {
     this.areaSeries.setData([]);
     this.vwapSeries.setData([]);
     this.clearHeatmapPrimitive();
+    this.vrvpRangeKey = '';
+    this.vrvpPrimitive.clear();
     this.smcResult = null;
     this.smcPrimitive.clear();
     this.volumeSeries.setData([]);
@@ -1613,6 +1669,38 @@ export class UnifiedSpxChartPanel {
     this.recomputeSmc(needCandleRefresh || nextColoring);
   }
 
+  setVrvpOptions(opts: VrvpOptions): void {
+    this.vrvpOptions = { ...opts };
+    this.recomputeVrvp(undefined, true);
+  }
+
+  private recomputeVrvp(logicalRange?: LogicalRange | null, force = false): void {
+    const volMode = this.getEffectiveVolumeMode();
+    if (!this.vrvpOptions.enabled || this.displayBars.length === 0 || volMode === 'none') {
+      if (this.vrvpRangeKey !== '' || force) {
+        this.vrvpRangeKey = '';
+        this.vrvpPrimitive.clear();
+      }
+      return;
+    }
+
+    const range = logicalRange ?? this.chart.timeScale().getVisibleLogicalRange();
+    const maxIdx = this.displayBars.length - 1;
+    const startIdx = range
+      ? Math.max(0, Math.min(maxIdx, Math.floor(range.from)))
+      : 0;
+    const endIdx = range
+      ? Math.max(startIdx, Math.min(maxIdx, Math.ceil(range.to)))
+      : maxIdx;
+
+    const key = `${startIdx}:${endIdx}:${this.displayBars.length}:${volMode}`;
+    if (!force && key === this.vrvpRangeKey) return;
+    this.vrvpRangeKey = key;
+
+    const result = computeVrvp(this.displayBars, startIdx, endIdx, volMode, this.vrvpOptions);
+    this.vrvpPrimitive.setData(result, this.vrvpOptions);
+  }
+
   private recomputeSmc(refreshCandles = false): void {
     if (!this.smcOptions.enabled || this.displayBars.length === 0) {
       this.smcResult = null;
@@ -1882,6 +1970,132 @@ export class UnifiedSpxChartPanel {
     });
     window.requestAnimationFrame(() => this.heatmapPrimitive.refresh());
     this.renderLegend();
+    this.triggerHeatmapViewportGapCheck(false);
+  }
+
+  private checkVisibleHeatmapGaps(): void {
+    if (
+      !this.heatmapGapHandler ||
+      !this.heatmapOpts.enabled ||
+      isHigherTimeframe(this.timeframe) ||
+      this.displayBars.length === 0 ||
+      !this.hasFittedOnce ||
+      this.isLoadingHistory ||
+      this.pendingSymbolView !== null
+    ) {
+      return;
+    }
+    const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
+    if (!hmTicker) return;
+
+    const preferInterval: HeatmapIntervalSec = this.timeframe === '1m' ? 60 : 300;
+    const cacheKey = `${hmTicker}|${preferInterval}|${this.heatmapOpts.dte}`;
+    const minT = this.displayBars[0]!.time - 86400;
+    const maxT = this.displayBars[this.displayBars.length - 1]!.time + 3600;
+    const cached = this.heatmapCache.get(cacheKey);
+    if (!cached || cached.fromSec > minT || cached.toSec < maxT - 3600) return;
+
+    const logicalRange = this.chart.timeScale().getVisibleLogicalRange();
+    if (!logicalRange) return;
+
+    const fromIdx = Math.max(0, Math.floor(logicalRange.from));
+    const toIdx = Math.min(this.displayBars.length - 1, Math.ceil(logicalRange.to));
+    if (fromIdx > toIdx) return;
+
+    // Leave the current and just-closed 5m buckets to the 1-credit live /snapshot poller
+    const maxEligibleBucketSec = Math.floor(Date.now() / 1000 / 300) * 300 - 600;
+    const tfSec = TIMEFRAME_SECONDS[this.timeframe] ?? 300;
+    const stepSpan = Math.max(60, tfSec);
+
+    const expectedByDate = new Map<string, Set<number>>();
+    for (let i = fromIdx; i <= toIdx; i++) {
+      const bar = this.displayBars[i]!;
+      const startB = Math.floor(bar.time / 300) * 300;
+      const endB = bar.time + stepSpan;
+      for (let b = startB; b < endB; b += 300) {
+        if (b > maxEligibleBucketSec) continue;
+        const info = getEtBucketInfo(b);
+        if (!info.isRth || info.dateStr < '2026-08-31') continue;
+        let set = expectedByDate.get(info.dateStr);
+        if (!set) {
+          set = new Set<number>();
+          expectedByDate.set(info.dateStr, set);
+        }
+        set.add(b);
+      }
+    }
+    if (expectedByDate.size === 0) return;
+
+    const existingByExp = new Map<string, Set<number>>();
+    for (const rec of cached.buckets) {
+      let set = existingByExp.get(rec.expiration);
+      if (!set) {
+        set = new Set<number>();
+        existingByExp.set(rec.expiration, set);
+      }
+      set.add(Math.floor(rec.timeSec / 300) * 300);
+    }
+
+    const datesDesc = Array.from(expectedByDate.keys())
+      .sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
+      .slice(0, 3);
+
+    const tasks: HeatmapViewportGapTask[] = [];
+    for (const day of datesDesc) {
+      const dayBuckets = Array.from(expectedByDate.get(day)!).sort((a, b) => a - b);
+      const expirations =
+        this.heatmapOpts.dte === '0'
+          ? [day]
+          : this.heatmapOpts.dte === '1'
+            ? [addUsTradingDays(day, 1)]
+            : this.heatmapOpts.dte === '2'
+              ? [addUsTradingDays(day, 2)]
+              : [day, addUsTradingDays(day, 1), addUsTradingDays(day, 2)];
+
+      for (const expiration of expirations) {
+        const expSet = existingByExp.get(expiration);
+        const missing = dayBuckets.filter((b) => !expSet?.has(b));
+        if (missing.length === 0) continue;
+
+        let winStartSec = missing[0]!;
+        let winEndSec = missing[0]!;
+        let winBuckets: number[] = [missing[0]!];
+
+        const flushWindow = () => {
+          tasks.push({
+            ticker: hmTicker,
+            expiration,
+            fromIso: new Date(winStartSec * 1000).toISOString(),
+            toIso: new Date((winEndSec + 300) * 1000).toISOString(),
+            winStart: day,
+            winEnd: day,
+            bucketSecs: winBuckets,
+          });
+        };
+
+        for (let k = 1; k < missing.length; k++) {
+          const cur = missing[k]!;
+          if (cur - winEndSec <= 1800) {
+            winEndSec = cur;
+            winBuckets.push(cur);
+          } else {
+            flushWindow();
+            winStartSec = cur;
+            winEndSec = cur;
+            winBuckets = [cur];
+          }
+        }
+        flushWindow();
+      }
+    }
+
+    if (tasks.length > 0) {
+      this.heatmapGapHandler({
+        ticker: hmTicker,
+        dte: this.heatmapOpts.dte,
+        tasks,
+      });
+    }
   }
 
   applySnapshot(snap: DashboardSnapshot): void {
@@ -2357,6 +2571,9 @@ export class UnifiedSpxChartPanel {
           this.candleSeries.update(this.toCandlePoint(updatedBar, this.displayBars.length - 1));
           this.areaSeries.update({ time: t, value: updatedBar.close });
           this.volumeSeries.update(this.toVolumePoint(updatedBar));
+          if (this.vrvpOptions.enabled) {
+            this.recomputeVrvp(undefined, true);
+          }
         }
       }
       return;
@@ -2406,6 +2623,9 @@ export class UnifiedSpxChartPanel {
           this.vwapByDisplayTime.delete(updatedBar.time);
           this.lastBarHasVwap = false;
         }
+      }
+      if (this.vrvpOptions.enabled) {
+        this.recomputeVrvp(undefined, true);
       }
       return;
     }
@@ -2463,6 +2683,9 @@ export class UnifiedSpxChartPanel {
       }
     } else {
       this.sessionsPrimitive.setSessions(computeSessionBoxes(this.displayBars));
+    }
+    if (this.vrvpOptions.enabled) {
+      this.recomputeVrvp(undefined, true);
     }
   }
 
@@ -2593,6 +2816,7 @@ export class UnifiedSpxChartPanel {
     if (!this.pendingSymbolView) {
       this.updateActiveVisibleDate();
     }
+    this.recomputeVrvp(undefined, true);
   }
 
   private updateDocumentTitle(): void {

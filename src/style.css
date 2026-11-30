@@ -1056,6 +1056,27 @@ textarea {
   min-width: 62px;
 }
 
+.vrvp-popover {
+  width: 420px;
+  max-width: calc(100vw - 20px);
+}
+
+.vrvp-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  padding: 2px 2px 0;
+}
+
+.vrvp-note code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  background: var(--surface-2);
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+}
+
 /* ============================================================================
  * Responsive Breakpoints:
  *  1) Desktop / Tablet / Split-Pane (<= 1759px): tidy 2-row toolbar, zero clipped controls
