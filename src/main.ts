@@ -1618,20 +1618,30 @@ function renderTransportStatus(transport: TransportStatus, tradingDate: string):
 
   if (effectiveAuthorized) {
     oauthFastBtn.classList.add('active');
+    const hasTicks = isWorkerRuntime ? futuBrowserWsClient.getTickCount() > 0 : true;
     const wsTxt =
       effectiveWsState === 'connected'
-        ? 'WS 实时'
+        ? hasTicks
+          ? 'WS 实时'
+          : 'WS 已连(待推)'
         : effectiveWsState === 'connecting' || effectiveWsState === 'authenticating'
           ? 'WS 连接中'
-          : isWorkerRuntime
-            ? '云端 REST'
-            : `云端(${effectiveWsState})`;
+          : effectiveWsState === 'error'
+            ? futuBrowserWsDetail || 'WS 异常'
+            : isWorkerRuntime
+              ? '云端 REST'
+              : `云端(${effectiveWsState})`;
     oauthFastBtn.textContent = wsTxt;
     oauthFastBtn.title = `纯云端只读 (${transport.oauthScope})${futuBrowserWsDetail ? ` · ${futuBrowserWsDetail}` : ''}；点击断开`;
     if (effectiveWsState === 'connected') {
       connDot.className = 'dot live';
+    } else if (effectiveWsState === 'connecting' || effectiveWsState === 'authenticating') {
+      connDot.className = 'dot';
+    } else {
+      connDot.className = 'dot offline';
     }
   } else {
+    connDot.className = 'dot';
     oauthFastBtn.classList.remove('active');
     oauthFastBtn.textContent = '授权云端 WS';
     oauthFastBtn.title = '授权富途纯只读 quote:read 以启用云端 WebSocket 实时推流';
@@ -1694,7 +1704,6 @@ async function fetchFutuWorkerSnapshot(
     }
     const snap = (await res.json()) as DashboardSnapshot;
     if (seq !== streamConnectSeq || activeProvider !== 'futu') return false;
-    connDot.className = 'dot live';
     futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
     renderTransportStatus(snap.transport, snap.live.liveTradingDate);
     panel.applySnapshot(snap);

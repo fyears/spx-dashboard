@@ -532,6 +532,7 @@ export class UnifiedSpxChartPanel {
   private liveTickLastFlushMs = 0;
   private pendingLiveBar1m: CandleBar | null = null;
   private pendingLiveUiOnly = false;
+  private lastExternalTickAtMs = 0;
   private resizeObserver: ResizeObserver;
   private readonly keyDownHandler: (ev: KeyboardEvent) => void;
   private readonly pointerUpHandler: () => void;
@@ -1121,6 +1122,7 @@ export class UnifiedSpxChartPanel {
     }
     this.pendingLiveBar1m = null;
     this.pendingLiveUiOnly = false;
+    this.lastExternalTickAtMs = 0;
     this.isLoadingHistory = false;
     this.isLoadingDaily = false;
     this.elHistoryPill.classList.add('hidden');
@@ -1877,12 +1879,13 @@ export class UnifiedSpxChartPanel {
       const preservedOlder = this.bars1mCache.filter((b) => b.time < incomingFirstTime);
       const nextBars = [...preservedOlder, ...snap.bars];
       if (existingLast) {
+        const hasFreshLiveTick = Date.now() - this.lastExternalTickAtMs < 10_000;
         if (existingLast.time === incomingLast.time) {
           nextBars[nextBars.length - 1] = {
             ...incomingLast,
             high: Math.max(incomingLast.high, existingLast.high),
             low: Math.min(incomingLast.low, existingLast.low),
-            close: existingLast.close,
+            close: hasFreshLiveTick ? existingLast.close : incomingLast.close,
             volume: Math.max(incomingLast.volume, existingLast.volume),
             ...(existingLast.volEtf !== undefined || incomingLast.volEtf !== undefined
               ? { volEtf: Math.max(incomingLast.volEtf ?? 0, existingLast.volEtf ?? 0) }
@@ -1987,6 +1990,7 @@ export class UnifiedSpxChartPanel {
     timeMs: number;
   }): void {
     if (!Number.isFinite(tick.price) || tick.price <= 0) return;
+    this.lastExternalTickAtMs = Date.now();
 
     const minuteSec = Math.floor(tick.timeMs / 60_000) * 60;
     const isRth = isRegularTradingHourBar(minuteSec);

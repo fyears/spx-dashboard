@@ -41,7 +41,7 @@ function normalizeTimeMs(raw: unknown): number | null {
     if (Number.isFinite(asNum) && asNum > 0) {
       return asNum > 1e11 ? asNum : asNum * 1000;
     }
-    const parsed = Date.parse(raw);
+    const parsed = Date.parse(raw.includes(' ') ? raw.replace(' ', 'T') : raw);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   }
   const n = Number(raw);
@@ -159,6 +159,8 @@ export class FutuBrowserWsClient {
   private attempt = 0;
   private connectSeq = 0;
   private connecting = false;
+  private pendingForceRefresh = false;
+  private tickCount = 0;
   private lastCumulativeVolume = new Map<string, number>();
   private lastTickerPushBySymbol = new Map<TrackedSymbol, number>();
   private tickerActive = false;
@@ -174,6 +176,10 @@ export class FutuBrowserWsClient {
 
   getState(): WsConnectionState {
     return this.state;
+  }
+
+  getTickCount(): number {
+    return this.tickCount;
   }
 
   start(): void {
@@ -196,6 +202,8 @@ export class FutuBrowserWsClient {
     this.active = false;
     this.connectSeq += 1;
     this.connecting = false;
+    this.pendingForceRefresh = false;
+    this.tickCount = 0;
     this.clearReconnect();
     this.lastCumulativeVolume.clear();
     this.lastTickerPushBySymbol.clear();
@@ -240,14 +248,17 @@ export class FutuBrowserWsClient {
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(forceRefresh = false): void {
     if (!this.active) return;
+    if (forceRefresh) this.pendingForceRefresh = true;
     this.clearReconnect();
     this.attempt += 1;
     const delayMs = Math.min(30_000, 1500 * Math.pow(1.8, Math.min(this.attempt - 1, 6)));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.active) void this.connectOnce();
+      const force = this.pendingForceRefresh;
+      this.pendingForceRefresh = false;
+      if (this.active) void this.connectOnce(force);
     }, delayMs);
   }
 
@@ -337,6 +348,7 @@ export class FutuBrowserWsClient {
         this.ws = null;
         this.lastTickerPushBySymbol.clear();
         this.tickerActive = false;
+        this.tickCount = 0;
         if (!this.active) return;
         this.setState('disconnected', 'WS 重连中...');
         this.scheduleReconnect();
@@ -381,6 +393,7 @@ export class FutuBrowserWsClient {
         statusLower === 'error' ||
         statusLower === 'failed';
       if (failed) {
+        this.pendingForceRefresh = true;
         this.setState('error', `WS 鉴权失败: ${errText || errCode || statusLower}`);
         try {
           ws.close();
@@ -391,6 +404,7 @@ export class FutuBrowserWsClient {
       }
       this.attempt = 0;
       this.tickerActive = false;
+      this.tickCount = 0;
       this.setState('connected', '富途云端 WS 实时');
       try {
         ws.send(
@@ -471,6 +485,7 @@ export class FutuBrowserWsClient {
           continue;
         }
         this.lastTickerPushBySymbol.set(sym, now);
+        this.tickCount += 1;
         if (!this.tickerActive) {
           this.tickerActive = true;
           this.setState('connected', '富途云端 WS 实时 (逐笔)');
@@ -514,6 +529,13 @@ export class FutuBrowserWsClient {
         this.lastCumulativeVolume.set(volKey, best.cumVol);
       }
 
+      this.tickCount += 1;
+      if (this.tickCount === 1) {
+        this.setState(
+          'connected',
+          this.tickerActive ? '富途云端 WS 实时 (逐笔)' : '富途云端 WS 实时 (已收流)',
+        );
+      }
       this.callbacks.onTick({
         symbol: sym,
         price: best.price,
