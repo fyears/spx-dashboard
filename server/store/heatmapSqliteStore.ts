@@ -3,11 +3,13 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { decodeHeatmapPayload, encodeHeatmapPayload } from '../../shared/heatmapCodec.ts';
 import type {
+  GammaRegime,
   HeatmapBucketRecord,
   HeatmapIntervalSec,
   HeatmapStatsResponse,
   HeatmapTicker,
   HeatmapTickerStat,
+  OpeningDealerGexRecord,
 } from '../../shared/types.ts';
 import type { HeatmapRangeQuery, HeatmapStore } from './heatmapTypes.ts';
 
@@ -73,7 +75,52 @@ export class SqliteHeatmapStore implements HeatmapStore {
 
       CREATE INDEX IF NOT EXISTS idx_hm_buckets_dte
         ON heatmap_buckets(ticker, interval_sec, dte_td, time_sec);
+
+      CREATE TABLE IF NOT EXISTS opening_dealer_gex (
+        ticker TEXT NOT NULL,
+        session_date TEXT NOT NULL,
+        snapshot_at TEXT,
+        snapshot_time_et TEXT,
+        total_gex_usd REAL,
+        spot_usd REAL,
+        gamma_flip_usd REAL,
+        king_strike_usd REAL,
+        call_wall_strike_usd REAL,
+        put_wall_strike_usd REAL,
+        regime TEXT NOT NULL DEFAULT 'UNKNOWN',
+        source TEXT NOT NULL DEFAULT 'yehangshe-1m',
+        close_snapshot_at TEXT,
+        close_snapshot_time_et TEXT,
+        close_total_gex_usd REAL,
+        close_spot_usd REAL,
+        close_regime TEXT,
+        close_source TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (ticker, session_date)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_opening_dealer_gex_lookup
+        ON opening_dealer_gex(ticker, session_date);
     `);
+    this.ensureOpeningGexCloseColumns();
+  }
+
+  private ensureOpeningGexCloseColumns(): void {
+    const cols = this.db.prepare('PRAGMA table_info(opening_dealer_gex)').all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    const missing: Array<[string, string]> = [
+      ['close_snapshot_at', 'TEXT'],
+      ['close_snapshot_time_et', 'TEXT'],
+      ['close_total_gex_usd', 'REAL'],
+      ['close_spot_usd', 'REAL'],
+      ['close_regime', 'TEXT'],
+      ['close_source', 'TEXT'],
+    ];
+    for (const [col, colType] of missing) {
+      if (!names.has(col)) {
+        this.db.exec(`ALTER TABLE opening_dealer_gex ADD COLUMN ${col} ${colType};`);
+      }
+    }
   }
 
   async upsertBuckets(buckets: readonly HeatmapBucketRecord[]): Promise<number> {
@@ -292,5 +339,207 @@ export class SqliteHeatmapStore implements HeatmapStore {
       backfillProgress,
       tickers: Array.from(byTicker.values()),
     };
+  }
+
+  async upsertOpeningDealerGex(records: readonly OpeningDealerGexRecord[]): Promise<number> {
+    if (records.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO opening_dealer_gex (
+        ticker, session_date, snapshot_at, snapshot_time_et, total_gex_usd,
+        spot_usd, gamma_flip_usd, king_strike_usd, call_wall_strike_usd,
+        put_wall_strike_usd, regime, source,
+        close_snapshot_at, close_snapshot_time_et, close_total_gex_usd,
+        close_spot_usd, close_regime, close_source, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(ticker, session_date) DO UPDATE SET
+        snapshot_at = COALESCE(excluded.snapshot_at, opening_dealer_gex.snapshot_at),
+        snapshot_time_et = COALESCE(excluded.snapshot_time_et, opening_dealer_gex.snapshot_time_et),
+        total_gex_usd = COALESCE(excluded.total_gex_usd, opening_dealer_gex.total_gex_usd),
+        spot_usd = COALESCE(excluded.spot_usd, opening_dealer_gex.spot_usd),
+        gamma_flip_usd = COALESCE(excluded.gamma_flip_usd, opening_dealer_gex.gamma_flip_usd),
+        king_strike_usd = COALESCE(excluded.king_strike_usd, opening_dealer_gex.king_strike_usd),
+        call_wall_strike_usd = COALESCE(excluded.call_wall_strike_usd, opening_dealer_gex.call_wall_strike_usd),
+        put_wall_strike_usd = COALESCE(excluded.put_wall_strike_usd, opening_dealer_gex.put_wall_strike_usd),
+        regime = CASE
+          WHEN excluded.total_gex_usd IS NOT NULL THEN excluded.regime
+          ELSE opening_dealer_gex.regime
+        END,
+        source = CASE
+          WHEN excluded.total_gex_usd IS NOT NULL THEN excluded.source
+          ELSE opening_dealer_gex.source
+        END,
+        close_snapshot_at = COALESCE(excluded.close_snapshot_at, opening_dealer_gex.close_snapshot_at),
+        close_snapshot_time_et = COALESCE(excluded.close_snapshot_time_et, opening_dealer_gex.close_snapshot_time_et),
+        close_total_gex_usd = COALESCE(excluded.close_total_gex_usd, opening_dealer_gex.close_total_gex_usd),
+        close_spot_usd = COALESCE(excluded.close_spot_usd, opening_dealer_gex.close_spot_usd),
+        close_regime = COALESCE(excluded.close_regime, opening_dealer_gex.close_regime),
+        close_source = COALESCE(excluded.close_source, opening_dealer_gex.close_source),
+        updated_at = excluded.updated_at
+    `);
+    const now = Date.now();
+    this.db.exec('BEGIN');
+    try {
+      for (const r of records) {
+        stmt.run(
+          r.ticker,
+          r.sessionDate,
+          r.snapshotAt,
+          r.snapshotTimeEt,
+          r.totalGexUsd,
+          r.spotUsd,
+          r.gammaFlipUsd,
+          r.kingStrikeUsd,
+          r.callWallStrikeUsd,
+          r.putWallStrikeUsd,
+          r.regime,
+          r.source,
+          r.closeSnapshotAt,
+          r.closeSnapshotTimeEt,
+          r.closeTotalGexUsd,
+          r.closeSpotUsd,
+          r.closeRegime,
+          r.closeSource,
+          now,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return records.length;
+  }
+
+  private mapOpeningGexRow(row: {
+    ticker: HeatmapTicker;
+    session_date: string;
+    snapshot_at: string | null;
+    snapshot_time_et: string | null;
+    total_gex_usd: number | null;
+    spot_usd: number | null;
+    gamma_flip_usd: number | null;
+    king_strike_usd: number | null;
+    call_wall_strike_usd: number | null;
+    put_wall_strike_usd: number | null;
+    regime: string;
+    source: string;
+    close_snapshot_at: string | null;
+    close_snapshot_time_et: string | null;
+    close_total_gex_usd: number | null;
+    close_spot_usd: number | null;
+    close_regime: string | null;
+    close_source: string | null;
+  }): OpeningDealerGexRecord {
+    const parseRegime = (val: string | null): GammaRegime =>
+      val === 'POS_GAMMA' || val === 'NEG_GAMMA' ? val : 'UNKNOWN';
+    return {
+      ticker: row.ticker,
+      sessionDate: row.session_date,
+      snapshotAt: row.snapshot_at,
+      snapshotTimeEt: row.snapshot_time_et,
+      totalGexUsd: row.total_gex_usd,
+      spotUsd: row.spot_usd,
+      gammaFlipUsd: row.gamma_flip_usd,
+      kingStrikeUsd: row.king_strike_usd,
+      callWallStrikeUsd: row.call_wall_strike_usd,
+      putWallStrikeUsd: row.put_wall_strike_usd,
+      regime: parseRegime(row.regime),
+      source: row.source,
+      closeSnapshotAt: row.close_snapshot_at,
+      closeSnapshotTimeEt: row.close_snapshot_time_et,
+      closeTotalGexUsd: row.close_total_gex_usd,
+      closeSpotUsd: row.close_spot_usd,
+      closeRegime: row.close_regime ? parseRegime(row.close_regime) : null,
+      closeSource: row.close_source,
+    };
+  }
+
+  async getOpeningDealerGex(
+    ticker: HeatmapTicker,
+    sessionDate: string,
+  ): Promise<OpeningDealerGexRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT ticker, session_date, snapshot_at, snapshot_time_et, total_gex_usd,
+                spot_usd, gamma_flip_usd, king_strike_usd, call_wall_strike_usd,
+                put_wall_strike_usd, regime, source,
+                close_snapshot_at, close_snapshot_time_et, close_total_gex_usd,
+                close_spot_usd, close_regime, close_source
+         FROM opening_dealer_gex
+         WHERE ticker = ? AND session_date = ?
+         LIMIT 1`,
+      )
+      .get(ticker, sessionDate) as
+      | {
+          ticker: HeatmapTicker;
+          session_date: string;
+          snapshot_at: string | null;
+          snapshot_time_et: string | null;
+          total_gex_usd: number | null;
+          spot_usd: number | null;
+          gamma_flip_usd: number | null;
+          king_strike_usd: number | null;
+          call_wall_strike_usd: number | null;
+          put_wall_strike_usd: number | null;
+          regime: string;
+          source: string;
+          close_snapshot_at: string | null;
+          close_snapshot_time_et: string | null;
+          close_total_gex_usd: number | null;
+          close_spot_usd: number | null;
+          close_regime: string | null;
+          close_source: string | null;
+        }
+      | undefined;
+    return row ? this.mapOpeningGexRow(row) : null;
+  }
+
+  async getOpeningDealerGexRange(
+    ticker: HeatmapTicker,
+    startDate?: string,
+    endDate?: string,
+  ): Promise<OpeningDealerGexRecord[]> {
+    const conds: string[] = ['ticker = ?'];
+    const params: unknown[] = [ticker];
+    if (startDate) {
+      conds.push('session_date >= ?');
+      params.push(startDate);
+    }
+    if (endDate) {
+      conds.push('session_date <= ?');
+      params.push(endDate);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT ticker, session_date, snapshot_at, snapshot_time_et, total_gex_usd,
+                spot_usd, gamma_flip_usd, king_strike_usd, call_wall_strike_usd,
+                put_wall_strike_usd, regime, source,
+                close_snapshot_at, close_snapshot_time_et, close_total_gex_usd,
+                close_spot_usd, close_regime, close_source
+         FROM opening_dealer_gex
+         WHERE ${conds.join(' AND ')}
+         ORDER BY session_date ASC`,
+      )
+      .all(...(params as string[])) as Array<{
+      ticker: HeatmapTicker;
+      session_date: string;
+      snapshot_at: string | null;
+      snapshot_time_et: string | null;
+      total_gex_usd: number | null;
+      spot_usd: number | null;
+      gamma_flip_usd: number | null;
+      king_strike_usd: number | null;
+      call_wall_strike_usd: number | null;
+      put_wall_strike_usd: number | null;
+      regime: string;
+      source: string;
+      close_snapshot_at: string | null;
+      close_snapshot_time_et: string | null;
+      close_total_gex_usd: number | null;
+      close_spot_usd: number | null;
+      close_regime: string | null;
+      close_source: string | null;
+    }>;
+    return rows.map((r) => this.mapOpeningGexRow(r));
   }
 }

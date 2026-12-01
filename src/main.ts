@@ -9,6 +9,7 @@ import type {
   HeatmapStatsResponse,
   HeatmapTicker,
   LevelsApiResponse,
+  OpeningDealerGexFetchResponse,
   StorageStatsResponse,
   TickEvent,
   TimeframeKey,
@@ -32,7 +33,7 @@ import { SmcSettingsPopover, loadSmcOptions, saveSmcOptions } from './smc/index.
 import type { SmcOptions } from './smc/index.ts';
 import { VrvpSettingsPopover, loadVrvpOptions, saveVrvpOptions } from './vrvp/index.ts';
 import type { VrvpOptions } from './vrvp/index.ts';
-import { HeatmapLivePoller } from './heatmapPoller.ts';
+import { HeatmapLivePoller, symbolToHeatmapTicker } from './heatmapPoller.ts';
 import type { HeatmapPollSelection, HeatmapPollerStatus } from './heatmapPoller.ts';
 import {
   formatLevelPrice,
@@ -187,6 +188,7 @@ const hmPollSpx = document.getElementById('hm-poll-spx') as HTMLInputElement;
 const hmPollSpy = document.getElementById('hm-poll-spy') as HTMLInputElement;
 const hmPollQqq = document.getElementById('hm-poll-qqq') as HTMLInputElement;
 const hmPollCreditEst = document.getElementById('hm-poll-credit-est')!;
+const hmFetchOpeningGexBtn = document.getElementById('hm-fetch-opening-gex-btn') as HTMLButtonElement;
 const hmPollNowBtn = document.getElementById('hm-poll-now-btn') as HTMLButtonElement;
 const hmPollStatusLine = document.getElementById('hm-poll-status-line')!;
 const hmDbTbody = document.getElementById('hm-db-tbody')!;
@@ -306,6 +308,9 @@ const hmPoller = new HeatmapLivePoller({
     if (!heatmapPopover.classList.contains('hidden')) {
       void fetchHeatmapStatsFn?.();
     }
+  },
+  onOpeningGexReceived: (record) => {
+    panel.ingestOpeningDealerGex(record);
   },
   onQuotaUpdate: (quota) => {
     renderHeatmapQuota(quota);
@@ -2227,6 +2232,82 @@ function initHeatmapControls(): void {
     selection: heatmapPollSel,
     activeSymbol,
     apiKey: yehangsheHeatmapApiKey,
+  });
+
+  hmFetchOpeningGexBtn.addEventListener('click', async () => {
+    if (!yehangsheHeatmapApiKey) {
+      heatmapPopover.classList.add('hidden');
+      yehangshePopover.classList.remove('hidden');
+      yehangsheHmKeyInput.focus();
+      return;
+    }
+    const ticker = symbolToHeatmapTicker(activeSymbol) ?? 'SPX';
+    const sessionDate = panel.getActiveReferenceDate() ?? etToday;
+    hmFetchOpeningGexBtn.disabled = true;
+    const origText = hmFetchOpeningGexBtn.textContent;
+    hmFetchOpeningGexBtn.textContent = '拉取中...';
+    try {
+      const res = await fetch('/api/heatmap/opening-gex/fetch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
+        },
+        body: JSON.stringify({ ticker, sessionDate, slot: 'open' }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<OpeningDealerGexFetchResponse> & {
+        error?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        hmPollStatusLine.textContent = `1m Dealer GEX 拉取失败: ${data.error ?? `HTTP ${res.status}`}`;
+        return;
+      }
+      if (data.record) {
+        panel.ingestOpeningDealerGex(data.record);
+      }
+      let totalCredits = data.creditsUsed ?? 0;
+
+      // If today and currently inside 15:59..16:02 ET window, also grab the closing 1m Dealer GEX
+      if (sessionDate === etToday) {
+        const etHm = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'America/New_York',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).format(new Date());
+        if (etHm >= '15:59' && etHm <= '16:02') {
+          const closeRes = await fetch('/api/heatmap/opening-gex/fetch', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
+            },
+            body: JSON.stringify({ ticker, sessionDate, slot: 'close' }),
+          });
+          const closeData = (await closeRes.json().catch(() => ({}))) as Partial<OpeningDealerGexFetchResponse>;
+          if (closeRes.ok && closeData.record) {
+            panel.ingestOpeningDealerGex(closeData.record);
+            totalCredits += closeData.creditsUsed ?? 0;
+          }
+        }
+      }
+
+      if (data.record && data.record.totalGexUsd !== null) {
+        const gexM = (data.record.totalGexUsd / 1e6).toFixed(2);
+        const tag = data.record.regime === 'POS_GAMMA' ? '+Gamma日' : data.record.regime === 'NEG_GAMMA' ? '-Gamma日' : '中性';
+        hmPollStatusLine.textContent = `${ticker} ${sessionDate} ${data.record.snapshotTimeEt ?? '09:31'} ET: ${tag} (${Number(gexM) >= 0 ? '+' : ''}${gexM}M) · ${data.status === 'already-have' ? '已缓存 0u' : `消耗 ${totalCredits}u`}`;
+      } else {
+        hmPollStatusLine.textContent = `${ticker} ${sessionDate} 1m Dealer GEX: ${data.message ?? data.status ?? '暂无数据'}`;
+      }
+      if (totalCredits > 0) {
+        void fetchHeatmapKeyQuota(true);
+      }
+    } catch (err) {
+      hmPollStatusLine.textContent = `1m Dealer GEX 异常: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      hmFetchOpeningGexBtn.disabled = false;
+      hmFetchOpeningGexBtn.textContent = origText;
+    }
   });
 
   hmPollNowBtn.addEventListener('click', () => {

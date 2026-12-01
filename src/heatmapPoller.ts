@@ -2,6 +2,8 @@ import type {
   HeatmapBucketRecord,
   HeatmapPollSnapshotResponse,
   HeatmapTicker,
+  OpeningDealerGexFetchResponse,
+  OpeningDealerGexRecord,
   TrackedSymbol,
   YehangsheQuotaInfo,
 } from '../shared/types.ts';
@@ -106,6 +108,8 @@ function getEtClockInfo(nowMs: number): {
   mins: number;
   secInMin: number;
   inSnapshotWindow: boolean;
+  inOpeningGexWindow: boolean;
+  inClosingGexWindow: boolean;
   expectedLatestBucketSec: number;
 } {
   const parts = etPartsFmt.formatToParts(new Date(nowMs));
@@ -120,6 +124,12 @@ function getEtClockInfo(nowMs: number): {
 
   // Snapshot 5m segments run from 09:30 (finishes 09:35:00) through 15:55 (finishes 16:00:00).
   const inSnapshotWindow = isTradingDay && mins >= 9 * 60 + 35 && mins <= 16 * 60 + 15;
+  // Opening 1m Dealer GEX is ready starting ~09:31:10 ET on trading days (fetched once per day).
+  const inOpeningGexWindow =
+    isTradingDay && (mins > 9 * 60 + 31 || (mins === 9 * 60 + 31 && s >= 10));
+  // Closing 1m Dealer GEX is captured ONLY in the final minute before close (15:59:10..16:02:59 ET).
+  const inClosingGexWindow =
+    isTradingDay && ((mins === 15 * 60 + 59 && s >= 10) || (mins >= 16 * 60 && mins <= 16 * 60 + 2));
   const nowSec = Math.floor(nowMs / 1000);
   const currentBoundary = Math.floor(nowSec / 300) * 300;
   // At 10:05:xx ET, newest closed 5m bucket starts at 10:00 (= currentBoundary - 300).
@@ -135,6 +145,8 @@ function getEtClockInfo(nowMs: number): {
     mins,
     secInMin: s,
     inSnapshotWindow,
+    inOpeningGexWindow,
+    inClosingGexWindow,
     expectedLatestBucketSec,
   };
 }
@@ -185,6 +197,8 @@ export class HeatmapLivePoller {
   private readonly lastBucketByTicker = new Map<HeatmapTicker, number>();
   private readonly etagByTicker = new Map<HeatmapTicker, string>();
   private readonly retryCountForTarget = new Map<string, number>();
+  private readonly gexSlotDoneKey = new Set<string>();
+  private readonly gexSlotRetryCount = new Map<string, number>();
   private readonly infoByTicker: Record<HeatmapTicker, string> = {
     SPX: '未启用',
     SPY: '未启用',
@@ -194,12 +208,14 @@ export class HeatmapLivePoller {
 
   private readonly callbacks: {
     onBucketsReceived: (ticker: HeatmapTicker, buckets: HeatmapBucketRecord[]) => void;
+    onOpeningGexReceived?: (record: OpeningDealerGexRecord) => void;
     onQuotaUpdate: (quota: YehangsheQuotaInfo) => void;
     onStatusChange: (status: HeatmapPollerStatus) => void;
   };
 
   constructor(callbacks: {
     onBucketsReceived: (ticker: HeatmapTicker, buckets: HeatmapBucketRecord[]) => void;
+    onOpeningGexReceived?: (record: OpeningDealerGexRecord) => void;
     onQuotaUpdate: (quota: YehangsheQuotaInfo) => void;
     onStatusChange: (status: HeatmapPollerStatus) => void;
   }) {
@@ -251,7 +267,7 @@ export class HeatmapLivePoller {
     return {
       active,
       selectedTickers: selected,
-      estimatedDailyCredits: selected.length * 78,
+      estimatedDailyCredits: selected.length * 80,
       stateLabel,
       sessionCreditsSpent: this.sessionCreditsSpent,
       perTickerInfo: { ...this.infoByTicker },
@@ -285,29 +301,119 @@ export class HeatmapLivePoller {
 
     if (!status.active) return;
 
-    const clk = getEtClockInfo(Date.now());
+    const nowMs = Date.now();
+    const clk = getEtClockInfo(nowMs);
+    if (immediate && (clk.inSnapshotWindow || clk.inOpeningGexWindow || clk.inClosingGexWindow)) {
+      void this.runCycle();
+      return;
+    }
+
     if (!clk.inSnapshotWindow) {
+      // Check if we need to fire at 09:31:15 ET for opening 1m Dealer GEX
+      if (clk.isTradingDay && clk.mins >= 9 * 60 + 25 && clk.mins < 9 * 60 + 35) {
+        const openPending = status.selectedTickers.some(
+          (t) => !this.gexSlotDoneKey.has(`${t}|${clk.dateStr}|open`),
+        );
+        if (clk.inOpeningGexWindow && openPending) {
+          this.timer = window.setTimeout(() => void this.runCycle(), 400);
+          return;
+        }
+        const curSecInHour = clk.mins * 60 + clk.secInMin;
+        const targetOpenSec = (9 * 60 + 31) * 60 + 15;
+        if (curSecInHour < targetOpenSec) {
+          this.timer = window.setTimeout(
+            () => void this.runCycle(),
+            Math.max(500, (targetOpenSec - curSecInHour) * 1000),
+          );
+          return;
+        }
+      }
       // Outside US regular session: zero network requests, re-check locally every 60s
       this.timer = window.setTimeout(() => this.restartSchedule(false), 60_000);
       return;
     }
 
-    if (immediate) {
-      void this.runCycle();
-      return;
-    }
-
-    const pending = status.selectedTickers.some(
+    const pending5m = status.selectedTickers.some(
       (t) => (this.lastBucketByTicker.get(t) ?? 0) < clk.expectedLatestBucketSec,
     );
-    if (pending) {
+    const openPending =
+      clk.inOpeningGexWindow &&
+      status.selectedTickers.some((t) => !this.gexSlotDoneKey.has(`${t}|${clk.dateStr}|open`));
+    const closePending =
+      clk.inClosingGexWindow &&
+      status.selectedTickers.some((t) => !this.gexSlotDoneKey.has(`${t}|${clk.dateStr}|close`));
+
+    let delay: number;
+    if (pending5m || openPending || closePending) {
       const minReadyMs = (clk.expectedLatestBucketSec + 302) * 1000;
-      const delay = Math.max(300, minReadyMs - Date.now());
-      this.timer = window.setTimeout(() => void this.runCycle(), delay);
+      delay = openPending || closePending ? 400 : Math.max(300, minReadyMs - nowMs);
     } else {
       const nextBoundaryReadyMs = (clk.expectedLatestBucketSec + 602) * 1000;
-      const delay = Math.max(2_000, nextBoundaryReadyMs - Date.now());
-      this.timer = window.setTimeout(() => void this.runCycle(), delay);
+      delay = Math.max(2_000, nextBoundaryReadyMs - nowMs);
+      // Also wake up right at 15:59:12 ET so closing 1m Dealer GEX is fetched in time
+      if (clk.mins >= 15 * 60 + 54 && clk.mins < 16 * 60) {
+        const curSecInDay = clk.mins * 60 + clk.secInMin;
+        const closeTriggerSec = (15 * 60 + 59) * 60 + 12;
+        if (curSecInDay < closeTriggerSec) {
+          delay = Math.min(delay, Math.max(500, (closeTriggerSec - curSecInDay) * 1000));
+        }
+      }
+    }
+    this.timer = window.setTimeout(() => void this.runCycle(), delay);
+  }
+
+  private async fetchOneDealerGexSlot(
+    ticker: HeatmapTicker,
+    sessionDate: string,
+    slot: 'open' | 'close',
+  ): Promise<number> {
+    const key = `${ticker}|${sessionDate}|${slot}`;
+    if (this.gexSlotDoneKey.has(key)) return 0;
+    const attempts = this.gexSlotRetryCount.get(key) ?? 0;
+    if (attempts >= 5) {
+      this.gexSlotDoneKey.add(key);
+      return 0;
+    }
+
+    try {
+      const res = await fetch('/api/heatmap/opening-gex/fetch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Yehangshe-Api-Key': this.apiKey,
+        },
+        body: JSON.stringify({ ticker, sessionDate, slot }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<OpeningDealerGexFetchResponse> & {
+        error?: string;
+      };
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 402 || res.status === 403 || res.status === 429) {
+          this.stoppedWithAuthErr = data.error ?? `HTTP ${res.status}`;
+          return 0;
+        }
+        this.gexSlotRetryCount.set(key, attempts + 1);
+        return 12;
+      }
+
+      if (typeof data.creditsUsed === 'number' && data.creditsUsed > 0) {
+        this.sessionCreditsSpent += data.creditsUsed;
+      }
+      if (data.record) {
+        this.callbacks.onOpeningGexReceived?.(data.record);
+      }
+
+      if (data.status === 'fetched' || data.status === 'already-have' || data.status === 'not-found') {
+        this.gexSlotDoneKey.add(key);
+        this.gexSlotRetryCount.delete(key);
+        return 0;
+      }
+
+      this.gexSlotRetryCount.set(key, attempts + 1);
+      return data.retryAfterSec ? Math.max(5, Math.min(20, data.retryAfterSec)) : 12;
+    } catch {
+      this.gexSlotRetryCount.set(key, attempts + 1);
+      return 12;
     }
   }
 
@@ -317,13 +423,45 @@ export class HeatmapLivePoller {
     if (!status.active) return;
 
     const clk = getEtClockInfo(Date.now());
-    if (!clk.inSnapshotWindow) {
+    if (!clk.inSnapshotWindow && !clk.inOpeningGexWindow && !clk.inClosingGexWindow) {
       this.restartSchedule(false);
       return;
     }
 
     const targetSec = clk.expectedLatestBucketSec;
     let maxBackoffSec = 0;
+
+    // 1. Opening (09:31 ET) & Closing (15:59 ET) 1-minute Dealer GEX — at most 2 points/day/ticker
+    for (const ticker of status.selectedTickers) {
+      if (this.stoppedWithAuthErr) break;
+      if (clk.inOpeningGexWindow && !this.gexSlotDoneKey.has(`${ticker}|${clk.dateStr}|open`)) {
+        const b = await this.fetchOneDealerGexSlot(ticker, clk.dateStr, 'open');
+        if (b > 0) maxBackoffSec = Math.max(maxBackoffSec, b);
+      }
+      if (
+        !this.stoppedWithAuthErr &&
+        clk.inClosingGexWindow &&
+        !this.gexSlotDoneKey.has(`${ticker}|${clk.dateStr}|close`)
+      ) {
+        const b = await this.fetchOneDealerGexSlot(ticker, clk.dateStr, 'close');
+        if (b > 0) maxBackoffSec = Math.max(maxBackoffSec, b);
+      }
+    }
+
+    if (this.stoppedWithAuthErr) {
+      this.emitStatus();
+      return;
+    }
+
+    if (!clk.inSnapshotWindow) {
+      this.emitStatus();
+      if (maxBackoffSec > 0) {
+        this.timer = window.setTimeout(() => void this.runCycle(), maxBackoffSec * 1000);
+      } else {
+        this.restartSchedule(false);
+      }
+      return;
+    }
 
     for (const ticker of status.selectedTickers) {
       const captured = this.lastBucketByTicker.get(ticker) ?? 0;

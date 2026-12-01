@@ -21,3 +21,29 @@ CREATE INDEX IF NOT EXISTS idx_hm_buckets_lookup
 
 CREATE INDEX IF NOT EXISTS idx_hm_buckets_dte
   ON heatmap_buckets(ticker, interval_sec, dte_td, time_sec);
+
+CREATE TABLE IF NOT EXISTS opening_dealer_gex (
+  ticker TEXT NOT NULL,
+  session_date TEXT NOT NULL,
+  snapshot_at TEXT,
+  snapshot_time_et TEXT,
+  total_gex_usd REAL,
+  spot_usd REAL,
+  gamma_flip_usd REAL,
+  king_strike_usd REAL,
+  call_wall_strike_usd REAL,
+  put_wall_strike_usd REAL,
+  regime TEXT NOT NULL DEFAULT 'UNKNOWN',
+  source TEXT NOT NULL DEFAULT 'yehangshe-1m',
+  close_snapshot_at TEXT,
+  close_snapshot_time_et TEXT,
+  close_total_gex_usd REAL,
+  close_spot_usd REAL,
+  close_regime TEXT,
+  close_source TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (ticker, session_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_opening_dealer_gex_lookup
+  ON opening_dealer_gex(ticker, session_date);

@@ -1,6 +1,8 @@
 import type {
   CandleBar,
+  GammaRegime,
   HeatmapTicker,
+  OpeningDealerGexRecord,
   TrackedSymbol,
   YehangsheQuotaInfo,
   YehangsheStreamTokenResponse,
@@ -31,6 +33,26 @@ const etPartsFmt = new Intl.DateTimeFormat('en-US', {
   second: '2-digit',
   hour12: false,
 });
+
+const etTimeFmt = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/New_York',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+export function formatEtTimeHms(ms: number): string {
+  const s = etTimeFmt.format(new Date(ms));
+  return s.startsWith('24:') ? `00:${s.slice(3)}` : s;
+}
+
+export function classifyGammaRegime(totalGexUsd: number | null | undefined): GammaRegime {
+  if (typeof totalGexUsd !== 'number' || !Number.isFinite(totalGexUsd) || totalGexUsd === 0) {
+    return 'UNKNOWN';
+  }
+  return totalGexUsd > 0 ? 'POS_GAMMA' : 'NEG_GAMMA';
+}
 
 export function isYehangsheSupportedSymbol(sym: TrackedSymbol): boolean {
   return sym === 'US..SPX' || sym === 'US.SPY' || sym === 'US.QQQ';
@@ -633,6 +655,276 @@ export class YehangsheRestClient {
       nonEmptyPages,
       creditsUsed: nonEmptyPages * 10,
       nextCursor: nextCursorOut,
+    };
+  }
+
+  /**
+   * Fetches latest 0DTE Dealer GEX live frame via GET /v1/derived/dealer-gex/{ticker}/live (1 credit).
+   */
+  async fetchDealerGexLive(
+    apiKey: string,
+    ticker: HeatmapTicker,
+  ): Promise<{
+    status: 'fetched' | 'unavailable' | 'not-found';
+    creditsUsed: number;
+    retryAfterSec?: number;
+    sessionDate?: string;
+    snapshotAt?: string;
+    snapshotTimeEt?: string;
+    totalGexUsd?: number;
+    spotUsd?: number | null;
+    gammaFlipUsd?: number | null;
+    kingStrikeUsd?: number | null;
+    callWallStrikeUsd?: number | null;
+    putWallStrikeUsd?: number | null;
+    regime?: GammaRegime;
+  }> {
+    const key = apiKey.trim();
+    if (!key) {
+      throw new YehangsheApiError('请先配置夜航社 API Key', 401, 'MISSING_API_KEY');
+    }
+
+    const url = new URL(`/v1/derived/dealer-gex/${encodeURIComponent(ticker)}/live`, API_BASE);
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    const text = await res.text();
+    let parsed: RawEnvelope<{
+      ticker?: string;
+      snapshot_at?: string;
+      session_date_et?: string | null;
+      spot_usd?: number | null;
+      summary?: {
+        total_gex_usd?: number | null;
+        king_strike_usd?: number | null;
+        gamma_flip_usd?: number | null;
+        call_wall_strike_usd?: number | null;
+        put_wall_strike_usd?: number | null;
+      };
+    }> = {};
+    try {
+      parsed = text ? (JSON.parse(text) as typeof parsed) : {};
+    } catch {
+      throw new YehangsheApiError(`HTTP ${res.status}: ${text.slice(0, 180)}`, res.status, `HTTP_${res.status}`);
+    }
+
+    if (res.status === 404) {
+      return { status: 'not-found', creditsUsed: 0 };
+    }
+
+    const errCode = parsed.error?.code ?? `HTTP_${res.status}`;
+    if (res.status === 503 || res.status === 202 || parsed._meta?.status === 'materializing') {
+      const retrySec =
+        parsed.error?.retry_after_seconds ??
+        parsed._meta?.retry_after_seconds ??
+        parsed.retry_after_seconds ??
+        5;
+      return {
+        status: 'unavailable',
+        creditsUsed: 0,
+        retryAfterSec: Math.max(2, Math.min(20, Number.isFinite(retrySec) ? Number(retrySec) : 5)),
+      };
+    }
+
+    if (!res.ok) {
+      const msg = parsed.error?.message ?? res.statusText ?? 'Yehangshe Dealer GEX Live error';
+      throw new YehangsheApiError(`[${res.status} ${errCode}] ${msg}`, res.status, errCode);
+    }
+
+    const d = parsed.data;
+    const snapshotAt = d?.snapshot_at ?? '';
+    const ms = Date.parse(snapshotAt);
+    const totalGex = d?.summary?.total_gex_usd;
+    if (!Number.isFinite(ms) || typeof totalGex !== 'number' || !Number.isFinite(totalGex)) {
+      return { status: 'unavailable', creditsUsed: 1, retryAfterSec: 10 };
+    }
+
+    const sessionDate = d?.session_date_et || formatEtDate(ms);
+    const snapshotTimeEt = formatEtTimeHms(ms);
+    return {
+      status: 'fetched',
+      creditsUsed: 1,
+      sessionDate,
+      snapshotAt,
+      snapshotTimeEt,
+      totalGexUsd: totalGex,
+      spotUsd: typeof d?.spot_usd === 'number' && Number.isFinite(d.spot_usd) ? d.spot_usd : null,
+      gammaFlipUsd:
+        typeof d?.summary?.gamma_flip_usd === 'number' && Number.isFinite(d.summary.gamma_flip_usd)
+          ? d.summary.gamma_flip_usd
+          : null,
+      kingStrikeUsd:
+        typeof d?.summary?.king_strike_usd === 'number' && Number.isFinite(d.summary.king_strike_usd)
+          ? d.summary.king_strike_usd
+          : null,
+      callWallStrikeUsd:
+        typeof d?.summary?.call_wall_strike_usd === 'number' &&
+        Number.isFinite(d.summary.call_wall_strike_usd)
+          ? d.summary.call_wall_strike_usd
+          : null,
+      putWallStrikeUsd:
+        typeof d?.summary?.put_wall_strike_usd === 'number' &&
+        Number.isFinite(d.summary.put_wall_strike_usd)
+          ? d.summary.put_wall_strike_usd
+          : null,
+      regime: classifyGammaRegime(totalGex),
+    };
+  }
+
+  /**
+   * Fetches page 1 ONLY of GET /v1/derived/dealer-gex/{ticker}/history-1m?session_date=YYYY-MM-DD (10 credits)
+   * and extracts the opening-minute 09:31 ET 0DTE Dealer GEX bucket (never paginates further).
+   */
+  async fetchOpeningDealerGex1m(
+    apiKey: string,
+    ticker: HeatmapTicker,
+    sessionDate: string,
+  ): Promise<{
+    status: 'fetched' | 'unavailable' | 'not-found';
+    record: OpeningDealerGexRecord | null;
+    creditsUsed: number;
+    retryAfterSec?: number;
+  }> {
+    const key = apiKey.trim();
+    if (!key) {
+      throw new YehangsheApiError('请先配置夜航社 API Key', 401, 'MISSING_API_KEY');
+    }
+
+    const url = new URL(`/v1/derived/dealer-gex/${encodeURIComponent(ticker)}/history-1m`, API_BASE);
+    url.searchParams.set('session_date', sessionDate);
+
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    const text = await res.text();
+    type Raw1mRow = {
+      minute_at?: string;
+      snapshot_at?: string;
+      session_date_et?: string | null;
+      spot_usd?: number | null;
+      summary?: {
+        total_gex_usd?: number | null;
+        king_strike_usd?: number | null;
+        gamma_flip_usd?: number | null;
+        call_wall_strike_usd?: number | null;
+        put_wall_strike_usd?: number | null;
+      };
+    };
+    let parsed: RawEnvelope<Raw1mRow[]> = {};
+    try {
+      parsed = text ? (JSON.parse(text) as typeof parsed) : {};
+    } catch {
+      throw new YehangsheApiError(`HTTP ${res.status}: ${text.slice(0, 180)}`, res.status, `HTTP_${res.status}`);
+    }
+
+    if (res.status === 404) {
+      return { status: 'not-found', record: null, creditsUsed: 0 };
+    }
+
+    const errCode = parsed.error?.code ?? `HTTP_${res.status}`;
+    if (res.status === 503 || res.status === 202 || parsed._meta?.status === 'materializing') {
+      const retrySec =
+        parsed.error?.retry_after_seconds ??
+        parsed._meta?.retry_after_seconds ??
+        parsed.retry_after_seconds ??
+        5;
+      return {
+        status: 'unavailable',
+        record: null,
+        creditsUsed: 0,
+        retryAfterSec: Math.max(2, Math.min(20, Number.isFinite(retrySec) ? Number(retrySec) : 5)),
+      };
+    }
+
+    if (!res.ok) {
+      const msg = parsed.error?.message ?? res.statusText ?? 'Yehangshe Dealer GEX 1m error';
+      throw new YehangsheApiError(`[${res.status} ${errCode}] ${msg}`, res.status, errCode);
+    }
+
+    const rows = Array.isArray(parsed.data) ? parsed.data : [];
+    const creditsUsed = rows.length > 0 ? 10 : 0;
+    if (rows.length === 0) {
+      return { status: 'not-found', record: null, creditsUsed: 0 };
+    }
+
+    const normalized = rows
+      .map((r) => {
+        const ts = r.minute_at ?? r.snapshot_at ?? '';
+        const ms = Date.parse(ts);
+        const total = r.summary?.total_gex_usd;
+        if (!Number.isFinite(ms) || typeof total !== 'number' || !Number.isFinite(total)) return null;
+        return {
+          row: r,
+          ts,
+          ms,
+          timeEt: formatEtTimeHms(ms),
+          total,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => a.ms - b.ms);
+
+    const exact0931 = normalized.find((x) => x.timeEt.startsWith('09:31'));
+    const fallbackEarly = normalized.find(
+      (x) => x.timeEt >= '09:32:00' && x.timeEt <= '09:45:59' && x.total !== 0,
+    );
+    const chosen = exact0931 ?? fallbackEarly;
+    if (!chosen) {
+      return { status: 'unavailable', record: null, creditsUsed, retryAfterSec: 15 };
+    }
+
+    const d = chosen.row;
+    const record: OpeningDealerGexRecord = {
+      ticker,
+      sessionDate: d.session_date_et || sessionDate,
+      snapshotAt: chosen.ts,
+      snapshotTimeEt: chosen.timeEt,
+      totalGexUsd: chosen.total,
+      spotUsd: typeof d.spot_usd === 'number' && Number.isFinite(d.spot_usd) ? d.spot_usd : null,
+      gammaFlipUsd:
+        typeof d.summary?.gamma_flip_usd === 'number' && Number.isFinite(d.summary.gamma_flip_usd)
+          ? d.summary.gamma_flip_usd
+          : null,
+      kingStrikeUsd:
+        typeof d.summary?.king_strike_usd === 'number' && Number.isFinite(d.summary.king_strike_usd)
+          ? d.summary.king_strike_usd
+          : null,
+      callWallStrikeUsd:
+        typeof d.summary?.call_wall_strike_usd === 'number' &&
+        Number.isFinite(d.summary.call_wall_strike_usd)
+          ? d.summary.call_wall_strike_usd
+          : null,
+      putWallStrikeUsd:
+        typeof d.summary?.put_wall_strike_usd === 'number' &&
+        Number.isFinite(d.summary.put_wall_strike_usd)
+          ? d.summary.put_wall_strike_usd
+          : null,
+      regime: classifyGammaRegime(chosen.total),
+      source: 'yehangshe-1m',
+      closeSnapshotAt: null,
+      closeSnapshotTimeEt: null,
+      closeTotalGexUsd: null,
+      closeSpotUsd: null,
+      closeRegime: null,
+      closeSource: null,
+    };
+
+    return {
+      status: 'fetched',
+      record,
+      creditsUsed,
     };
   }
 }

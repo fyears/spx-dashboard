@@ -4,6 +4,7 @@ import type {
   HeatmapIntervalSec,
   HeatmapStatsResponse,
   HeatmapTicker,
+  OpeningDealerGexRecord,
 } from '../../shared/types.ts';
 
 export const US_MARKET_HOLIDAYS = new Set<string>([
@@ -91,4 +92,11 @@ export interface HeatmapStore {
     minBucketsPerDay?: number,
   ): Promise<Set<string>>;
   getStats(backfillRunning: boolean, backfillProgress: string | null): Promise<HeatmapStatsResponse>;
+  upsertOpeningDealerGex(records: readonly OpeningDealerGexRecord[]): Promise<number>;
+  getOpeningDealerGex(ticker: HeatmapTicker, sessionDate: string): Promise<OpeningDealerGexRecord | null>;
+  getOpeningDealerGexRange(
+    ticker: HeatmapTicker,
+    startDate?: string,
+    endDate?: string,
+  ): Promise<OpeningDealerGexRecord[]>;
 }

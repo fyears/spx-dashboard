@@ -328,10 +328,11 @@
               <label class="tv-inline-check"><input type="checkbox" id="hm-poll-spx" /><span>SPX</span></label>
               <label class="tv-inline-check"><input type="checkbox" id="hm-poll-spy" /><span>SPY</span></label>
               <label class="tv-inline-check"><input type="checkbox" id="hm-poll-qqq" /><span>QQQ</span></label>
-              <button type="button" class="tv-btn-sm" id="hm-poll-now-btn" style="margin-left:auto;">立即探测一次</button>
+              <button type="button" class="tv-btn-sm" id="hm-fetch-opening-gex-btn" style="margin-left:auto;" title="拉取当前查看交易日（或今日）开盘 09:31 ET（及收盘前 15:59 ET）1m Dealer GEX，耗费夜航社 Credit（DB 已缓存则 0 消耗）">拉取 09:31 1m GEX</button>
+              <button type="button" class="tv-btn-sm" id="hm-poll-now-btn">立即探测一次</button>
             </div>
             <div class="hm-note-small">
-              机制：5m 采样点（如 10:00~10:04:59）取 10:04 终值，并于 10:05 ET 后发布。轮询器在 5m 收线 +2s 携带 <code>ETag</code> 探测；未就绪 <code>503</code> 与未更新 <code>304</code> 均 <strong>0 扣费</strong>，命中即停。单标的整天 78 桶 = <strong>78 credits/日</strong>（同时勾选 SPX+SPY+QQQ 约 <strong>234 credits/日</strong>）。
+              机制：5m 采样点（如 10:00~10:04:59）取 10:04 终值，并于 10:05 ET 后发布。轮询器在 5m 收线 +2s 携带 <code>ETag</code> 探测；未就绪 <code>503</code> 与未更新 <code>304</code> 均 <strong>0 扣费</strong>，命中即停。另在交易日 <code>09:31 ET</code> 与收盘前 <code>15:59 ET</code> 各拉 1 次 <strong>1m Dealer GEX</strong>（仅此 2 点/日，绝不拉全天）以判定 <code>+Gamma日 / -Gamma日</code> 并显示在图表左上角标题栏。单标的整天约 <strong>80 credits/日</strong>（同时勾选 SPX+SPY+QQQ 约 <strong>240 credits/日</strong>）。
             </div>
             <div class="hm-poll-status" id="hm-poll-status-line">轮询状态：未开启</div>
           </div>

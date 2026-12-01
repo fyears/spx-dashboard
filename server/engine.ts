@@ -24,6 +24,10 @@ import type {
   LevelsApiResponse,
   LiveFeedSummary,
   MarketPhase,
+  OpeningDealerGexFetchRequest,
+  OpeningDealerGexFetchResponse,
+  OpeningDealerGexListResponse,
+  OpeningDealerGexRecord,
   PollingConfig,
   QuoteData,
   SaveLevelsRequest,
@@ -72,6 +76,7 @@ import {
   YehangsheRestClient,
   coerceYehangsheSymbol,
   formatEtDate,
+  formatEtTimeHms,
   isYehangsheSupportedSymbol,
 } from './yehangsheRest.ts';
 
@@ -3003,5 +3008,198 @@ export class MarketEngine {
     } finally {
       this.heatmapBackfillRunning = false;
     }
+  }
+
+  async getOpeningDealerGexRange(
+    ticker: HeatmapTicker,
+    startDate?: string,
+    endDate?: string,
+  ): Promise<OpeningDealerGexListResponse> {
+    if (!this.heatmapStore) {
+      return { ticker, records: [] };
+    }
+    const records = await this.heatmapStore.getOpeningDealerGexRange(ticker, startDate, endDate);
+    return { ticker, records };
+  }
+
+  async fetchOpeningDealerGex(
+    apiKey: string,
+    req: OpeningDealerGexFetchRequest,
+  ): Promise<OpeningDealerGexFetchResponse> {
+    if (!this.heatmapStore) {
+      throw new Error('Heatmap store not initialized');
+    }
+    const slot = req.slot === 'close' ? 'close' : 'open';
+    const existing = await this.heatmapStore.getOpeningDealerGex(req.ticker, req.sessionDate);
+
+    if (!req.force) {
+      if (slot === 'open' && existing && existing.totalGexUsd !== null) {
+        return {
+          ok: true,
+          status: 'already-have',
+          ticker: req.ticker,
+          sessionDate: req.sessionDate,
+          record: existing,
+          creditsUsed: 0,
+        };
+      }
+      if (slot === 'close' && existing && existing.closeTotalGexUsd !== null) {
+        return {
+          ok: true,
+          status: 'already-have',
+          ticker: req.ticker,
+          sessionDate: req.sessionDate,
+          record: existing,
+          creditsUsed: 0,
+        };
+      }
+    }
+
+    if (slot === 'close') {
+      const liveRes = await this.yehangshe.fetchDealerGexLive(apiKey, req.ticker);
+      if (liveRes.status !== 'fetched' || !liveRes.snapshotTimeEt || !liveRes.snapshotAt || typeof liveRes.totalGexUsd !== 'number') {
+        return {
+          ok: true,
+          status: liveRes.status === 'not-found' ? 'not-found' : 'unavailable',
+          ticker: req.ticker,
+          sessionDate: req.sessionDate,
+          record: existing,
+          creditsUsed: liveRes.creditsUsed,
+          retryAfterSec: liveRes.retryAfterSec,
+        };
+      }
+
+      const nowMs = Date.now();
+      const todayEt = formatEtDate(nowMs);
+      const nowEtHms = formatEtTimeHms(nowMs);
+      const isTargetSession = liveRes.sessionDate === req.sessionDate;
+      const isNormalClose = liveRes.snapshotTimeEt >= '15:58:00';
+      const isHalfDayAfterClose =
+        req.sessionDate === todayEt && nowEtHms >= '16:00:00' && liveRes.snapshotTimeEt >= '12:58:00';
+
+      if (!isTargetSession || (!isNormalClose && !isHalfDayAfterClose)) {
+        return {
+          ok: true,
+          status: 'unavailable',
+          ticker: req.ticker,
+          sessionDate: req.sessionDate,
+          record: existing,
+          creditsUsed: liveRes.creditsUsed,
+          retryAfterSec: 15,
+          message: `尚未到达收盘前最后一分钟 (当前最新 ${liveRes.sessionDate ?? ''} ${liveRes.snapshotTimeEt} ET)`,
+        };
+      }
+
+      const closeRec: OpeningDealerGexRecord = {
+        ticker: req.ticker,
+        sessionDate: req.sessionDate,
+        snapshotAt: existing?.snapshotAt ?? null,
+        snapshotTimeEt: existing?.snapshotTimeEt ?? null,
+        totalGexUsd: existing?.totalGexUsd ?? null,
+        spotUsd: existing?.spotUsd ?? null,
+        gammaFlipUsd: existing?.gammaFlipUsd ?? null,
+        kingStrikeUsd: existing?.kingStrikeUsd ?? null,
+        callWallStrikeUsd: existing?.callWallStrikeUsd ?? null,
+        putWallStrikeUsd: existing?.putWallStrikeUsd ?? null,
+        regime: existing?.regime ?? 'UNKNOWN',
+        source: existing?.source ?? 'yehangshe-1m-live',
+        closeSnapshotAt: liveRes.snapshotAt,
+        closeSnapshotTimeEt: liveRes.snapshotTimeEt,
+        closeTotalGexUsd: liveRes.totalGexUsd,
+        closeSpotUsd: liveRes.spotUsd ?? null,
+        closeRegime: liveRes.regime ?? 'UNKNOWN',
+        closeSource: 'yehangshe-1m-live',
+      };
+      await this.heatmapStore.upsertOpeningDealerGex([closeRec]);
+      const merged = (await this.heatmapStore.getOpeningDealerGex(req.ticker, req.sessionDate)) ?? closeRec;
+      return {
+        ok: true,
+        status: 'fetched',
+        ticker: req.ticker,
+        sessionDate: req.sessionDate,
+        record: merged,
+        creditsUsed: liveRes.creditsUsed,
+      };
+    }
+
+    // slot === 'open': try /live (1 credit) only if within live 09:31:05..09:31:59 ET window; otherwise page 1 of /history-1m (10 credits)
+    const nowMs = Date.now();
+    const todayEt = formatEtDate(nowMs);
+    const nowEtHms = formatEtTimeHms(nowMs);
+    if (req.sessionDate === todayEt && nowEtHms >= '09:31:05' && nowEtHms < '09:32:00') {
+      const liveRes = await this.yehangshe.fetchDealerGexLive(apiKey, req.ticker);
+      if (
+        liveRes.status === 'fetched' &&
+        liveRes.sessionDate === req.sessionDate &&
+        liveRes.snapshotTimeEt?.startsWith('09:31') &&
+        liveRes.snapshotAt &&
+        typeof liveRes.totalGexUsd === 'number'
+      ) {
+        const openRec: OpeningDealerGexRecord = {
+          ticker: req.ticker,
+          sessionDate: req.sessionDate,
+          snapshotAt: liveRes.snapshotAt,
+          snapshotTimeEt: liveRes.snapshotTimeEt,
+          totalGexUsd: liveRes.totalGexUsd,
+          spotUsd: liveRes.spotUsd ?? null,
+          gammaFlipUsd: liveRes.gammaFlipUsd ?? null,
+          kingStrikeUsd: liveRes.kingStrikeUsd ?? null,
+          callWallStrikeUsd: liveRes.callWallStrikeUsd ?? null,
+          putWallStrikeUsd: liveRes.putWallStrikeUsd ?? null,
+          regime: liveRes.regime ?? 'UNKNOWN',
+          source: 'yehangshe-1m-live',
+          closeSnapshotAt: existing?.closeSnapshotAt ?? null,
+          closeSnapshotTimeEt: existing?.closeSnapshotTimeEt ?? null,
+          closeTotalGexUsd: existing?.closeTotalGexUsd ?? null,
+          closeSpotUsd: existing?.closeSpotUsd ?? null,
+          closeRegime: existing?.closeRegime ?? null,
+          closeSource: existing?.closeSource ?? null,
+        };
+        await this.heatmapStore.upsertOpeningDealerGex([openRec]);
+        const merged = (await this.heatmapStore.getOpeningDealerGex(req.ticker, req.sessionDate)) ?? openRec;
+        return {
+          ok: true,
+          status: 'fetched',
+          ticker: req.ticker,
+          sessionDate: req.sessionDate,
+          record: merged,
+          creditsUsed: liveRes.creditsUsed,
+        };
+      }
+      return {
+        ok: true,
+        status: 'unavailable',
+        ticker: req.ticker,
+        sessionDate: req.sessionDate,
+        record: existing,
+        creditsUsed: liveRes.creditsUsed,
+        retryAfterSec: liveRes.retryAfterSec ?? 10,
+        message: '等待 09:31 ET 开盘第一分钟数据归档',
+      };
+    }
+
+    const histRes = await this.yehangshe.fetchOpeningDealerGex1m(apiKey, req.ticker, req.sessionDate);
+    if (histRes.status !== 'fetched' || !histRes.record) {
+      return {
+        ok: true,
+        status: histRes.status,
+        ticker: req.ticker,
+        sessionDate: req.sessionDate,
+        record: existing,
+        creditsUsed: histRes.creditsUsed,
+        retryAfterSec: histRes.retryAfterSec,
+      };
+    }
+
+    await this.heatmapStore.upsertOpeningDealerGex([histRes.record]);
+    const merged = (await this.heatmapStore.getOpeningDealerGex(req.ticker, req.sessionDate)) ?? histRes.record;
+    return {
+      ok: true,
+      status: 'fetched',
+      ticker: req.ticker,
+      sessionDate: req.sessionDate,
+      record: merged,
+      creditsUsed: histRes.creditsUsed,
+    };
   }
 }

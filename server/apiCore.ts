@@ -8,6 +8,7 @@ import type {
   HeatmapIntervalSec,
   HeatmapPollSnapshotRequest,
   HeatmapTicker,
+  OpeningDealerGexFetchRequest,
   SaveLevelsRequest,
   VisitAction,
   WsIngestRequest,
@@ -454,6 +455,37 @@ async function routeApiRequest(
 
   if (method === 'GET' && pathname === '/api/heatmap/stats') {
     return jsonResponse(await engine.getHeatmapStats());
+  }
+
+  if (method === 'GET' && pathname === '/api/heatmap/opening-gex') {
+    const ticker = parseHeatmapTicker(url.searchParams.get('ticker'));
+    const from = url.searchParams.get('from') ?? undefined;
+    const to = url.searchParams.get('to') ?? undefined;
+    return jsonResponse(await engine.getOpeningDealerGexRange(ticker, from, to));
+  }
+
+  if (method === 'POST' && pathname === '/api/heatmap/opening-gex/fetch') {
+    const apiKey = getYehangsheApiKey(request);
+    if (!apiKey) {
+      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+    }
+    const body = (await request.json().catch(() => null)) as Partial<OpeningDealerGexFetchRequest> | null;
+    const sessionDate = typeof body?.sessionDate === 'string' ? body.sessionDate.trim() : '';
+    if (!body?.ticker || !/^\d{4}-\d{2}-\d{2}$/.test(sessionDate)) {
+      return jsonResponse({ ok: false, error: 'Invalid ticker or sessionDate (YYYY-MM-DD)' }, 400);
+    }
+    try {
+      const res = await engine.fetchOpeningDealerGex(apiKey, {
+        ticker: parseHeatmapTicker(body.ticker),
+        sessionDate,
+        slot: body.slot === 'close' ? 'close' : 'open',
+        force: Boolean(body.force),
+      });
+      return jsonResponse(res);
+    } catch (err) {
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, status);
+    }
   }
 
   if (method === 'GET' && pathname === '/api/heatmap/range') {

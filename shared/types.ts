@@ -376,6 +376,53 @@ export interface HeatmapPollSnapshotResponse {
   message?: string;
 }
 
+export type GammaRegime = 'POS_GAMMA' | 'NEG_GAMMA' | 'UNKNOWN';
+
+export interface OpeningDealerGexRecord {
+  ticker: HeatmapTicker;
+  sessionDate: string;
+  snapshotAt: string | null;
+  snapshotTimeEt: string | null;
+  totalGexUsd: number | null;
+  spotUsd: number | null;
+  gammaFlipUsd: number | null;
+  kingStrikeUsd: number | null;
+  callWallStrikeUsd: number | null;
+  putWallStrikeUsd: number | null;
+  regime: GammaRegime;
+  source: string;
+  closeSnapshotAt: string | null;
+  closeSnapshotTimeEt: string | null;
+  closeTotalGexUsd: number | null;
+  closeSpotUsd: number | null;
+  closeRegime: GammaRegime | null;
+  closeSource: string | null;
+}
+
+export interface OpeningDealerGexListResponse {
+  ticker: HeatmapTicker;
+  records: OpeningDealerGexRecord[];
+}
+
+export interface OpeningDealerGexFetchRequest {
+  ticker: HeatmapTicker;
+  sessionDate: string;
+  slot?: 'open' | 'close';
+  force?: boolean;
+}
+
+export interface OpeningDealerGexFetchResponse {
+  ok: boolean;
+  status: 'fetched' | 'already-have' | 'unavailable' | 'not-found';
+  ticker: HeatmapTicker;
+  sessionDate: string;
+  record: OpeningDealerGexRecord | null;
+  creditsUsed: number;
+  retryAfterSec?: number;
+  quota?: YehangsheQuotaInfo | null;
+  message?: string;
+}
+
 export interface HeatmapBackfillEstimateRequest {
   tickers: HeatmapTicker[];
   startDate: string;

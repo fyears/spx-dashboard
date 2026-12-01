@@ -34,6 +34,8 @@ import type {
   HistoryPageResponse,
   LiveFeedSummary,
   MarketPhase,
+  OpeningDealerGexListResponse,
+  OpeningDealerGexRecord,
   TickEvent,
   TimeframeKey,
   TrackedSymbol,
@@ -491,6 +493,7 @@ export class UnifiedSpxChartPanel {
 
   private readonly elLegTitle: HTMLElement;
   private readonly elLegPhase: HTMLElement;
+  private readonly elLegGamma: HTMLElement;
   private readonly elLegOhlc: HTMLElement;
   private readonly elLegSub: HTMLElement;
   private readonly elHistoryPill: HTMLElement;
@@ -541,6 +544,9 @@ export class UnifiedSpxChartPanel {
   private heatmapReqSeq = 0;
   private heatmapGapHandler: ((req: HeatmapViewportGapRequest) => void) | null = null;
   private heatmapGapTimer: number | null = null;
+  private openingGexByKey = new Map<string, OpeningDealerGexRecord>();
+  private openingGexLoadedTickers = new Set<HeatmapTicker>();
+  private openingGexInFlight = new Set<HeatmapTicker>();
 
   private smcOptions: SmcOptions = { ...DEFAULT_SMC_OPTIONS };
   private smcResult: SmcResult | null = null;
@@ -590,6 +596,7 @@ export class UnifiedSpxChartPanel {
           <div class="tv-legend-row">
             <span class="tv-leg-title" data-role="leg-title">SPX 500 · 5m</span>
             <span class="tv-leg-phase idle" data-role="leg-phase">--</span>
+            <span class="tv-leg-gamma hidden" data-role="leg-gamma"></span>
             <span class="tv-leg-ohlc" data-role="leg-ohlc"></span>
           </div>
           <div class="tv-legend-row sub" data-role="leg-sub">加载行情中...</div>
@@ -608,6 +615,7 @@ export class UnifiedSpxChartPanel {
 
     this.elLegTitle = this.q('leg-title');
     this.elLegPhase = this.q('leg-phase');
+    this.elLegGamma = this.q('leg-gamma');
     this.elLegOhlc = this.q('leg-ohlc');
     this.elLegSub = this.q('leg-sub');
     this.elHistoryPill = this.q('history-pill');
@@ -923,6 +931,11 @@ export class UnifiedSpxChartPanel {
       this.scheduleAuxAxisRender();
     });
     this.resizeObserver.observe(this.root);
+
+    const initHmTicker = symbolToHeatmapTicker(this.activeSymbol);
+    if (initHmTicker) {
+      void this.ensureOpeningDealerGexLoaded(initHmTicker);
+    }
   }
 
   private q(role: string): HTMLElement {
@@ -1245,6 +1258,10 @@ export class UnifiedSpxChartPanel {
     this.renderLegend();
     this.updateDocumentTitle();
     this.scheduleAuxAxisRender();
+    const hmTicker = symbolToHeatmapTicker(symbol);
+    if (hmTicker) {
+      void this.ensureOpeningDealerGexLoaded(hmTicker);
+    }
     if (isHigherTimeframe(this.timeframe)) {
       void this.loadDailyBarsForActiveSymbol();
     }
@@ -1749,8 +1766,54 @@ export class UnifiedSpxChartPanel {
 
   invalidateHeatmapCache(): void {
     this.heatmapCache.clear();
+    this.openingGexLoadedTickers.clear();
+    const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
+    if (hmTicker) {
+      void this.ensureOpeningDealerGexLoaded(hmTicker, true);
+    }
     if (this.heatmapOpts.enabled) {
       this.scheduleHeatmapRefresh(true);
+    }
+  }
+
+  getActiveReferenceDate(): string | null {
+    const activeCrosshairTime = !this.isDraggingChart ? this.crosshairTimeSec : null;
+    if (activeCrosshairTime !== null) {
+      return isHigherTimeframe(this.timeframe)
+        ? getEtCalendarDateKey(activeCrosshairTime)
+        : getTradingDayKey(activeCrosshairTime);
+    }
+    return this.activeVisibleDate ?? this.latestLive?.liveTradingDate ?? null;
+  }
+
+  ingestOpeningDealerGex(record: OpeningDealerGexRecord): void {
+    this.openingGexByKey.set(`${record.ticker}|${record.sessionDate}`, record);
+    this.renderLegend();
+  }
+
+  private async ensureOpeningDealerGexLoaded(
+    ticker: HeatmapTicker,
+    force = false,
+  ): Promise<void> {
+    if (!force && (this.openingGexLoadedTickers.has(ticker) || this.openingGexInFlight.has(ticker))) {
+      return;
+    }
+    this.openingGexInFlight.add(ticker);
+    try {
+      const res = await fetch(`/api/heatmap/opening-gex?ticker=${encodeURIComponent(ticker)}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as OpeningDealerGexListResponse;
+      for (const r of data.records ?? []) {
+        this.openingGexByKey.set(`${r.ticker}|${r.sessionDate}`, r);
+      }
+      this.openingGexLoadedTickers.add(ticker);
+      if (symbolToHeatmapTicker(this.activeSymbol) === ticker) {
+        this.renderLegend();
+      }
+    } catch (err) {
+      console.warn('[opening-gex:load]', err);
+    } finally {
+      this.openingGexInFlight.delete(ticker);
     }
   }
 
@@ -2870,6 +2933,81 @@ export class UnifiedSpxChartPanel {
       this.elLegPhase.className = p.cls;
     }
 
+    const activeCrosshairTime = !this.isDraggingChart ? this.crosshairTimeSec : null;
+    const refDate =
+      activeCrosshairTime !== null
+        ? isHigherTimeframe(this.timeframe)
+          ? getEtCalendarDateKey(activeCrosshairTime)
+          : getTradingDayKey(activeCrosshairTime)
+        : this.activeVisibleDate ?? live?.liveTradingDate ?? null;
+
+    const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
+    const openingGexRec = hmTicker && refDate ? this.openingGexByKey.get(`${hmTicker}|${refDate}`) : undefined;
+    if (openingGexRec && (openingGexRec.totalGexUsd !== null || openingGexRec.closeTotalGexUsd !== null)) {
+      const fmtGex = (v: number): string => {
+        const abs = Math.abs(v);
+        const s = v >= 0 ? '+' : '-';
+        if (abs >= 1e9) return `${s}$${(abs / 1e9).toFixed(2)}B`;
+        if (abs >= 1e6) return `${s}$${(abs / 1e6).toFixed(2)}M`;
+        if (abs >= 1e3) return `${s}$${(abs / 1e3).toFixed(0)}K`;
+        return `${s}$${abs.toFixed(0)}`;
+      };
+      const clsRegime =
+        openingGexRec.totalGexUsd !== null
+          ? openingGexRec.regime
+          : (openingGexRec.closeRegime ?? 'UNKNOWN');
+      const clsSuffix =
+        clsRegime === 'POS_GAMMA' ? 'pos' : clsRegime === 'NEG_GAMMA' ? 'neg' : 'neutral';
+      if (openingGexRec.totalGexUsd !== null) {
+        const regimeTxt =
+          openingGexRec.regime === 'POS_GAMMA'
+            ? '+Gamma日'
+            : openingGexRec.regime === 'NEG_GAMMA'
+              ? '-Gamma日'
+              : '中性Gamma';
+        const closePart =
+          openingGexRec.closeTotalGexUsd !== null
+            ? ` / 收${fmtGex(openingGexRec.closeTotalGexUsd)}`
+            : '';
+        this.elLegGamma.textContent = `${regimeTxt} · 09:31 ${fmtGex(openingGexRec.totalGexUsd)}${closePart}`;
+      } else {
+        const closeT = openingGexRec.closeSnapshotTimeEt?.slice(0, 5) ?? '15:59';
+        this.elLegGamma.textContent = `收盘${closeT} GEX ${fmtGex(openingGexRec.closeTotalGexUsd!)}`;
+      }
+      this.elLegGamma.className = `tv-leg-gamma ${clsSuffix}`;
+      const tipLines: string[] = [
+        `${openingGexRec.ticker} ${openingGexRec.sessionDate} (1m 0DTE Dealer GEX)`,
+      ];
+      if (openingGexRec.totalGexUsd !== null) {
+        const regimeCn =
+          openingGexRec.regime === 'POS_GAMMA'
+            ? '正Gamma日 (偏震荡/Reject)'
+            : openingGexRec.regime === 'NEG_GAMMA'
+              ? '负Gamma日 (偏趋势/Cross)'
+              : '中性';
+        tipLines.push(
+          `开盘 ${openingGexRec.snapshotTimeEt ?? '09:31'} ET: ${fmtGex(openingGexRec.totalGexUsd)} (${openingGexRec.totalGexUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })} USD) · ${regimeCn}`,
+        );
+        const lvls: string[] = [];
+        if (openingGexRec.spotUsd !== null) lvls.push(`Spot ${openingGexRec.spotUsd.toFixed(2)}`);
+        if (openingGexRec.gammaFlipUsd !== null) lvls.push(`Flip ${openingGexRec.gammaFlipUsd.toFixed(2)}`);
+        if (openingGexRec.kingStrikeUsd !== null) lvls.push(`King ${openingGexRec.kingStrikeUsd}`);
+        if (openingGexRec.callWallStrikeUsd !== null) lvls.push(`CW ${openingGexRec.callWallStrikeUsd}`);
+        if (openingGexRec.putWallStrikeUsd !== null) lvls.push(`PW ${openingGexRec.putWallStrikeUsd}`);
+        if (lvls.length > 0) tipLines.push(lvls.join(' · '));
+      }
+      if (openingGexRec.closeTotalGexUsd !== null) {
+        tipLines.push(
+          `收盘 ${openingGexRec.closeSnapshotTimeEt ?? '15:59'} ET: ${fmtGex(openingGexRec.closeTotalGexUsd)} (${openingGexRec.closeTotalGexUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })} USD)`,
+        );
+      }
+      this.elLegGamma.title = tipLines.join('\n');
+    } else {
+      this.elLegGamma.className = 'tv-leg-gamma hidden';
+      this.elLegGamma.textContent = '';
+      this.elLegGamma.title = '';
+    }
+
     const volMode = this.getEffectiveVolumeMode();
     const volLabel = this.getVolumeLabel(volMode);
     const bar = this.hoveredBar ?? this.displayBars[this.displayBars.length - 1] ?? null;
@@ -2934,23 +3072,17 @@ export class UnifiedSpxChartPanel {
       );
     }
 
-    const activeCrosshairTime = !this.isDraggingChart ? this.crosshairTimeSec : null;
-    const refDate =
-      activeCrosshairTime !== null
-        ? isHigherTimeframe(this.timeframe)
-          ? getEtCalendarDateKey(activeCrosshairTime)
-          : getTradingDayKey(activeCrosshairTime)
-        : this.activeVisibleDate ?? live.liveTradingDate;
-    const mapping = this.resolveMappingForDate(refDate);
+    const effRefDate = refDate ?? live.liveTradingDate;
+    const mapping = this.resolveMappingForDate(effRefDate);
     if (this.dataProvider === 'futu' && mapping.basis !== null) {
-      const dateTag = isHigherTimeframe(this.timeframe) ? refDate : refDate.slice(5);
+      const dateTag = isHigherTimeframe(this.timeframe) ? effRefDate : effRefDate.slice(5);
       parts.push(`基差 ${fmtSigned(mapping.basis)} (${dateTag})`);
     } else if (
       this.dataProvider === 'yehangshe' &&
       (this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US.SPY') &&
       mapping.ratio !== null
     ) {
-      const dateTag = isHigherTimeframe(this.timeframe) ? refDate : refDate.slice(5);
+      const dateTag = isHigherTimeframe(this.timeframe) ? effRefDate : effRefDate.slice(5);
       parts.push(`SPX/SPY ${mapping.ratio.toFixed(3)}x (${dateTag})`);
     }
     const barVwap = bar ? this.vwapByDisplayTime.get(bar.time) ?? null : null;
