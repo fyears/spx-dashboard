@@ -15,3 +15,11 @@ CREATE TABLE IF NOT EXISTS visit_hourly (
   last_ts INTEGER NOT NULL,
   PRIMARY KEY (hour_ts, ip, ua, country, action)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS auth_rate_limit (
+  key TEXT PRIMARY KEY,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  window_start_ms INTEGER NOT NULL,
+  locked_until_ms INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms INTEGER NOT NULL
+) WITHOUT ROWID;

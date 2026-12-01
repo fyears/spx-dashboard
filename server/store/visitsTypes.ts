@@ -19,7 +19,21 @@ export interface VisitStatsQuery {
   country?: string | null;
 }
 
-export interface VisitStore {
+export interface AuthRateLimitRecord {
+  key: string;
+  failCount: number;
+  windowStartMs: number;
+  lockedUntilMs: number;
+  updatedAtMs: number;
+}
+
+export interface AuthRateLimitStore {
+  getAuthRateLimit(key: string): Promise<AuthRateLimitRecord | null>;
+  upsertAuthRateLimit(record: AuthRateLimitRecord): Promise<void>;
+  deleteAuthRateLimit(key: string): Promise<void>;
+}
+
+export interface VisitStore extends AuthRateLimitStore {
   readonly backendName: string;
   readonly locationLabel: string;
   init(): Promise<void>;

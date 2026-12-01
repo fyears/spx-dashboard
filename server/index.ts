@@ -348,6 +348,7 @@ async function bootstrap(): Promise<void> {
         password: SITE_PASSWORD,
         failClosedIfUnset: false,
         fallbackIp,
+        rateLimitStore: visitStore,
         recordVisit: (request, action) =>
           recordVisitNonBlocking(visitStore, request, action, undefined, fallbackIp),
       });

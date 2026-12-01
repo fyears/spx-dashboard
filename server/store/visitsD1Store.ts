@@ -15,7 +15,12 @@ import {
   sanitizeUa,
   toHourTs,
 } from './visitsTypes.ts';
-import type { VisitRecordInput, VisitStatsQuery, VisitStore } from './visitsTypes.ts';
+import type {
+  AuthRateLimitRecord,
+  VisitRecordInput,
+  VisitStatsQuery,
+  VisitStore,
+} from './visitsTypes.ts';
 
 const CREATE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS visit_hourly (
   hour_ts INTEGER NOT NULL,
@@ -28,6 +33,28 @@ const CREATE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS visit_hourly (
   last_ts INTEGER NOT NULL,
   PRIMARY KEY (hour_ts, ip, ua, country, action)
 ) WITHOUT ROWID`;
+
+const CREATE_AUTH_RATE_LIMIT_SQL = `CREATE TABLE IF NOT EXISTS auth_rate_limit (
+  key TEXT PRIMARY KEY,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  window_start_ms INTEGER NOT NULL,
+  locked_until_ms INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms INTEGER NOT NULL
+) WITHOUT ROWID`;
+
+const SELECT_AUTH_RATE_LIMIT_SQL = `SELECT key, fail_count, window_start_ms, locked_until_ms, updated_at_ms
+FROM auth_rate_limit
+WHERE key = ?`;
+
+const UPSERT_AUTH_RATE_LIMIT_SQL = `INSERT INTO auth_rate_limit (key, fail_count, window_start_ms, locked_until_ms, updated_at_ms)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET
+  fail_count = excluded.fail_count,
+  window_start_ms = excluded.window_start_ms,
+  locked_until_ms = excluded.locked_until_ms,
+  updated_at_ms = excluded.updated_at_ms`;
+
+const DELETE_AUTH_RATE_LIMIT_SQL = `DELETE FROM auth_rate_limit WHERE key = ?`;
 
 const UPSERT_SQL = `INSERT INTO visit_hourly (hour_ts, ip, ua, country, action, cnt, first_ts, last_ts)
 VALUES (?, ?, ?, ?, ?, 1, ?, ?)
@@ -130,6 +157,7 @@ class BaseD1VisitStore implements VisitStore {
   async init(): Promise<void> {
     if (this.initialized) return;
     await this.exec.run(CREATE_TABLE_SQL);
+    await this.exec.run(CREATE_AUTH_RATE_LIMIT_SQL);
     this.initialized = true;
   }
 
@@ -354,6 +382,57 @@ class BaseD1VisitStore implements VisitStore {
       byAgent,
       byAction,
     };
+  }
+
+  private async runWithAutoInit<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('no such table')) {
+        this.initialized = false;
+        await this.init();
+        return await fn();
+      }
+      throw err;
+    }
+  }
+
+  async getAuthRateLimit(key: string): Promise<AuthRateLimitRecord | null> {
+    const rows = await this.runWithAutoInit(() =>
+      this.exec.queryAll<{
+        key: string;
+        fail_count: number;
+        window_start_ms: number;
+        locked_until_ms: number;
+        updated_at_ms: number;
+      }>(SELECT_AUTH_RATE_LIMIT_SQL, [key]),
+    );
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      key: String(row.key),
+      failCount: Number(row.fail_count),
+      windowStartMs: Number(row.window_start_ms),
+      lockedUntilMs: Number(row.locked_until_ms),
+      updatedAtMs: Number(row.updated_at_ms),
+    };
+  }
+
+  async upsertAuthRateLimit(record: AuthRateLimitRecord): Promise<void> {
+    await this.runWithAutoInit(() =>
+      this.exec.run(UPSERT_AUTH_RATE_LIMIT_SQL, [
+        record.key,
+        record.failCount,
+        record.windowStartMs,
+        record.lockedUntilMs,
+        record.updatedAtMs,
+      ]),
+    );
+  }
+
+  async deleteAuthRateLimit(key: string): Promise<void> {
+    await this.runWithAutoInit(() => this.exec.run(DELETE_AUTH_RATE_LIMIT_SQL, [key]));
   }
 }
 

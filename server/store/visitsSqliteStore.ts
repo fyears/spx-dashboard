@@ -17,7 +17,12 @@ import {
   sanitizeUa,
   toHourTs,
 } from './visitsTypes.ts';
-import type { VisitRecordInput, VisitStatsQuery, VisitStore } from './visitsTypes.ts';
+import type {
+  AuthRateLimitRecord,
+  VisitRecordInput,
+  VisitStatsQuery,
+  VisitStore,
+} from './visitsTypes.ts';
 
 export class SqliteVisitStore implements VisitStore {
   readonly backendName = 'node:sqlite (visits.db)';
@@ -48,6 +53,14 @@ export class SqliteVisitStore implements VisitStore {
         first_ts INTEGER NOT NULL,
         last_ts INTEGER NOT NULL,
         PRIMARY KEY (hour_ts, ip, ua, country, action)
+      ) WITHOUT ROWID;
+
+      CREATE TABLE IF NOT EXISTS auth_rate_limit (
+        key TEXT PRIMARY KEY,
+        fail_count INTEGER NOT NULL DEFAULT 0,
+        window_start_ms INTEGER NOT NULL,
+        locked_until_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL
       ) WITHOUT ROWID;
     `);
   }
@@ -291,5 +304,55 @@ export class SqliteVisitStore implements VisitStore {
       byAgent,
       byAction,
     };
+  }
+
+  async getAuthRateLimit(key: string): Promise<AuthRateLimitRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT key, fail_count, window_start_ms, locked_until_ms, updated_at_ms
+         FROM auth_rate_limit
+         WHERE key = ?`,
+      )
+      .get(key) as
+      | {
+          key: string;
+          fail_count: number;
+          window_start_ms: number;
+          locked_until_ms: number;
+          updated_at_ms: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      key: String(row.key),
+      failCount: Number(row.fail_count),
+      windowStartMs: Number(row.window_start_ms),
+      lockedUntilMs: Number(row.locked_until_ms),
+      updatedAtMs: Number(row.updated_at_ms),
+    };
+  }
+
+  async upsertAuthRateLimit(record: AuthRateLimitRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO auth_rate_limit (key, fail_count, window_start_ms, locked_until_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           fail_count = excluded.fail_count,
+           window_start_ms = excluded.window_start_ms,
+           locked_until_ms = excluded.locked_until_ms,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        record.key,
+        record.failCount,
+        record.windowStartMs,
+        record.lockedUntilMs,
+        record.updatedAtMs,
+      );
+  }
+
+  async deleteAuthRateLimit(key: string): Promise<void> {
+    this.db.prepare('DELETE FROM auth_rate_limit WHERE key = ?').run(key);
   }
 }

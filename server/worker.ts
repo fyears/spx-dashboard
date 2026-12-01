@@ -158,6 +158,7 @@ export default {
     const authRes = await handleSiteAuthGate(request, {
       password: env.SITE_PASSWORD,
       failClosedIfUnset: true,
+      rateLimitStore: visitStore,
       recordVisit: (req, action) => recordVisitNonBlocking(visitStore, req, action, waitUntil),
     });
     if (authRes) {

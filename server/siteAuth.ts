@@ -1,19 +1,17 @@
 import type { VisitAction } from '../shared/types.ts';
+import type { AuthRateLimitRecord, AuthRateLimitStore } from './store/visitsTypes.ts';
 import { extractRequestVisitorInfo } from './store/visitsTypes.ts';
 
 export const AUTH_COOKIE_NAME = 'spx_site_auth';
 export const SESSION_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
-const RATE_LIMIT_WINDOW_MS = 15 * 60_000; // 15 minutes
-const RATE_LIMIT_MAX_FAILURES = 10;
+const GLOBAL_RATE_LIMIT_KEY = '__global__';
+const IP_IDLE_RESET_MS = 24 * 60 * 60_000; // 24 hours idle resets IP failure streak
+const GLOBAL_WINDOW_MS = 10 * 60_000; // 10 minutes
+const GLOBAL_MAX_FAILURES = 30;
+const GLOBAL_LOCKOUT_MS = 10 * 60_000; // 10 minutes
+const DEFAULT_FAIL_DELAY_MS = 500;
 
 const encoder = new TextEncoder();
-
-interface RateLimitEntry {
-  count: number;
-  resetAtMs: number;
-}
-
-const failedAttemptsByIp = new Map<string, RateLimitEntry>();
 
 function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
@@ -123,32 +121,90 @@ function buildClearAuthCookie(secure: boolean): string {
   return `${AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
 }
 
-function pruneExpiredRateLimits(nowMs: number): void {
-  if (failedAttemptsByIp.size < 128) return;
-  for (const [ip, entry] of failedAttemptsByIp.entries()) {
-    if (entry.resetAtMs <= nowMs) {
-      failedAttemptsByIp.delete(ip);
+class MemoryAuthRateLimitStore implements AuthRateLimitStore {
+  private readonly records = new Map<string, AuthRateLimitRecord>();
+
+  private prune(nowMs: number): void {
+    if (this.records.size < 256) return;
+    for (const [k, rec] of this.records.entries()) {
+      if (rec.lockedUntilMs <= nowMs && nowMs - rec.updatedAtMs > IP_IDLE_RESET_MS) {
+        this.records.delete(k);
+      }
+    }
+  }
+
+  async getAuthRateLimit(key: string): Promise<AuthRateLimitRecord | null> {
+    return this.records.get(key) ?? null;
+  }
+
+  async upsertAuthRateLimit(record: AuthRateLimitRecord): Promise<void> {
+    this.prune(record.updatedAtMs);
+    this.records.set(record.key, record);
+  }
+
+  async deleteAuthRateLimit(key: string): Promise<void> {
+    this.records.delete(key);
+  }
+}
+
+const memoryRateLimitStore = new MemoryAuthRateLimitStore();
+
+function computeIpLockoutMs(failCount: number): number {
+  if (failCount <= 3) return 0;
+  if (failCount <= 5) return 60_000; // 1 minute
+  if (failCount <= 8) return 15 * 60_000; // 15 minutes
+  return 24 * 60 * 60_000; // 24 hours
+}
+
+function formatWaitMessage(prefix: string, retryAfterSec: number): string {
+  if (retryAfterSec >= 3600) {
+    return `${prefix}，请 ${Math.ceil(retryAfterSec / 3600)} 小时后再试`;
+  }
+  if (retryAfterSec >= 60) {
+    return `${prefix}，请 ${Math.ceil(retryAfterSec / 60)} 分钟后再试`;
+  }
+  return `${prefix}，请 ${Math.max(1, retryAfterSec)} 秒后再试`;
+}
+
+async function safeGetRateLimit(
+  store: AuthRateLimitStore | null | undefined,
+  key: string,
+): Promise<AuthRateLimitRecord | null> {
+  if (store) {
+    try {
+      return await store.getAuthRateLimit(key);
+    } catch {
+      // Fall back to in-memory store if persistent storage fails
+    }
+  }
+  return memoryRateLimitStore.getAuthRateLimit(key);
+}
+
+async function safeUpsertRateLimit(
+  store: AuthRateLimitStore | null | undefined,
+  record: AuthRateLimitRecord,
+): Promise<void> {
+  await memoryRateLimitStore.upsertAuthRateLimit(record);
+  if (store) {
+    try {
+      await store.upsertAuthRateLimit(record);
+    } catch {
+      // Never block auth response if persistent storage fails
     }
   }
 }
 
-function isRateLimited(ip: string, nowMs: number): boolean {
-  const entry = failedAttemptsByIp.get(ip);
-  if (!entry) return false;
-  if (entry.resetAtMs <= nowMs) {
-    failedAttemptsByIp.delete(ip);
-    return false;
-  }
-  return entry.count >= RATE_LIMIT_MAX_FAILURES;
-}
-
-function recordFailure(ip: string, nowMs: number): void {
-  pruneExpiredRateLimits(nowMs);
-  const entry = failedAttemptsByIp.get(ip);
-  if (!entry || entry.resetAtMs <= nowMs) {
-    failedAttemptsByIp.set(ip, { count: 1, resetAtMs: nowMs + RATE_LIMIT_WINDOW_MS });
-  } else {
-    entry.count += 1;
+async function safeDeleteRateLimit(
+  store: AuthRateLimitStore | null | undefined,
+  key: string,
+): Promise<void> {
+  await memoryRateLimitStore.deleteAuthRateLimit(key);
+  if (store) {
+    try {
+      await store.deleteAuthRateLimit(key);
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 }
 
@@ -312,6 +368,9 @@ export interface SiteAuthGateOptions {
   failClosedIfUnset: boolean;
   recordVisit?: (request: Request, action: VisitAction) => void;
   fallbackIp?: string;
+  rateLimitStore?: AuthRateLimitStore | null;
+  nowMs?: () => number;
+  failDelayMs?: number;
 }
 
 /**
@@ -346,12 +405,42 @@ export async function handleSiteAuthGate(
 
   if (method === 'POST' && pathname === '/api/auth/login') {
     opts.recordVisit?.(request, 'auth_password_attempt');
-    const nowMs = Date.now();
+    const nowMs = opts.nowMs ? opts.nowMs() : Date.now();
     const { ip } = extractRequestVisitorInfo(request, opts.fallbackIp);
+    const ipKey = `ip:${ip}`;
+    const store = opts.rateLimitStore;
 
-    if (isRateLimited(ip, nowMs)) {
+    const [globalRec, ipRec] = await Promise.all([
+      safeGetRateLimit(store, GLOBAL_RATE_LIMIT_KEY),
+      safeGetRateLimit(store, ipKey),
+    ]);
+
+    if (globalRec && globalRec.lockedUntilMs > nowMs) {
+      const retryAfterSec = Math.max(1, Math.ceil((globalRec.lockedUntilMs - nowMs) / 1000));
       opts.recordVisit?.(request, 'auth_password_fail');
-      return jsonNoStore({ ok: false, error: '尝试次数过多，请稍后再试' }, 429);
+      return jsonNoStore(
+        {
+          ok: false,
+          error: formatWaitMessage('触发全局防爆破保护', retryAfterSec),
+          retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(retryAfterSec) },
+      );
+    }
+
+    if (ipRec && ipRec.lockedUntilMs > nowMs) {
+      const retryAfterSec = Math.max(1, Math.ceil((ipRec.lockedUntilMs - nowMs) / 1000));
+      opts.recordVisit?.(request, 'auth_password_fail');
+      return jsonNoStore(
+        {
+          ok: false,
+          error: formatWaitMessage('密码错误次数过多', retryAfterSec),
+          retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(retryAfterSec) },
+      );
     }
 
     let submitted = '';
@@ -365,7 +454,7 @@ export async function handleSiteAuthGate(
     }
 
     if (submitted.length > 0 && (await verifyPassword(submitted, password))) {
-      failedAttemptsByIp.delete(ip);
+      await safeDeleteRateLimit(store, ipKey);
       opts.recordVisit?.(request, 'auth_password_success');
       const expSec = Math.floor(nowMs / 1000) + SESSION_TTL_SEC;
       const token = await signSessionToken(password, expSec);
@@ -376,9 +465,72 @@ export async function handleSiteAuthGate(
       );
     }
 
-    recordFailure(ip, nowMs);
+    const resetIpStreak =
+      !ipRec || (ipRec.lockedUntilMs <= nowMs && nowMs - ipRec.updatedAtMs > IP_IDLE_RESET_MS);
+    const nextIpCount = resetIpStreak ? 1 : ipRec.failCount + 1;
+    const ipLockMs = computeIpLockoutMs(nextIpCount);
+    const nextIpLockedUntilMs = ipLockMs > 0 ? nowMs + ipLockMs : 0;
+    const nextIpRec: AuthRateLimitRecord = {
+      key: ipKey,
+      failCount: nextIpCount,
+      windowStartMs: resetIpStreak ? nowMs : ipRec.windowStartMs,
+      lockedUntilMs: nextIpLockedUntilMs,
+      updatedAtMs: nowMs,
+    };
+
+    const resetGlobalWindow = !globalRec || nowMs - globalRec.windowStartMs >= GLOBAL_WINDOW_MS;
+    const nextGlobalCount = resetGlobalWindow ? 1 : globalRec.failCount + 1;
+    const nextGlobalLockedUntilMs =
+      nextGlobalCount >= GLOBAL_MAX_FAILURES
+        ? nowMs + GLOBAL_LOCKOUT_MS
+        : resetGlobalWindow
+          ? 0
+          : globalRec.lockedUntilMs;
+    const nextGlobalRec: AuthRateLimitRecord = {
+      key: GLOBAL_RATE_LIMIT_KEY,
+      failCount: nextGlobalCount,
+      windowStartMs: resetGlobalWindow ? nowMs : globalRec.windowStartMs,
+      lockedUntilMs: nextGlobalLockedUntilMs,
+      updatedAtMs: nowMs,
+    };
+
+    await Promise.all([
+      safeUpsertRateLimit(store, nextIpRec),
+      safeUpsertRateLimit(store, nextGlobalRec),
+    ]);
+
     opts.recordVisit?.(request, 'auth_password_fail');
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    const delayMs = opts.failDelayMs ?? DEFAULT_FAIL_DELAY_MS;
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+
+    if (nextGlobalLockedUntilMs > nowMs) {
+      const retryAfterSec = Math.max(1, Math.ceil((nextGlobalLockedUntilMs - nowMs) / 1000));
+      return jsonNoStore(
+        {
+          ok: false,
+          error: formatWaitMessage('触发全局防爆破保护', retryAfterSec),
+          retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(retryAfterSec) },
+      );
+    }
+
+    if (nextIpLockedUntilMs > nowMs) {
+      const retryAfterSec = Math.max(1, Math.ceil((nextIpLockedUntilMs - nowMs) / 1000));
+      return jsonNoStore(
+        {
+          ok: false,
+          error: formatWaitMessage('密码错误次数过多', retryAfterSec),
+          retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(retryAfterSec) },
+      );
+    }
+
     return jsonNoStore({ ok: false, error: '密码错误' }, 401);
   }
 
