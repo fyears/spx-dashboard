@@ -198,13 +198,36 @@ export class StockFeed {
       this.loadRecentBars(code, force),
     ]);
     const marked = markReal(bars);
+    const live = this.buildLive(code, quote, state, bars);
+    if (live.marketPhase !== 'CLOSED' && live.spyPrice !== null && live.spyPrice > 0) {
+      const liveMinSec = Math.floor((live.spxDataTimeMs || Date.now()) / 60_000) * 60;
+      if (marked.length > 0) {
+        const last = marked[marked.length - 1]!;
+        if (liveMinSec === last.time) {
+          last.close = live.spyPrice;
+          last.high = Math.max(last.high, live.spyPrice);
+          last.low = Math.min(last.low, live.spyPrice);
+        } else if (liveMinSec > last.time && liveMinSec - last.time <= 12 * 3600) {
+          marked.push({
+            time: liveMinSec,
+            open: live.spyPrice,
+            high: live.spyPrice,
+            low: live.spyPrice,
+            close: live.spyPrice,
+            volume: 0,
+            source: 'spx',
+            synthetic: false,
+          });
+        }
+      }
+    }
     return {
       activeSymbol: code,
       provider: 'futu',
       serverTimeMs: Date.now(),
       polling: { ...this.getPolling() },
       transport: this.getTransport(),
-      live: this.buildLive(code, quote, state, bars),
+      live,
       dailyMappings: {},
       bars: marked,
       lastBar: marked[marked.length - 1] ?? null,

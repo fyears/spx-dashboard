@@ -1,4 +1,5 @@
-import type { MarketPhase, TrackedSymbol, WsConnectionState } from '../shared/types.ts';
+import type { ChartSymbol, MarketPhase, TrackedSymbol, WsConnectionState } from '../shared/types.ts';
+import { isStockSymbol } from '../shared/types.ts';
 import { isUsRegularTradingHour } from '../shared/wsBarAggregator.ts';
 import { getStoredFutuOAuthData } from './apiAuth.ts';
 
@@ -18,7 +19,7 @@ const VALID_WS_SYMBOLS = new Set<TrackedSymbol>([
 ]);
 
 export interface FutuBrowserTick {
-  symbol: TrackedSymbol;
+  symbol: ChartSymbol;
   price: number;
   size: number;
   timeMs: number;
@@ -29,11 +30,7 @@ export interface FutuBrowserWsCallbacks {
   onTick: (tick: FutuBrowserTick) => void;
 }
 
-function isTrackedSymbol(sym: string): sym is TrackedSymbol {
-  return VALID_WS_SYMBOLS.has(sym as TrackedSymbol);
-}
-
-function isIndexSymbol(sym: TrackedSymbol): boolean {
+function isIndexSymbol(sym: ChartSymbol): boolean {
   return sym === 'US..SPX' || sym === 'US..NDX';
 }
 
@@ -165,12 +162,56 @@ export class FutuBrowserWsClient {
   private pendingForceRefresh = false;
   private tickCount = 0;
   private lastCumulativeVolume = new Map<string, number>();
-  private lastTickerPushBySymbol = new Map<TrackedSymbol, number>();
+  private lastTickerPushBySymbol = new Map<ChartSymbol, number>();
   private tickerActive = false;
   private marketPhase: MarketPhase = 'CLOSED';
+  private extraSymbol: ChartSymbol | null = null;
 
   constructor(callbacks: FutuBrowserWsCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  private isAcceptedSymbol(sym: string): sym is ChartSymbol {
+    return VALID_WS_SYMBOLS.has(sym as TrackedSymbol) || (this.extraSymbol !== null && sym === this.extraSymbol);
+  }
+
+  setExtraSymbol(sym: ChartSymbol | null): void {
+    const next = sym && isStockSymbol(sym) ? sym : null;
+    if (next === this.extraSymbol) return;
+    const prev = this.extraSymbol;
+    this.extraSymbol = next;
+    if (this.state === 'connected' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        if (prev) {
+          this.ws.send(
+            JSON.stringify({
+              id: `unsub-stock-${Date.now()}`,
+              action: 'unsubscribe',
+              quote: [prev],
+              ticker: [prev],
+            }),
+          );
+        }
+        if (next) {
+          this.ws.send(
+            JSON.stringify({
+              id: `sub-stock-quote-${Date.now()}`,
+              action: 'subscribe',
+              quote: [next],
+            }),
+          );
+          this.ws.send(
+            JSON.stringify({
+              id: `sub-stock-ticker-${Date.now()}`,
+              action: 'subscribe',
+              ticker: [next],
+            }),
+          );
+        }
+      } catch {
+        // ignore
+      }
+    }
   }
 
   setMarketPhase(phase: MarketPhase): void {
@@ -410,18 +451,24 @@ export class FutuBrowserWsClient {
       this.tickCount = 0;
       this.setState('connected', '富途云端 WS 实时');
       try {
+        const quoteSyms: ChartSymbol[] = this.extraSymbol
+          ? [...FUTU_WS_SYMBOLS, this.extraSymbol]
+          : FUTU_WS_SYMBOLS;
+        const tickerSyms: ChartSymbol[] = this.extraSymbol
+          ? [...FUTU_TICKER_SYMBOLS, this.extraSymbol]
+          : FUTU_TICKER_SYMBOLS;
         ws.send(
           JSON.stringify({
             id: `sub-quote-${Date.now()}`,
             action: 'subscribe',
-            quote: FUTU_WS_SYMBOLS,
+            quote: quoteSyms,
           }),
         );
         ws.send(
           JSON.stringify({
             id: `sub-ticker-${Date.now()}`,
             action: 'subscribe',
-            ticker: FUTU_TICKER_SYMBOLS,
+            ticker: tickerSyms,
           }),
         );
       } catch {
@@ -476,7 +523,7 @@ export class FutuBrowserWsClient {
         if (!rawItem || typeof rawItem !== 'object') continue;
         const item = rawItem as Record<string, unknown>;
         const sym = String(item.code ?? item.symbol ?? msg.symbol ?? payload.symbol ?? payload.code ?? '');
-        if (!isTrackedSymbol(sym)) continue;
+        if (!this.isAcceptedSymbol(sym)) continue;
         const price = Number(item.price ?? item.last_price);
         if (!Number.isFinite(price) || price <= 0) continue;
         const rawVol = Number(item.volume ?? item.size ?? 0);
@@ -507,7 +554,7 @@ export class FutuBrowserWsClient {
       const payload = ((msg.data && typeof msg.data === 'object' ? msg.data : msg) ??
         {}) as Record<string, unknown>;
       const sym = String(msg.symbol ?? payload.symbol ?? payload.code ?? '');
-      if (!isTrackedSymbol(sym)) return;
+      if (!this.isAcceptedSymbol(sym)) return;
       const pushTimeMs = normalizeTimeMs(msg.timestamp) ?? Date.now();
       const effectivePhase =
         this.marketPhase && this.marketPhase !== 'CLOSED'

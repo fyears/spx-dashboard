@@ -193,6 +193,8 @@ const yhsHmStatusLine = document.getElementById('yhs-hm-status-line')!;
 const heatmapPopover = document.getElementById('heatmap-popover')!;
 const vrvpPopover = document.getElementById('vrvp-popover')!;
 const smcPopover = document.getElementById('smc-popover')!;
+const stockPopover = document.getElementById('stock-popover')!;
+const stockPopoverClose = document.getElementById('stock-popover-close') as HTMLButtonElement;
 const heatmapPopoverClose = document.getElementById('heatmap-popover-close') as HTMLButtonElement;
 const hmOpenKeysBtn = document.getElementById('hm-open-keys-btn') as HTMLButtonElement;
 const hmStatsRefreshBtn = document.getElementById('hm-stats-refresh-btn') as HTMLButtonElement;
@@ -1246,7 +1248,7 @@ function initToolbarControls(): void {
   const providerButtons = Array.from(
     providerGroup.querySelectorAll<HTMLButtonElement>('.provider-btn'),
   );
-  const symButtons = Array.from(symGroup.querySelectorAll<HTMLButtonElement>('.sym-btn'));
+  const symButtons = Array.from(symGroup.querySelectorAll<HTMLButtonElement>('.sym-btn[data-sym]'));
 
   const syncVolSourceControl = () => {
     const isIdx = activeSymbol === 'US..SPX' || activeSymbol === 'US..NDX';
@@ -1335,6 +1337,8 @@ function initToolbarControls(): void {
 
   // ---- Arbitrary single-stock tickers (Futu quotes only; heatmap / ATM are opt-in) ----
   const stockDiv = document.getElementById('stock-div')!;
+  const stockPickerBtn = document.getElementById('stock-picker-btn') as HTMLButtonElement;
+  const stockPickerLabel = document.getElementById('stock-picker-label')!;
   const stockChipsEl = document.getElementById('stock-chips')!;
   const stockForm = document.getElementById('stock-form') as HTMLFormElement;
   const stockInput = document.getElementById('stock-input') as HTMLInputElement;
@@ -1370,7 +1374,13 @@ function initToolbarControls(): void {
   };
 
   const syncSymbolActiveState = (target: ChartSymbol) => {
-    for (const btn of symGroup.querySelectorAll<HTMLButtonElement>('.sym-btn')) {
+    for (const btn of symButtons) {
+      btn.classList.toggle('active', btn.dataset.sym === target);
+    }
+    const onStock = isStockSymbol(target);
+    stockPickerBtn.classList.toggle('active', onStock);
+    stockPickerLabel.textContent = onStock ? stockSymbolToTicker(target) : '+ 个股';
+    for (const btn of stockChipsEl.querySelectorAll<HTMLButtonElement>('.stock-chip')) {
       btn.classList.toggle('active', btn.dataset.sym === target);
     }
     for (const card of mobSymCards) {
@@ -1451,6 +1461,7 @@ function initToolbarControls(): void {
     }
     input.value = '';
     input.blur();
+    stockPopover.classList.add('hidden');
     mobileSymSheet.classList.add('hidden');
     const canonical: ChartSymbol = FAMILY_ALIASES[tk] ?? `US.${tk}`;
     if (activeProvider === 'yehangshe' && !isYehangsheChartSymbol(canonical)) {
@@ -1476,6 +1487,7 @@ function initToolbarControls(): void {
     if (sym && sym !== activeSymbol) {
       applySymbol(sym, true);
     }
+    stockPopover.classList.add('hidden');
     mobileSymSheet.classList.add('hidden');
   };
   stockChipsEl.addEventListener('click', onStockChipClick);
@@ -1494,8 +1506,8 @@ function initToolbarControls(): void {
     const isYhs = activeProvider === 'yehangshe';
     symFamilyDiv.classList.toggle('hidden', isYhs);
     stockDiv.classList.toggle('hidden', isYhs);
-    stockChipsEl.classList.toggle('hidden', isYhs);
-    stockForm.classList.toggle('hidden', isYhs);
+    stockPickerBtn.classList.toggle('hidden', isYhs);
+    if (isYhs) stockPopover.classList.add('hidden');
     mobStockSection.classList.toggle('hidden', isYhs);
     for (const btn of symButtons) {
       const sym = btn.dataset.sym as TrackedSymbol | undefined;
@@ -1529,6 +1541,7 @@ function initToolbarControls(): void {
       ? stockSymbolToTicker(target)
       : (SYMBOL_SHORT_LABELS[target] ?? target);
     panel.setActiveSymbol(target);
+    futuBrowserWsClient.setExtraSymbol(isStockSymbol(target) ? target : null);
     hmPoller.configure({ activeSymbol: target });
     syncVolSourceControl();
     try {
@@ -1641,6 +1654,7 @@ function initToolbarControls(): void {
     levelsPopover.classList.add('hidden');
     storagePopover.classList.add('hidden');
     heatmapPopover.classList.add('hidden');
+    stockPopover.classList.add('hidden');
     yehangshePopover.classList.toggle('hidden');
   });
   yehangshePopoverClose.addEventListener('click', () => {
@@ -1959,6 +1973,7 @@ function initToolbarControls(): void {
     heatmapPopover,
     vrvpPopover,
     smcPopover,
+    stockPopover,
     ...mobileSheets,
   ];
 
@@ -2088,6 +2103,26 @@ function initToolbarControls(): void {
     const wasHidden = smcPopover.classList.contains('hidden');
     closeAllPopovers();
     if (wasHidden) smcPopover.classList.remove('hidden');
+  });
+  stockPickerBtn.addEventListener('click', () => {
+    const wasHidden = stockPopover.classList.contains('hidden');
+    closeAllPopovers();
+    if (wasHidden) {
+      const rect = stockPickerBtn.getBoundingClientRect();
+      const leftPx = Math.max(8, Math.min(window.innerWidth - 272, Math.round(rect.left)));
+      stockPopover.style.left = `${leftPx}px`;
+      stockPopover.classList.remove('hidden');
+      stockInput.focus();
+    }
+  });
+  stockPopoverClose.addEventListener('click', () => {
+    stockPopover.classList.add('hidden');
+  });
+  document.addEventListener('pointerdown', (ev) => {
+    if (stockPopover.classList.contains('hidden')) return;
+    const t = ev.target as HTMLElement | null;
+    if (t && (stockPopover.contains(t) || stockPickerBtn.contains(t))) return;
+    stockPopover.classList.add('hidden');
   });
   hmOpenKeysBtn.addEventListener('click', () => {
     closeAllPopovers();

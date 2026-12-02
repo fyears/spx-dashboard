@@ -2126,6 +2126,51 @@ export class UnifiedSpxChartPanel {
       }
     }
 
+    // Build untruncated native-interval snapshot lookup for 5m / 1h GEX delta calculation
+    const rawByTime = new Map<number, { sessionDate: string; strikes: Map<number, number> }>();
+    for (const rec of rawRecords) {
+      let rawGrp = rawByTime.get(rec.timeSec);
+      if (!rawGrp) {
+        rawGrp = { sessionDate: rec.sessionDate, strikes: new Map<number, number>() };
+        rawByTime.set(rec.timeSec, rawGrp);
+      }
+      for (const c of rec.cells) {
+        rawGrp.strikes.set(c.strike, (rawGrp.strikes.get(c.strike) ?? 0) + c.gex);
+      }
+    }
+    const rawTimes = Array.from(rawByTime.keys()).sort((a, b) => a - b);
+
+    const findNearestRawSnapshot = (
+      targetSec: number,
+      maxToleranceSec: number,
+      refTimeSec: number,
+      sessionDate: string,
+    ): { sessionDate: string; strikes: Map<number, number> } | null => {
+      let lo = 0;
+      let hi = rawTimes.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (rawTimes[mid]! < targetSec) lo = mid + 1;
+        else hi = mid;
+      }
+      let bestTime: number | null = null;
+      let bestDist = Infinity;
+      for (const idx of [lo - 1, lo]) {
+        if (idx < 0 || idx >= rawTimes.length) continue;
+        const t = rawTimes[idx]!;
+        if (t >= refTimeSec) continue;
+        const dist = Math.abs(t - targetSec);
+        if (dist > maxToleranceSec) continue;
+        const entry = rawByTime.get(t);
+        if (!entry || entry.sessionDate !== sessionDate) continue;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestTime = t;
+        }
+      }
+      return bestTime !== null ? rawByTime.get(bestTime) ?? null : null;
+    };
+
     const isEsFuture = this.activeSymbol === 'US.ESmain';
     const topN = this.heatmapOpts.topPerSide;
     const signMode = this.heatmapOpts.sign;
@@ -2136,14 +2181,20 @@ export class UnifiedSpxChartPanel {
     for (const tSec of sortedTimes) {
       const grp = byTargetTime.get(tSec)!;
       const basisOffset = isEsFuture ? this.resolveMappingForDate(grp.sessionDate).basis ?? 0 : 0;
+      const snap5m = findNearestRawSnapshot(grp.latestRawTime - 300, 90, grp.latestRawTime, grp.sessionDate);
+      const snap1h = findNearestRawSnapshot(grp.latestRawTime - 3600, 300, grp.latestRawTime, grp.sessionDate);
 
-      const posList: Array<{ strike: number; gex: number }> = [];
-      const negList: Array<{ strike: number; gex: number }> = [];
+      const posList: Array<{ strike: number; gex: number; diff5m: number | null; diff1h: number | null }> = [];
+      const negList: Array<{ strike: number; gex: number; diff5m: number | null; diff1h: number | null }> = [];
       for (const [strike, gex] of grp.strikes.entries()) {
         if (gex === 0) continue;
+        const prev5m = snap5m?.strikes.get(strike);
+        const prev1h = snap1h?.strikes.get(strike);
+        const diff5m = prev5m !== undefined ? gex - prev5m : null;
+        const diff1h = prev1h !== undefined ? gex - prev1h : null;
         const mappedStrike = isEsFuture ? roundEsTick(strike + basisOffset) : strike;
-        if (gex > 0) posList.push({ strike: mappedStrike, gex });
-        else negList.push({ strike: mappedStrike, gex });
+        if (gex > 0) posList.push({ strike: mappedStrike, gex, diff5m, diff1h });
+        else negList.push({ strike: mappedStrike, gex, diff5m, diff1h });
       }
       posList.sort((a, b) => b.gex - a.gex);
       negList.sort((a, b) => a.gex - b.gex);
@@ -2455,12 +2506,17 @@ export class UnifiedSpxChartPanel {
    * into the active chart's 1m cache, Legend, and dual price axes with zero server round-trips.
    */
   applyLiveExternalTick(tick: {
-    symbol: TrackedSymbol;
+    symbol: ChartSymbol;
     price: number;
     size: number;
     timeMs: number;
   }): void {
-    if (isStockSymbol(this.activeSymbol)) return;
+    const activeIsStock = isStockSymbol(this.activeSymbol);
+    if (activeIsStock) {
+      if (tick.symbol !== this.activeSymbol) return;
+    } else if (isStockSymbol(tick.symbol)) {
+      return;
+    }
     if (!Number.isFinite(tick.price) || tick.price <= 0) return;
     this.lastExternalTickAtMs = Date.now();
 
@@ -2469,7 +2525,17 @@ export class UnifiedSpxChartPanel {
     const mapping = this.resolveMappingForDate(getTradingDayKey(minuteSec));
 
     if (this.latestLive) {
-      if (
+      if (activeIsStock) {
+        this.latestLive.spyPrice = tick.price;
+        this.latestLive.spxDataTimeMs = tick.timeMs;
+        if (this.latestLive.spyPrevClose && this.latestLive.spyPrevClose > 0) {
+          this.latestLive.spyChangeVal = +(tick.price - this.latestLive.spyPrevClose).toFixed(4);
+          this.latestLive.spyChangeRate = +(
+            (this.latestLive.spyChangeVal / this.latestLive.spyPrevClose) *
+            100
+          ).toFixed(4);
+        }
+      } else if (
         (tick.symbol === 'US..SPX' && this.latestLive.family === 'spx') ||
         (tick.symbol === 'US..NDX' && this.latestLive.family === 'ndx')
       ) {

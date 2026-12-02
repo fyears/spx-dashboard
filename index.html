@@ -36,19 +36,14 @@
               <button type="button" class="sym-btn" data-sym="US.NQmain">NQ</button>
               <button type="button" class="sym-btn" data-sym="US.QQQ">QQQ</button>
               <span class="sym-div" id="stock-div"></span>
-              <span class="stock-chips" id="stock-chips"></span>
-              <form class="stock-form" id="stock-form" autocomplete="off">
-                <input
-                  type="text"
-                  class="stock-input"
-                  id="stock-input"
-                  placeholder="+ 个股"
-                  maxlength="12"
-                  spellcheck="false"
-                  autocapitalize="characters"
-                  title="输入任意美股代码后回车（如 AAPL、NVDA、BRK.B）。行情正常拉取；热力图 / ATM 默认不加载，需手动开启"
-                />
-              </form>
+              <button
+                type="button"
+                class="sym-btn stock-picker-btn"
+                id="stock-picker-btn"
+                title="选择或输入任意美股个股（行情实时拉取；热力图 / ATM 默认不加载）"
+              >
+                <span id="stock-picker-label">+ 个股</span><span class="stock-picker-caret">▾</span>
+              </button>
             </div>
           </div>
 
@@ -398,6 +393,32 @@
 
       <!-- Floating Smart Money Concepts [LuxAlgo] Settings Popover -->
       <div class="tv-popover smc-popover hidden" id="smc-popover"></div>
+
+      <!-- Floating Single-Stock Picker Popover -->
+      <div class="tv-popover stock-popover hidden" id="stock-popover" role="dialog" aria-label="个股切换">
+        <div class="tv-pop-header">
+          <div class="tv-pop-title-row"><strong>个股切换</strong></div>
+          <div class="tv-pop-actions">
+            <button type="button" class="tv-close-btn" id="stock-popover-close">✕</button>
+          </div>
+        </div>
+        <div class="tv-pop-body stock-pop-body">
+          <form class="stock-form stock-form-pop" id="stock-form" autocomplete="off">
+            <input
+              type="text"
+              class="stock-input"
+              id="stock-input"
+              placeholder="输入美股代码，如 AAPL / MU"
+              maxlength="12"
+              spellcheck="false"
+              autocapitalize="characters"
+            />
+            <button type="submit" class="primary-btn">切换</button>
+          </form>
+          <div class="stock-chips" id="stock-chips"></div>
+          <div class="stock-pop-note">行情实时拉取 · Heatmap / ATM 默认不加载，需手动点击开启</div>
+        </div>
+      </div>
 
       <!-- Full-bleed K-line chart area -->
       <main class="tv-main" id="panel-main"></main>

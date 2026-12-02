@@ -15,6 +15,8 @@ import type {
 export interface RenderedHeatmapCell {
   strike: number;
   gex: number;
+  diff5m?: number | null;
+  diff1h?: number | null;
 }
 
 export interface RenderedHeatmapBucket {
@@ -74,6 +76,7 @@ interface WallCallout {
   y: number;
   label: string;
   positive: boolean;
+  absGex: number;
 }
 
 function lowerBound(arr: readonly number[], target: number): number {
@@ -113,6 +116,17 @@ function formatCompactGex(val: number): string {
   if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(0)}M`;
   if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(0)}K`;
   return `${sign}$${abs.toFixed(0)}`;
+}
+
+function formatCompactDelta(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return '--';
+  const abs = Math.abs(val);
+  if (abs < 1) return '0';
+  const sign = val > 0 ? '+' : '-';
+  if (abs >= 1e9) return `${sign}${(abs / 1e9).toFixed(1)}B`;
+  if (abs >= 1e6) return `${sign}${(abs / 1e6).toFixed(0)}M`;
+  if (abs >= 1e3) return `${sign}${(abs / 1e3).toFixed(0)}K`;
+  return `${sign}${abs.toFixed(0)}`;
 }
 
 function computeHybridIntensity(
@@ -486,11 +500,11 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
       const posTop = calloutBucket.cells
         .filter((c) => c.gex >= minThreshold)
         .sort((a, b) => b.gex - a.gex)
-        .slice(0, 2);
+        .slice(0, 3);
       const negTop = calloutBucket.cells
         .filter((c) => c.gex <= -minThreshold)
         .sort((a, b) => a.gex - b.gex)
-        .slice(0, 2);
+        .slice(0, 3);
 
       const candidates: WallCallout[] = [];
       for (const c of [...posTop, ...negTop]) {
@@ -498,17 +512,17 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
         if (y === null || !Number.isFinite(y)) continue;
         candidates.push({
           y,
-          label: `${c.strike} ${formatCompactGex(c.gex)}`,
+          label: `${c.strike} ${formatCompactGex(c.gex)} | 5m:${formatCompactDelta(c.diff5m)} 1h:${formatCompactDelta(c.diff1h)}`,
           positive: c.gex > 0,
+          absGex: Math.abs(c.gex),
         });
       }
-      candidates.sort((a, b) => a.y - b.y);
-      let lastY = -Infinity;
+      candidates.sort((a, b) => b.absGex - a.absGex);
       for (const item of candidates) {
-        if (item.y - lastY < 18) continue;
-        lastY = item.y;
+        if (nextCallouts.some((kept) => Math.abs(item.y - kept.y) < 17)) continue;
         nextCallouts.push(item);
       }
+      nextCallouts.sort((a, b) => a.y - b.y);
     }
 
     this.ribbons = nextRibbons;

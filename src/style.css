@@ -57,11 +57,11 @@ textarea {
   min-height: 38px;
   display: flex;
   align-items: center;
-  padding: 0 8px;
+  padding: 0 6px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
-  gap: 5px;
+  gap: 3px;
   z-index: 40;
   white-space: nowrap;
   overflow-x: auto;
@@ -82,7 +82,7 @@ textarea {
 .tv-bar-right {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 
@@ -175,14 +175,14 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 1px;
-  margin-left: 4px;
+  margin-left: 2px;
 }
 
 .sym-div {
   width: 1px;
   height: 12px;
   background: var(--border);
-  margin: 0 3px;
+  margin: 0 2px;
 }
 
 .sym-btn {
@@ -190,7 +190,7 @@ textarea {
   color: var(--muted);
   border: none;
   border-radius: 4px;
-  padding: 4px 6px;
+  padding: 3px 5px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -208,30 +208,86 @@ textarea {
   font-weight: 700;
 }
 
-/* Arbitrary single-stock tickers (left toolbar) */
-.stock-chips {
+/* Compact single-stock dropdown trigger + popover */
+.stock-picker-btn {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: 3px;
+  padding: 3px 6px;
+}
+
+.stock-picker-caret {
+  font-size: 10px;
+  opacity: 0.7;
+  line-height: 1;
+}
+
+.stock-popover {
+  top: 42px;
+  left: 260px;
+  right: auto;
+  width: 264px;
+  max-width: calc(100vw - 16px);
+}
+
+.stock-pop-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stock-form-pop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.stock-form-pop .stock-input {
+  flex: 1;
+  width: auto;
+  height: 28px;
+  background: #ffffff;
+  border-style: solid;
+}
+
+.stock-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.stock-chips:empty {
+  display: none;
 }
 
 .sym-btn.stock-chip {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
+  padding: 3px 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.sym-btn.stock-chip.active {
+  background: rgba(41, 98, 255, 0.1);
+  border-color: rgba(41, 98, 255, 0.35);
 }
 
 .sym-btn.stock-chip .stock-chip-x {
   font-size: 11px;
   line-height: 1;
-  opacity: 0;
-  padding: 0 1px;
+  opacity: 0.5;
+  padding: 0 2px;
   border-radius: 3px;
 }
 
 .sym-btn.stock-chip:hover .stock-chip-x,
 .sym-btn.stock-chip.active .stock-chip-x {
-  opacity: 0.55;
+  opacity: 0.75;
 }
 
 .sym-btn.stock-chip .stock-chip-x:hover {
@@ -240,17 +296,23 @@ textarea {
   color: #f23645;
 }
 
+.stock-pop-note {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
 .stock-form {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  margin: 0 0 0 2px;
+  margin: 0;
 }
 
 .stock-input {
   width: 78px;
-  height: 22px;
+  height: 24px;
   box-sizing: border-box;
-  padding: 0 6px;
+  padding: 0 7px;
   font-size: 12px;
   font-weight: 600;
   text-transform: uppercase;
@@ -300,7 +362,7 @@ textarea {
   width: 1px;
   height: 18px;
   background: var(--border);
-  margin: 0 3px;
+  margin: 0 1px;
 }
 
 .dot {
@@ -333,7 +395,7 @@ textarea {
   color: var(--text);
   border: none;
   border-radius: 4px;
-  padding: 4px 5.5px;
+  padding: 3px 5px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
