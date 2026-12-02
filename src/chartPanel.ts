@@ -588,6 +588,8 @@ export class UnifiedSpxChartPanel {
   private heatmapReqSeq = 0;
   private heatmapGapHandler: ((req: HeatmapViewportGapRequest) => void) | null = null;
   private heatmapGapTimer: number | null = null;
+  private heatmapCalloutDiffVisible = false;
+  private heatmapCalloutDiffTimer: number | null = null;
   private openingGexByKey = new Map<string, OpeningDealerGexRecord>();
   private openingGexLoadedTickers = new Set<HeatmapTicker>();
   private openingGexInFlight = new Set<HeatmapTicker>();
@@ -851,6 +853,7 @@ export class UnifiedSpxChartPanel {
       if (param.point && Number.isFinite(param.point.y)) {
         this.crosshairX = Number.isFinite(param.point.x) ? param.point.x : null;
         this.crosshairY = param.point.y;
+        this.revealHeatmapCalloutDiffTemporarily();
         if (this.isDraggingChart) {
           this.crosshairTimeSec = null;
           this.hoveredBar = null;
@@ -904,6 +907,7 @@ export class UnifiedSpxChartPanel {
       'pointerdown',
       (ev: PointerEvent) => {
         this.pendingSymbolView = null;
+        this.revealHeatmapCalloutDiffTemporarily();
         // On touch devices, finger press activates lightweight-charts' crosshair tracking mode.
         // Only suppress crosshair OHLC during desktop mouse panning.
         if (ev.pointerType !== 'touch') {
@@ -918,7 +922,14 @@ export class UnifiedSpxChartPanel {
       },
       { passive: true },
     );
-    chartEl.addEventListener('pointermove', () => this.scheduleAuxAxisRender(), { passive: true });
+    chartEl.addEventListener(
+      'pointermove',
+      () => {
+        this.revealHeatmapCalloutDiffTemporarily();
+        this.scheduleAuxAxisRender();
+      },
+      { passive: true },
+    );
     chartEl.addEventListener('pointerup', syncInteraction, { passive: true });
     this.pointerUpHandler = () => {
       if (!this.isDraggingChart) return;
@@ -1971,10 +1982,12 @@ export class UnifiedSpxChartPanel {
   }
 
   private clearHeatmapPrimitive(): void {
+    this.hideHeatmapCalloutDiff();
     this.renderedHeatmapBuckets = [];
     this.heatmapPrimitive.setData({
       visible: false,
       showCallouts: false,
+      showCalloutDiff: false,
       buckets: [],
       candleTimesSec: [],
       timeframeSec: 300,
@@ -2016,6 +2029,34 @@ export class UnifiedSpxChartPanel {
   private syncHeatmapHoverOnly(): void {
     if (!this.heatmapOpts.enabled || this.renderedHeatmapBuckets.length === 0) return;
     this.heatmapPrimitive.setHoveredBucket(this.getHoveredHeatmapBucketSec());
+  }
+
+  private hideHeatmapCalloutDiff(): void {
+    if (this.heatmapCalloutDiffTimer !== null) {
+      window.clearTimeout(this.heatmapCalloutDiffTimer);
+      this.heatmapCalloutDiffTimer = null;
+    }
+    if (this.heatmapCalloutDiffVisible) {
+      this.heatmapCalloutDiffVisible = false;
+      this.heatmapPrimitive.setShowCalloutDiff(false);
+    }
+  }
+
+  private revealHeatmapCalloutDiffTemporarily(): void {
+    if (!this.heatmapOpts.enabled || this.renderedHeatmapBuckets.length === 0) return;
+    if (this.heatmapCalloutDiffTimer !== null) {
+      window.clearTimeout(this.heatmapCalloutDiffTimer);
+    }
+    if (!this.heatmapCalloutDiffVisible) {
+      this.heatmapCalloutDiffVisible = true;
+      this.heatmapPrimitive.setShowCalloutDiff(true);
+    }
+    this.heatmapCalloutDiffTimer = window.setTimeout(() => {
+      this.heatmapCalloutDiffTimer = null;
+      if (!this.heatmapCalloutDiffVisible) return;
+      this.heatmapCalloutDiffVisible = false;
+      this.heatmapPrimitive.setShowCalloutDiff(false);
+    }, 5000);
   }
 
   private scheduleHeatmapRefresh(immediate = false): void {
@@ -2232,6 +2273,7 @@ export class UnifiedSpxChartPanel {
     this.heatmapPrimitive.setData({
       visible: true,
       showCallouts: true,
+      showCalloutDiff: this.heatmapCalloutDiffVisible,
       buckets: renderedBuckets,
       candleTimesSec: this.displayBars.map((b) => b.time),
       timeframeSec: tfSec,
@@ -4125,6 +4167,10 @@ export class UnifiedSpxChartPanel {
     if (this.liveTickFlushTimer !== null) {
       window.clearTimeout(this.liveTickFlushTimer);
       this.liveTickFlushTimer = null;
+    }
+    if (this.heatmapCalloutDiffTimer !== null) {
+      window.clearTimeout(this.heatmapCalloutDiffTimer);
+      this.heatmapCalloutDiffTimer = null;
     }
     window.removeEventListener('keydown', this.keyDownHandler);
     window.removeEventListener('pointerup', this.pointerUpHandler);
