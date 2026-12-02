@@ -539,6 +539,7 @@ export class UnifiedSpxChartPanel {
   private readonly elLegGamma: HTMLElement;
   private readonly elLegOhlc: HTMLElement;
   private readonly elLegSub: HTMLElement;
+  private readonly elLegChips: HTMLElement;
   private readonly elHistoryPill: HTMLElement;
   private readonly elResetBtn: HTMLButtonElement;
   private readonly elLatestBtn: HTMLButtonElement;
@@ -598,6 +599,7 @@ export class UnifiedSpxChartPanel {
   private straddleRangeRecheckNeeded = false;
   private straddleByDisplayTime = new Map<number, AtmStraddlePoint>();
   private straddleSessionStartByDate = new Map<string, number>();
+  private latestStraddlePoint: AtmStraddlePoint | null = null;
   private straddleGapHandler: ((req: StraddleViewportGapRequest) => void) | null = null;
   private straddleGapTimer: number | null = null;
 
@@ -653,6 +655,7 @@ export class UnifiedSpxChartPanel {
             <span class="tv-leg-ohlc" data-role="leg-ohlc"></span>
           </div>
           <div class="tv-legend-row sub" data-role="leg-sub">加载行情中...</div>
+          <div class="tv-legend-row chips" data-role="leg-chips"></div>
         </div>
         <div class="chart-canvas" data-role="chart"></div>
         <div class="history-pill hidden" data-role="history-pill">⏳ 加载更早历史...</div>
@@ -671,6 +674,7 @@ export class UnifiedSpxChartPanel {
     this.elLegGamma = this.q('leg-gamma');
     this.elLegOhlc = this.q('leg-ohlc');
     this.elLegSub = this.q('leg-sub');
+    this.elLegChips = this.q('leg-chips');
     this.elHistoryPill = this.q('history-pill');
     this.elResetBtn = this.q('reset-btn') as HTMLButtonElement;
     this.elLatestBtn = this.q('latest-btn') as HTMLButtonElement;
@@ -1377,6 +1381,7 @@ export class UnifiedSpxChartPanel {
     this.vwapSeries.setData([]);
     this.straddleByDisplayTime.clear();
     this.straddleSessionStartByDate.clear();
+    this.latestStraddlePoint = null;
     this.straddleSeries.setData([]);
     this.straddleSeries.applyOptions({ visible: false });
     this.chart.priceScale('left').applyOptions({ visible: false });
@@ -3127,6 +3132,7 @@ export class UnifiedSpxChartPanel {
   private rebuildStraddleSeries(): void {
     this.straddleByDisplayTime.clear();
     this.straddleSessionStartByDate.clear();
+    this.latestStraddlePoint = null;
     this.chart.priceScale('left').applyOptions({ visible: false });
     const ticker = symbolToStraddleTicker(this.activeSymbol);
     const higherTf = isHigherTimeframe(this.timeframe);
@@ -3174,6 +3180,7 @@ export class UnifiedSpxChartPanel {
         if (found) {
           matchedPoints[i] = found;
           this.straddleByDisplayTime.set(b.time, found);
+          this.latestStraddlePoint = found;
           const sessDate = getEtCalendarDateKey(b.time);
           if (!this.straddleSessionStartByDate.has(sessDate)) {
             this.straddleSessionStartByDate.set(sessDate, found.straddle);
@@ -3446,6 +3453,8 @@ export class UnifiedSpxChartPanel {
       this.elLegOhlc.innerHTML = '';
     }
 
+    this.renderLegendChips();
+
     if (!live) {
       this.elLegSub.textContent = `加载 ${symInfo.title} 行情中...`;
       return;
@@ -3503,6 +3512,13 @@ export class UnifiedSpxChartPanel {
       const vwapLabel = this.getVwapLabel(volMode);
       parts.push(`<span class="vwap-txt">${vwapLabel} ${fmtNum(barVwap)}</span>`);
     }
+
+    this.elLegSub.innerHTML = parts.join(' &nbsp;·&nbsp; ');
+  }
+
+  private renderLegendChips(): void {
+    const chipParts: string[] = [];
+
     if (this.heatmapOpts.enabled && !isHigherTimeframe(this.timeframe) && this.renderedHeatmapBuckets.length > 0) {
       const hSec = this.getHoveredHeatmapBucketSec();
       const b = hSec !== null ? this.renderedHeatmapBuckets.find((x) => x.timeSec === hSec) : undefined;
@@ -3526,24 +3542,27 @@ export class UnifiedSpxChartPanel {
         if (topPos) segs.push(`<span class="hm-leg-chip pos">+Wall ${topPos.strike} (${fmtG(topPos.gex)})</span>`);
         if (topNeg) segs.push(`<span class="hm-leg-chip neg">-Wall ${topNeg.strike} (${fmtG(topNeg.gex)})</span>`);
         if (segs.length > 0) {
-          parts.push(`<span class="hm-leg-chip title">GEX ${dteTxt}</span> ${segs.join(' ')}`);
+          chipParts.push(`<span class="hm-leg-chip title">GEX ${dteTxt}</span> ${segs.join(' ')}`);
         }
       }
     }
 
     if (this.straddleVisible && !isHigherTimeframe(this.timeframe)) {
-      const refBar = this.hoveredBar ?? this.displayBars[this.displayBars.length - 1] ?? null;
-      const stPt = refBar ? this.straddleByDisplayTime.get(refBar.time) : undefined;
+      const stPt = this.hoveredBar
+        ? this.straddleByDisplayTime.get(this.hoveredBar.time)
+        : (this.displayBars.length > 0
+            ? this.straddleByDisplayTime.get(this.displayBars[this.displayBars.length - 1]!.time)
+            : undefined) ?? this.latestStraddlePoint ?? undefined;
       if (stPt) {
         const startVal = this.straddleSessionStartByDate.get(stPt.sessionDate);
         const deltaTxt = startVal !== undefined ? `Δ ${fmtSigned(stPt.straddle - startVal)} · ` : '';
-        parts.push(
+        chipParts.push(
           `<span class="straddle-leg-chip">ATM Straddle $${stPt.straddle.toFixed(2)} (${deltaTxt}${stPt.strike} · C ${stPt.callPrice.toFixed(2)} + P ${stPt.putPrice.toFixed(2)})</span>`,
         );
       }
     }
 
-    this.elLegSub.innerHTML = parts.join(' &nbsp;·&nbsp; ');
+    this.elLegChips.innerHTML = chipParts.join(' ');
   }
 
   private recomputeDayLevelSegments(): void {
