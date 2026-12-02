@@ -588,8 +588,6 @@ export class UnifiedSpxChartPanel {
   private heatmapReqSeq = 0;
   private heatmapGapHandler: ((req: HeatmapViewportGapRequest) => void) | null = null;
   private heatmapGapTimer: number | null = null;
-  private heatmapCalloutDiffVisible = false;
-  private heatmapCalloutDiffTimer: number | null = null;
   private openingGexByKey = new Map<string, OpeningDealerGexRecord>();
   private openingGexLoadedTickers = new Set<HeatmapTicker>();
   private openingGexInFlight = new Set<HeatmapTicker>();
@@ -853,7 +851,6 @@ export class UnifiedSpxChartPanel {
       if (param.point && Number.isFinite(param.point.y)) {
         this.crosshairX = Number.isFinite(param.point.x) ? param.point.x : null;
         this.crosshairY = param.point.y;
-        this.revealHeatmapCalloutDiffTemporarily();
         if (this.isDraggingChart) {
           this.crosshairTimeSec = null;
           this.hoveredBar = null;
@@ -907,7 +904,6 @@ export class UnifiedSpxChartPanel {
       'pointerdown',
       (ev: PointerEvent) => {
         this.pendingSymbolView = null;
-        this.revealHeatmapCalloutDiffTemporarily();
         // On touch devices, finger press activates lightweight-charts' crosshair tracking mode.
         // Only suppress crosshair OHLC during desktop mouse panning.
         if (ev.pointerType !== 'touch') {
@@ -922,14 +918,7 @@ export class UnifiedSpxChartPanel {
       },
       { passive: true },
     );
-    chartEl.addEventListener(
-      'pointermove',
-      () => {
-        this.revealHeatmapCalloutDiffTemporarily();
-        this.scheduleAuxAxisRender();
-      },
-      { passive: true },
-    );
+    chartEl.addEventListener('pointermove', () => this.scheduleAuxAxisRender(), { passive: true });
     chartEl.addEventListener('pointerup', syncInteraction, { passive: true });
     this.pointerUpHandler = () => {
       if (!this.isDraggingChart) return;
@@ -1982,12 +1971,10 @@ export class UnifiedSpxChartPanel {
   }
 
   private clearHeatmapPrimitive(): void {
-    this.hideHeatmapCalloutDiff();
     this.renderedHeatmapBuckets = [];
     this.heatmapPrimitive.setData({
       visible: false,
       showCallouts: false,
-      showCalloutDiff: false,
       buckets: [],
       candleTimesSec: [],
       timeframeSec: 300,
@@ -2029,34 +2016,6 @@ export class UnifiedSpxChartPanel {
   private syncHeatmapHoverOnly(): void {
     if (!this.heatmapOpts.enabled || this.renderedHeatmapBuckets.length === 0) return;
     this.heatmapPrimitive.setHoveredBucket(this.getHoveredHeatmapBucketSec());
-  }
-
-  private hideHeatmapCalloutDiff(): void {
-    if (this.heatmapCalloutDiffTimer !== null) {
-      window.clearTimeout(this.heatmapCalloutDiffTimer);
-      this.heatmapCalloutDiffTimer = null;
-    }
-    if (this.heatmapCalloutDiffVisible) {
-      this.heatmapCalloutDiffVisible = false;
-      this.heatmapPrimitive.setShowCalloutDiff(false);
-    }
-  }
-
-  private revealHeatmapCalloutDiffTemporarily(): void {
-    if (!this.heatmapOpts.enabled || this.renderedHeatmapBuckets.length === 0) return;
-    if (this.heatmapCalloutDiffTimer !== null) {
-      window.clearTimeout(this.heatmapCalloutDiffTimer);
-    }
-    if (!this.heatmapCalloutDiffVisible) {
-      this.heatmapCalloutDiffVisible = true;
-      this.heatmapPrimitive.setShowCalloutDiff(true);
-    }
-    this.heatmapCalloutDiffTimer = window.setTimeout(() => {
-      this.heatmapCalloutDiffTimer = null;
-      if (!this.heatmapCalloutDiffVisible) return;
-      this.heatmapCalloutDiffVisible = false;
-      this.heatmapPrimitive.setShowCalloutDiff(false);
-    }, 5000);
   }
 
   private scheduleHeatmapRefresh(immediate = false): void {
@@ -2172,51 +2131,6 @@ export class UnifiedSpxChartPanel {
       }
     }
 
-    // Build untruncated native-interval snapshot lookup for 5m / 1h GEX delta calculation
-    const rawByTime = new Map<number, { sessionDate: string; strikes: Map<number, number> }>();
-    for (const rec of rawRecords) {
-      let rawGrp = rawByTime.get(rec.timeSec);
-      if (!rawGrp) {
-        rawGrp = { sessionDate: rec.sessionDate, strikes: new Map<number, number>() };
-        rawByTime.set(rec.timeSec, rawGrp);
-      }
-      for (const c of rec.cells) {
-        rawGrp.strikes.set(c.strike, (rawGrp.strikes.get(c.strike) ?? 0) + c.gex);
-      }
-    }
-    const rawTimes = Array.from(rawByTime.keys()).sort((a, b) => a - b);
-
-    const findNearestRawSnapshot = (
-      targetSec: number,
-      maxToleranceSec: number,
-      refTimeSec: number,
-      sessionDate: string,
-    ): { sessionDate: string; strikes: Map<number, number> } | null => {
-      let lo = 0;
-      let hi = rawTimes.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (rawTimes[mid]! < targetSec) lo = mid + 1;
-        else hi = mid;
-      }
-      let bestTime: number | null = null;
-      let bestDist = Infinity;
-      for (const idx of [lo - 1, lo]) {
-        if (idx < 0 || idx >= rawTimes.length) continue;
-        const t = rawTimes[idx]!;
-        if (t >= refTimeSec) continue;
-        const dist = Math.abs(t - targetSec);
-        if (dist > maxToleranceSec) continue;
-        const entry = rawByTime.get(t);
-        if (!entry || entry.sessionDate !== sessionDate) continue;
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestTime = t;
-        }
-      }
-      return bestTime !== null ? rawByTime.get(bestTime) ?? null : null;
-    };
-
     const isEsFuture = this.activeSymbol === 'US.ESmain';
     const topN = this.heatmapOpts.topPerSide;
     const signMode = this.heatmapOpts.sign;
@@ -2227,20 +2141,14 @@ export class UnifiedSpxChartPanel {
     for (const tSec of sortedTimes) {
       const grp = byTargetTime.get(tSec)!;
       const basisOffset = isEsFuture ? this.resolveMappingForDate(grp.sessionDate).basis ?? 0 : 0;
-      const snap5m = findNearestRawSnapshot(grp.latestRawTime - 300, 90, grp.latestRawTime, grp.sessionDate);
-      const snap1h = findNearestRawSnapshot(grp.latestRawTime - 3600, 300, grp.latestRawTime, grp.sessionDate);
 
-      const posList: Array<{ strike: number; gex: number; diff5m: number | null; diff1h: number | null }> = [];
-      const negList: Array<{ strike: number; gex: number; diff5m: number | null; diff1h: number | null }> = [];
+      const posList: Array<{ strike: number; gex: number }> = [];
+      const negList: Array<{ strike: number; gex: number }> = [];
       for (const [strike, gex] of grp.strikes.entries()) {
         if (gex === 0) continue;
-        const prev5m = snap5m?.strikes.get(strike);
-        const prev1h = snap1h?.strikes.get(strike);
-        const diff5m = prev5m !== undefined ? gex - prev5m : null;
-        const diff1h = prev1h !== undefined ? gex - prev1h : null;
         const mappedStrike = isEsFuture ? roundEsTick(strike + basisOffset) : strike;
-        if (gex > 0) posList.push({ strike: mappedStrike, gex, diff5m, diff1h });
-        else negList.push({ strike: mappedStrike, gex, diff5m, diff1h });
+        if (gex > 0) posList.push({ strike: mappedStrike, gex });
+        else negList.push({ strike: mappedStrike, gex });
       }
       posList.sort((a, b) => b.gex - a.gex);
       negList.sort((a, b) => a.gex - b.gex);
@@ -2273,7 +2181,6 @@ export class UnifiedSpxChartPanel {
     this.heatmapPrimitive.setData({
       visible: true,
       showCallouts: true,
-      showCalloutDiff: this.heatmapCalloutDiffVisible,
       buckets: renderedBuckets,
       candleTimesSec: this.displayBars.map((b) => b.time),
       timeframeSec: tfSec,
@@ -4167,10 +4074,6 @@ export class UnifiedSpxChartPanel {
     if (this.liveTickFlushTimer !== null) {
       window.clearTimeout(this.liveTickFlushTimer);
       this.liveTickFlushTimer = null;
-    }
-    if (this.heatmapCalloutDiffTimer !== null) {
-      window.clearTimeout(this.heatmapCalloutDiffTimer);
-      this.heatmapCalloutDiffTimer = null;
     }
     window.removeEventListener('keydown', this.keyDownHandler);
     window.removeEventListener('pointerup', this.pointerUpHandler);

@@ -15,8 +15,6 @@ import type {
 export interface RenderedHeatmapCell {
   strike: number;
   gex: number;
-  diff5m?: number | null;
-  diff1h?: number | null;
 }
 
 export interface RenderedHeatmapBucket {
@@ -29,7 +27,6 @@ export interface RenderedHeatmapBucket {
 export interface HeatmapRenderConfig {
   visible?: boolean;
   showCallouts?: boolean;
-  showCalloutDiff?: boolean;
   buckets: RenderedHeatmapBucket[];
   candleTimesSec: number[];
   timeframeSec: number;
@@ -119,17 +116,6 @@ function formatCompactGex(val: number): string {
   return `${sign}$${abs.toFixed(0)}`;
 }
 
-function formatCompactDelta(val: number | null | undefined): string {
-  if (val == null || !Number.isFinite(val)) return '--';
-  const abs = Math.abs(val);
-  if (abs < 1) return '0';
-  const sign = val > 0 ? '+' : '-';
-  if (abs >= 1e9) return `${sign}${(abs / 1e9).toFixed(1)}B`;
-  if (abs >= 1e6) return `${sign}${(abs / 1e6).toFixed(0)}M`;
-  if (abs >= 1e3) return `${sign}${(abs / 1e3).toFixed(0)}K`;
-  return `${sign}${abs.toFixed(0)}`;
-}
-
 function computeHybridIntensity(
   absGex: number,
   bucketMax: number,
@@ -210,7 +196,6 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
   private series: ISeriesApi<SeriesType, Time> | null = null;
   private requestUpdateFn: (() => void) | null = null;
   private config: HeatmapRenderConfig = {
-    showCalloutDiff: false,
     buckets: [],
     candleTimesSec: [],
     timeframeSec: 300,
@@ -268,20 +253,10 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
     this.requestUpdateFn?.();
   }
 
-  setShowCalloutDiff(show: boolean): void {
-    const next = Boolean(show);
-    if (Boolean(this.config.showCalloutDiff) === next) return;
-    this.config = { ...this.config, showCalloutDiff: next };
-    this.lastViewKey = '';
-    this.updateAllViews();
-    this.requestUpdateFn?.();
-  }
-
   updateAllViews(): void {
     const {
       visible = true,
       showCallouts = true,
-      showCalloutDiff = false,
       buckets,
       candleTimesSec,
       strikeStep,
@@ -312,7 +287,6 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
       buckets.length,
       lastBucket.timeSec,
       hoveredBucketTimeSec ?? '',
-      showCalloutDiff ? '1' : '0',
       refY0 !== null ? refY0.toFixed(1) : 'n',
       refY1 !== null ? refY1.toFixed(1) : 'n',
     ].join('|');
@@ -525,9 +499,7 @@ export class GexHeatmapPrimitive implements ISeriesPrimitive<Time> {
         if (y === null || !Number.isFinite(y)) continue;
         candidates.push({
           y,
-          label: showCalloutDiff
-            ? `${c.strike} ${formatCompactGex(c.gex)} | 5m:${formatCompactDelta(c.diff5m)} 1h:${formatCompactDelta(c.diff1h)}`
-            : `${c.strike} ${formatCompactGex(c.gex)}`,
+          label: `${c.strike} ${formatCompactGex(c.gex)}`,
           positive: c.gex > 0,
           absGex: Math.abs(c.gex),
         });
