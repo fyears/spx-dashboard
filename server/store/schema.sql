@@ -63,3 +63,23 @@ CREATE TABLE IF NOT EXISTS key_levels (
 
 CREATE INDEX IF NOT EXISTS idx_key_levels_sym_date
   ON key_levels(symbol, trade_date);
+
+-- Cached 1m ATM 0DTE Straddle series computed from Futu option history/live quotes
+CREATE TABLE IF NOT EXISTS atm_straddle_1m (
+  ticker TEXT NOT NULL,
+  time_sec INTEGER NOT NULL,
+  session_date TEXT NOT NULL,
+  strike REAL NOT NULL,
+  spot REAL NOT NULL,
+  call_price REAL NOT NULL,
+  put_price REAL NOT NULL,
+  straddle REAL NOT NULL,
+  call_iv REAL,
+  put_iv REAL,
+  source TEXT NOT NULL DEFAULT 'futu-1m',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (ticker, time_sec)
+);
+
+CREATE INDEX IF NOT EXISTS idx_atm_straddle_lookup
+  ON atm_straddle_1m(ticker, session_date, time_sec);

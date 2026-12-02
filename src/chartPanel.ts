@@ -21,6 +21,7 @@ import type {
   WhitespaceData,
 } from 'lightweight-charts';
 import type {
+  AtmStraddlePoint,
   CandleBar,
   DailyHistoryResponse,
   DailyMapping,
@@ -36,8 +37,12 @@ import type {
   MarketPhase,
   OpeningDealerGexListResponse,
   OpeningDealerGexRecord,
+  StraddleFillInputPoint,
+  StraddleRangeResponse,
+  StraddleTicker,
   TickEvent,
   TimeframeKey,
+  ChartSymbol,
   TrackedSymbol,
   VolumeSourceMode,
   YehangsheQuotaInfo,
@@ -50,6 +55,7 @@ import {
   resampleBars,
   resampleDailyBars,
 } from '../shared/resample.ts';
+import { isStockSymbol, stockSymbolToTicker } from '../shared/types.ts';
 import { LevelsPrimitive } from './levelsPrimitive.ts';
 import type { DayLevelsSegment } from './levelsPrimitive.ts';
 import { NonCashRegionPrimitive } from './nonCashPrimitive.ts';
@@ -96,6 +102,18 @@ export interface HeatmapViewportGapRequest {
   dte: HeatmapDteFilter;
   tasks: HeatmapViewportGapTask[];
 }
+export interface StraddleViewportGapRequest {
+  ticker: StraddleTicker;
+  points: StraddleFillInputPoint[];
+}
+
+export function symbolToStraddleTicker(sym: ChartSymbol): StraddleTicker | null {
+  if (sym === 'US..SPX' || sym === 'US.ESmain') return 'SPX';
+  if (sym === 'US.SPY') return 'SPY';
+  if (sym === 'US.QQQ') return 'QQQ';
+  if (isStockSymbol(sym)) return stockSymbolToTicker(sym);
+  return null;
+}
 type AxisRole = 'index' | 'future' | 'etf';
 
 const etHmFmt = new Intl.DateTimeFormat('en-GB', {
@@ -118,7 +136,14 @@ function isRegularTradingHourBar(timeSec: number): boolean {
   return mins >= 9 * 60 + 30 && mins < 16 * 60;
 }
 
-const SYMBOL_LABELS: Record<TrackedSymbol, { title: string; short: string; role: AxisRole; family: 'spx' | 'ndx' }> = {
+interface SymbolLabelInfo {
+  title: string;
+  short: string;
+  role: AxisRole;
+  family: 'spx' | 'ndx';
+}
+
+const SYMBOL_LABELS: Record<TrackedSymbol, SymbolLabelInfo> = {
   'US..SPX': { title: 'SPX 500', short: 'SPX', role: 'index', family: 'spx' },
   'US.ESmain': { title: 'ESmain', short: 'ES', role: 'future', family: 'spx' },
   'US.SPY': { title: 'SPY', short: 'SPY', role: 'etf', family: 'spx' },
@@ -127,15 +152,32 @@ const SYMBOL_LABELS: Record<TrackedSymbol, { title: string; short: string; role:
   'US.QQQ': { title: 'QQQ', short: 'QQQ', role: 'etf', family: 'ndx' },
 };
 
+/** Label info for any chart symbol; arbitrary stocks behave like a single-axis ETF-role symbol. */
+function getSymbolInfo(sym: ChartSymbol): SymbolLabelInfo {
+  if (isStockSymbol(sym)) {
+    const tk = stockSymbolToTicker(sym);
+    return { title: tk, short: tk, role: 'etf', family: 'spx' };
+  }
+  return SYMBOL_LABELS[sym as TrackedSymbol];
+}
+
 function getAxisRotation(
-  sym: TrackedSymbol,
+  sym: ChartSymbol,
   provider: DataProvider = 'futu',
 ): {
   mainRole: AxisRole;
   auxRoles: AxisRole[];
   labels: Record<AxisRole, string>;
 } {
-  const info = SYMBOL_LABELS[sym];
+  if (isStockSymbol(sym)) {
+    // Single stock: one price axis, no index/future/ETF rotation.
+    return {
+      mainRole: 'etf',
+      auxRoles: [],
+      labels: { index: 'SPX', future: 'ES', etf: stockSymbolToTicker(sym) },
+    };
+  }
+  const info = SYMBOL_LABELS[sym as TrackedSymbol];
   const labels: Record<AxisRole, string> =
     info.family === 'ndx'
       ? { index: 'NDX', future: 'NQ', etf: 'QQQ' }
@@ -483,6 +525,7 @@ export class UnifiedSpxChartPanel {
   private readonly candleSeries: ISeriesApi<'Candlestick'>;
   private readonly areaSeries: ISeriesApi<'Area'>;
   private readonly vwapSeries: ISeriesApi<'Line'>;
+  private readonly straddleSeries: ISeriesApi<'Line'>;
   private readonly volumeSeries: ISeriesApi<'Histogram'>;
   private readonly nonCashPrimitive: NonCashRegionPrimitive;
   private readonly sessionsPrimitive: SessionsPrimitive;
@@ -502,7 +545,7 @@ export class UnifiedSpxChartPanel {
 
   private bars1mCache: CandleBar[] = [];
   private barsDailyCache: CandleBar[] = [];
-  private dailyLoadedForSymbol: TrackedSymbol | null = null;
+  private dailyLoadedForSymbol: ChartSymbol | null = null;
   private isLoadingDaily = false;
   private displayBars: CandleBar[] = [];
   private vwapByDisplayTime = new Map<number, number>();
@@ -512,7 +555,7 @@ export class UnifiedSpxChartPanel {
   private lastBarHasVwap = false;
   private lastDocumentTitle = '';
 
-  private activeSymbol: TrackedSymbol = 'US..SPX';
+  private activeSymbol: ChartSymbol = 'US..SPX';
   private dataProvider: DataProvider = 'futu';
   private yehangsheApiKey = '';
   private timeframe: TimeframeKey = '5m';
@@ -547,6 +590,16 @@ export class UnifiedSpxChartPanel {
   private openingGexByKey = new Map<string, OpeningDealerGexRecord>();
   private openingGexLoadedTickers = new Set<HeatmapTicker>();
   private openingGexInFlight = new Set<HeatmapTicker>();
+
+  private straddleVisible = false;
+  private straddleCache = new Map<StraddleTicker, Map<number, AtmStraddlePoint>>();
+  private straddleRangeLoaded = new Map<StraddleTicker, { fromSec: number; toSec: number }>();
+  private straddleRangeInFlight = new Set<StraddleTicker>();
+  private straddleRangeRecheckNeeded = false;
+  private straddleByDisplayTime = new Map<number, AtmStraddlePoint>();
+  private straddleSessionStartByDate = new Map<string, number>();
+  private straddleGapHandler: ((req: StraddleViewportGapRequest) => void) | null = null;
+  private straddleGapTimer: number | null = null;
 
   private smcOptions: SmcOptions = { ...DEFAULT_SMC_OPTIONS };
   private smcResult: SmcResult | null = null;
@@ -642,6 +695,11 @@ export class UnifiedSpxChartPanel {
         vertLine: { color: '#9598a1', style: 2, labelBackgroundColor: '#131722' },
         horzLine: { color: '#9598a1', style: 2, labelBackgroundColor: '#131722' },
       },
+      leftPriceScale: {
+        visible: false,
+        borderColor: '#e0e3eb',
+        scaleMargins: { top: 0.12, bottom: 0.22 },
+      },
       rightPriceScale: {
         borderColor: '#e0e3eb',
         scaleMargins: { top: 0.07, bottom: 0.17 },
@@ -701,6 +759,18 @@ export class UnifiedSpxChartPanel {
       lastValueVisible: true,
       title: 'VWAP',
       visible: this.vwapVisible,
+    });
+
+    this.straddleSeries = this.chart.addSeries(LineSeries, {
+      priceScaleId: 'right',
+      color: '#a855f7',
+      lineWidth: 2,
+      crosshairMarkerBackgroundColor: '#a855f7',
+      priceLineVisible: false,
+      lastValueVisible: false,
+      title: 'Straddle',
+      priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+      visible: false,
     });
 
     // Volume overlaid directly on the bottom 22% of the main price pane (TradingView official style)
@@ -770,6 +840,7 @@ export class UnifiedSpxChartPanel {
       }
       this.scheduleAuxAxisRender();
       this.triggerHeatmapViewportGapCheck(false);
+      this.triggerStraddleViewportGapCheck(false);
     });
 
     this.chart.subscribeCrosshairMove((param) => {
@@ -984,6 +1055,70 @@ export class UnifiedSpxChartPanel {
     }
   }
 
+  onStraddleViewportGap(handler: (req: StraddleViewportGapRequest) => void): void {
+    this.straddleGapHandler = handler;
+  }
+
+  setStraddleAutoFillStatus(text: string | null): void {
+    this.setHeatmapAutoFillStatus(text);
+  }
+
+  isStraddleVisible(): boolean {
+    return this.straddleVisible;
+  }
+
+  setStraddleVisible(visible: boolean): void {
+    if (this.straddleVisible === visible) return;
+    this.straddleVisible = visible;
+    this.rebuildStraddleSeries();
+    this.renderLegend();
+    if (visible) {
+      this.triggerStraddleViewportGapCheck(true);
+    }
+  }
+
+  mergeStraddlePoints(ticker: StraddleTicker, points: readonly AtmStraddlePoint[]): void {
+    if (points.length === 0) return;
+    let tickerMap = this.straddleCache.get(ticker);
+    if (!tickerMap) {
+      tickerMap = new Map<number, AtmStraddlePoint>();
+      this.straddleCache.set(ticker, tickerMap);
+    }
+    for (const p of points) {
+      tickerMap.set(p.timeSec, p);
+    }
+    if (this.straddleVisible && symbolToStraddleTicker(this.activeSymbol) === ticker) {
+      this.rebuildStraddleSeries();
+      this.renderLegend();
+    }
+  }
+
+  getLiveStraddleTarget(): { ticker: StraddleTicker; spot: number } | null {
+    if (!this.straddleVisible || isHigherTimeframe(this.timeframe)) return null;
+    const ticker = symbolToStraddleTicker(this.activeSymbol);
+    if (!ticker) return null;
+    const live = this.latestLive;
+    if (!live || live.marketPhase !== 'CASH') return null;
+    const spot = ticker === 'SPX' ? live.spxPrice : live.spyPrice;
+    if (typeof spot !== 'number' || !Number.isFinite(spot) || spot <= 0) return null;
+    return { ticker, spot };
+  }
+
+  triggerStraddleViewportGapCheck(immediate = false): void {
+    if (this.straddleGapTimer !== null) {
+      window.clearTimeout(this.straddleGapTimer);
+      this.straddleGapTimer = null;
+    }
+    if (!this.straddleVisible) return;
+    this.straddleGapTimer = window.setTimeout(
+      () => {
+        this.straddleGapTimer = null;
+        void this.checkVisibleStraddleGaps();
+      },
+      immediate ? 60 : 650,
+    );
+  }
+
   setYehangsheApiKey(apiKey: string): void {
     this.yehangsheApiKey = apiKey.trim();
   }
@@ -1182,7 +1317,7 @@ export class UnifiedSpxChartPanel {
     };
   }
 
-  getActiveSymbol(): TrackedSymbol {
+  getActiveSymbol(): ChartSymbol {
     return this.activeSymbol;
   }
 
@@ -1190,7 +1325,7 @@ export class UnifiedSpxChartPanel {
     return this.bars1mCache[this.bars1mCache.length - 1]?.time ?? null;
   }
 
-  setActiveSymbol(symbol: TrackedSymbol): void {
+  setActiveSymbol(symbol: ChartSymbol): void {
     if (this.activeSymbol === symbol) return;
     if (!this.pendingSymbolView && this.hasFittedOnce && this.displayBars.length > 0) {
       this.pendingSymbolView = captureTimeViewport(
@@ -1240,6 +1375,11 @@ export class UnifiedSpxChartPanel {
     this.candleSeries.setData([]);
     this.areaSeries.setData([]);
     this.vwapSeries.setData([]);
+    this.straddleByDisplayTime.clear();
+    this.straddleSessionStartByDate.clear();
+    this.straddleSeries.setData([]);
+    this.straddleSeries.applyOptions({ visible: false });
+    this.chart.priceScale('left').applyOptions({ visible: false });
     this.clearHeatmapPrimitive();
     this.vrvpRangeKey = '';
     this.vrvpPrimitive.clear();
@@ -1259,7 +1399,7 @@ export class UnifiedSpxChartPanel {
     this.updateDocumentTitle();
     this.scheduleAuxAxisRender();
     const hmTicker = symbolToHeatmapTicker(symbol);
-    if (hmTicker) {
+    if (hmTicker && (!isStockSymbol(symbol) || this.heatmapOpts.enabled)) {
       void this.ensureOpeningDealerGexLoaded(hmTicker);
     }
     if (isHigherTimeframe(this.timeframe)) {
@@ -1370,7 +1510,7 @@ export class UnifiedSpxChartPanel {
     const reqId = ++this.dailyLoadReqId;
     this.isLoadingDaily = true;
     const pillTimer = window.setTimeout(() => {
-      this.elHistoryPill.textContent = `⏳ 加载 ${SYMBOL_LABELS[reqSymbol].short} 多年日线数据...`;
+      this.elHistoryPill.textContent = `⏳ 加载 ${getSymbolInfo(reqSymbol).short} 多年日线数据...`;
       this.elHistoryPill.classList.remove('hidden');
     }, 220);
 
@@ -1516,6 +1656,9 @@ export class UnifiedSpxChartPanel {
     }
     this.renderLegend();
     this.scheduleAuxAxisRender();
+    if (!nextHigher) {
+      this.triggerStraddleViewportGapCheck(false);
+    }
   }
 
   setChartMode(mode: ChartMode): void {
@@ -1588,6 +1731,7 @@ export class UnifiedSpxChartPanel {
     }
     this.renderLegend();
     this.scheduleAuxAxisRender();
+    this.triggerStraddleViewportGapCheck(false);
   }
 
   setVwapVisible(visible: boolean): void {
@@ -1648,6 +1792,10 @@ export class UnifiedSpxChartPanel {
       return;
     }
     if (needRefetch) {
+      const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
+      if (hmTicker) {
+        void this.ensureOpeningDealerGexLoaded(hmTicker);
+      }
       this.scheduleHeatmapRefresh(true);
     } else {
       this.renderHeatmapFromCacheOrFetch();
@@ -1835,7 +1983,14 @@ export class UnifiedSpxChartPanel {
   }
 
   private getHeatmapStrikeStep(ticker: HeatmapTicker): number {
-    return ticker === 'SPX' ? 5 : 1;
+    if (ticker === 'SPX') return 5;
+    if (ticker === 'SPY' || ticker === 'QQQ') return 1;
+    // Single stock: price-tiered best guess so the heat bands have a sensible height.
+    const px = this.displayBars[this.displayBars.length - 1]?.close ?? 100;
+    if (px < 25) return 0.5;
+    if (px < 100) return 1;
+    if (px < 200) return 2.5;
+    return 5;
   }
 
   private getHoveredHeatmapBucketSec(): number | null {
@@ -2103,11 +2258,21 @@ export class UnifiedSpxChartPanel {
       .sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
       .slice(0, 3);
 
+    const nearestFridayIso = (day: string): string => {
+      const [y, m, d] = day.split('-').map(Number);
+      if (!y || !m || !d) return day;
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      const add = (5 - dt.getUTCDay() + 7) % 7;
+      dt.setUTCDate(dt.getUTCDate() + add);
+      return dt.toISOString().slice(0, 10);
+    };
+
     const tasks: HeatmapViewportGapTask[] = [];
     for (const day of datesDesc) {
       const dayBuckets = Array.from(expectedByDate.get(day)!).sort((a, b) => a - b);
-      const expirations =
-        this.heatmapOpts.dte === '0'
+      const expirations = isStockSymbol(this.activeSymbol)
+        ? [nearestFridayIso(day)]
+        : this.heatmapOpts.dte === '0'
           ? [day]
           : this.heatmapOpts.dte === '1'
             ? [addUsTradingDays(day, 1)]
@@ -2181,8 +2346,9 @@ export class UnifiedSpxChartPanel {
       const preservedOlder = this.bars1mCache.filter((b) => b.time < incomingFirstTime);
       const nextBars = [...preservedOlder, ...snap.bars];
       if (existingLast) {
+        const currentMinuteSec = Math.floor(Date.now() / 60_000) * 60;
         const hasFreshLiveTick = Date.now() - this.lastExternalTickAtMs < 10_000;
-        if (existingLast.time === incomingLast.time) {
+        if (existingLast.time === incomingLast.time && incomingLast.time >= currentMinuteSec) {
           nextBars[nextBars.length - 1] = {
             ...incomingLast,
             high: Math.max(incomingLast.high, existingLast.high),
@@ -2267,6 +2433,7 @@ export class UnifiedSpxChartPanel {
     this.updateDocumentTitle();
     this.mappingsUpdatedHandler?.();
     this.scheduleAuxAxisRender();
+    this.triggerStraddleViewportGapCheck(false);
   }
 
   applyTick(tick: TickEvent): void {
@@ -2293,6 +2460,7 @@ export class UnifiedSpxChartPanel {
     size: number;
     timeMs: number;
   }): void {
+    if (isStockSymbol(this.activeSymbol)) return;
     if (!Number.isFinite(tick.price) || tick.price <= 0) return;
     this.lastExternalTickAtMs = Date.now();
 
@@ -2690,6 +2858,9 @@ export class UnifiedSpxChartPanel {
       if (this.vrvpOptions.enabled) {
         this.recomputeVrvp(undefined, true);
       }
+      if (this.straddleVisible && !isHigherTimeframe(this.timeframe) && isRegularTradingHourBar(updatedBar.time)) {
+        this.rebuildStraddleSeries();
+      }
       return;
     }
 
@@ -2739,6 +2910,7 @@ export class UnifiedSpxChartPanel {
       this.sessionsPrimitive.setSessions(computeSessionBoxes(this.displayBars));
       this.recomputeDayLevelSegments();
       this.scheduleHeatmapRefresh(false);
+      this.triggerStraddleViewportGapCheck(false);
       if (wasAtRightEdge && prevRange) {
         this.shiftVisibleRangeBy(prevRange, nextDisplay.length - prevDisplayLen);
       } else if (prevRange) {
@@ -2749,6 +2921,9 @@ export class UnifiedSpxChartPanel {
     }
     if (this.vrvpOptions.enabled) {
       this.recomputeVrvp(undefined, true);
+    }
+    if (this.straddleVisible && !isHigherTimeframe(this.timeframe) && isRegularTradingHourBar(updatedBar.time)) {
+      this.rebuildStraddleSeries();
     }
   }
 
@@ -2876,15 +3051,209 @@ export class UnifiedSpxChartPanel {
       this.recomputeDayLevelSegments();
       this.scheduleHeatmapRefresh(false);
     }
+    this.rebuildStraddleSeries();
     if (!this.pendingSymbolView) {
       this.updateActiveVisibleDate();
     }
     this.recomputeVrvp(undefined, true);
   }
 
+  private rebuildStraddleSeries(): void {
+    this.straddleByDisplayTime.clear();
+    this.straddleSessionStartByDate.clear();
+    this.chart.priceScale('left').applyOptions({ visible: false });
+    const ticker = symbolToStraddleTicker(this.activeSymbol);
+    const higherTf = isHigherTimeframe(this.timeframe);
+    const show = this.straddleVisible && !higherTf && ticker !== null && this.displayBars.length > 0;
+
+    if (!show || !ticker) {
+      this.straddleSeries.setData([]);
+      this.straddleSeries.applyOptions({ visible: false });
+      return;
+    }
+
+    const sessionRangeByDate = new Map<string, { high: number; low: number }>();
+    for (const b of this.displayBars) {
+      if (!isRegularTradingHourBar(b.time)) continue;
+      const d = getEtCalendarDateKey(b.time);
+      const cur = sessionRangeByDate.get(d);
+      if (!cur) {
+        sessionRangeByDate.set(d, { high: b.high, low: b.low });
+      } else {
+        if (b.high > cur.high) cur.high = b.high;
+        if (b.low < cur.low) cur.low = b.low;
+      }
+    }
+
+    const tickerMap = this.straddleCache.get(ticker);
+    const tfSec = TIMEFRAME_SECONDS[this.timeframe] ?? 60;
+    const matchedPoints: Array<AtmStraddlePoint | null> = new Array(this.displayBars.length).fill(null);
+
+    if (tickerMap && tickerMap.size > 0) {
+      for (let i = 0; i < this.displayBars.length; i++) {
+        const b = this.displayBars[i]!;
+        if (!isRegularTradingHourBar(b.time)) continue;
+        let found: AtmStraddlePoint | null = null;
+        if (tfSec <= 60) {
+          found = tickerMap.get(b.time) ?? null;
+        } else {
+          for (let t = b.time + tfSec - 60; t >= b.time; t -= 60) {
+            const p = tickerMap.get(t);
+            if (p) {
+              found = p;
+              break;
+            }
+          }
+        }
+        if (found) {
+          matchedPoints[i] = found;
+          this.straddleByDisplayTime.set(b.time, found);
+          const sessDate = getEtCalendarDateKey(b.time);
+          if (!this.straddleSessionStartByDate.has(sessDate)) {
+            this.straddleSessionStartByDate.set(sessDate, found.straddle);
+          }
+        }
+      }
+    }
+
+    const lineData: Array<LineData<UTCTimestamp> | WhitespaceData<UTCTimestamp>> = [];
+    for (let i = 0; i < this.displayBars.length; i++) {
+      const b = this.displayBars[i]!;
+      const p = matchedPoints[i];
+      if (p) {
+        const sessDate = getEtCalendarDateKey(b.time);
+        const range = sessionRangeByDate.get(sessDate);
+        const sessionMid = range ? (range.high + range.low) / 2 : b.close;
+        const startVal = this.straddleSessionStartByDate.get(sessDate) ?? p.straddle;
+        const plottedValue = +(sessionMid + (p.straddle - startVal)).toFixed(4);
+        const nextP = i + 1 < this.displayBars.length ? matchedPoints[i + 1] : null;
+        const sameSession =
+          nextP !== null &&
+          sessDate === getEtCalendarDateKey(this.displayBars[i + 1]!.time);
+        const segColor =
+          i === this.displayBars.length - 1 || sameSession ? '#a855f7' : 'rgba(0, 0, 0, 0)';
+        lineData.push({
+          time: b.time as UTCTimestamp,
+          value: plottedValue,
+          color: segColor,
+        });
+      } else {
+        lineData.push({ time: b.time as UTCTimestamp });
+      }
+    }
+
+    this.straddleSeries.applyOptions({ visible: true, lastValueVisible: false });
+    this.straddleSeries.setData(lineData);
+  }
+
+  private async checkVisibleStraddleGaps(): Promise<void> {
+    if (
+      !this.straddleVisible ||
+      isHigherTimeframe(this.timeframe) ||
+      this.displayBars.length === 0 ||
+      !this.hasFittedOnce ||
+      this.isLoadingHistory ||
+      this.pendingSymbolView !== null
+    ) {
+      return;
+    }
+    const ticker = symbolToStraddleTicker(this.activeSymbol);
+    if (!ticker) return;
+
+    const logicalRange = this.chart.timeScale().getVisibleLogicalRange();
+    if (!logicalRange) return;
+    const fromIdx = Math.max(0, Math.floor(logicalRange.from));
+    const toIdx = Math.min(this.displayBars.length - 1, Math.ceil(logicalRange.to));
+    if (fromIdx > toIdx) return;
+
+    const tfSec = TIMEFRAME_SECONDS[this.timeframe] ?? 60;
+    const visFromSec = this.displayBars[fromIdx]!.time;
+    const visToSec = this.displayBars[toIdx]!.time + Math.max(60, tfSec);
+
+    const loaded = this.straddleRangeLoaded.get(ticker);
+    if (!loaded || loaded.fromSec > visFromSec || loaded.toSec < visToSec) {
+      if (this.straddleRangeInFlight.has(ticker)) {
+        this.straddleRangeRecheckNeeded = true;
+        return;
+      }
+      const fetchFrom = Math.floor(visFromSec - 86_400);
+      const fetchTo = Math.ceil(visToSec + 3600);
+      this.straddleRangeInFlight.add(ticker);
+      try {
+        const res = await fetch(
+          `/api/straddle/range?ticker=${encodeURIComponent(ticker)}&from=${fetchFrom}&to=${fetchTo}`,
+        );
+        if (res.ok) {
+          const data = (await res.json()) as StraddleRangeResponse;
+          const prevRange = this.straddleRangeLoaded.get(ticker);
+          this.straddleRangeLoaded.set(ticker, {
+            fromSec: prevRange ? Math.min(prevRange.fromSec, fetchFrom) : fetchFrom,
+            toSec: prevRange ? Math.max(prevRange.toSec, fetchTo) : fetchTo,
+          });
+          if (Array.isArray(data.points) && data.points.length > 0) {
+            this.mergeStraddlePoints(ticker, data.points);
+          } else {
+            this.rebuildStraddleSeries();
+          }
+        }
+      } catch (err) {
+        console.warn('[straddle:range]', err);
+      } finally {
+        this.straddleRangeInFlight.delete(ticker);
+      }
+      if (this.straddleRangeRecheckNeeded) {
+        this.straddleRangeRecheckNeeded = false;
+        this.triggerStraddleViewportGapCheck(true);
+        return;
+      }
+    }
+
+    if (!this.straddleGapHandler) return;
+    const tickerMap = this.straddleCache.get(ticker);
+    const currentMinuteSec = Math.floor(Date.now() / 60_000) * 60;
+    const isEsFuture = this.activeSymbol === 'US.ESmain';
+
+    const missingByDate = new Map<string, StraddleFillInputPoint[]>();
+    for (const b of this.bars1mCache) {
+      if (b.time < visFromSec || b.time >= visToSec) continue;
+      if (b.time >= currentMinuteSec) continue;
+      if (!isRegularTradingHourBar(b.time)) continue;
+      if (tickerMap?.has(b.time)) continue;
+
+      const sessionDate = getEtCalendarDateKey(b.time);
+      let spot = b.close;
+      if (isEsFuture) {
+        const basis = this.resolveMappingForDate(sessionDate).basis;
+        if (basis === null) continue;
+        spot = b.close - basis;
+      }
+      if (!Number.isFinite(spot) || spot <= 0) continue;
+
+      let list = missingByDate.get(sessionDate);
+      if (!list) {
+        list = [];
+        missingByDate.set(sessionDate, list);
+      }
+      list.push({ timeSec: b.time, sessionDate, spot });
+    }
+
+    if (missingByDate.size === 0) return;
+    const targetDates = Array.from(missingByDate.keys())
+      .sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
+      .slice(0, 5);
+    const points: StraddleFillInputPoint[] = [];
+    for (const d of targetDates) {
+      const list = missingByDate.get(d);
+      if (list) points.push(...list);
+    }
+    if (points.length > 0) {
+      this.straddleGapHandler({ ticker, points });
+    }
+  }
+
   private updateDocumentTitle(): void {
     if (typeof document === 'undefined') return;
-    const symInfo = SYMBOL_LABELS[this.activeSymbol];
+    const symInfo = getSymbolInfo(this.activeSymbol);
     const live = this.latestLive;
     let price: number | null = null;
     let changeRate: number | null = null;
@@ -2918,7 +3287,7 @@ export class UnifiedSpxChartPanel {
   }
 
   private renderLegend(): void {
-    const symInfo = SYMBOL_LABELS[this.activeSymbol];
+    const symInfo = getSymbolInfo(this.activeSymbol);
     const modeTags: string[] = [];
     if (!isHigherTimeframe(this.timeframe)) {
       if (this.sessionFilter === 'rth') modeTags.push('RTH');
@@ -2943,7 +3312,7 @@ export class UnifiedSpxChartPanel {
 
     const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
     const openingGexRec = hmTicker && refDate ? this.openingGexByKey.get(`${hmTicker}|${refDate}`) : undefined;
-    if (openingGexRec && (openingGexRec.totalGexUsd !== null || openingGexRec.closeTotalGexUsd !== null)) {
+    if (openingGexRec && openingGexRec.totalGexUsd !== null) {
       const fmtGex = (v: number): string => {
         const abs = Math.abs(v);
         const s = v >= 0 ? '+' : '-';
@@ -2952,55 +3321,33 @@ export class UnifiedSpxChartPanel {
         if (abs >= 1e3) return `${s}$${(abs / 1e3).toFixed(0)}K`;
         return `${s}$${abs.toFixed(0)}`;
       };
-      const clsRegime =
-        openingGexRec.totalGexUsd !== null
-          ? openingGexRec.regime
-          : (openingGexRec.closeRegime ?? 'UNKNOWN');
       const clsSuffix =
-        clsRegime === 'POS_GAMMA' ? 'pos' : clsRegime === 'NEG_GAMMA' ? 'neg' : 'neutral';
-      if (openingGexRec.totalGexUsd !== null) {
-        const regimeTxt =
-          openingGexRec.regime === 'POS_GAMMA'
-            ? '+Gamma日'
-            : openingGexRec.regime === 'NEG_GAMMA'
-              ? '-Gamma日'
-              : '中性Gamma';
-        const closePart =
-          openingGexRec.closeTotalGexUsd !== null
-            ? ` / 收${fmtGex(openingGexRec.closeTotalGexUsd)}`
-            : '';
-        this.elLegGamma.textContent = `${regimeTxt} · 09:31 ${fmtGex(openingGexRec.totalGexUsd)}${closePart}`;
-      } else {
-        const closeT = openingGexRec.closeSnapshotTimeEt?.slice(0, 5) ?? '15:59';
-        this.elLegGamma.textContent = `收盘${closeT} GEX ${fmtGex(openingGexRec.closeTotalGexUsd!)}`;
-      }
+        openingGexRec.regime === 'POS_GAMMA' ? 'pos' : openingGexRec.regime === 'NEG_GAMMA' ? 'neg' : 'neutral';
+      const regimeTxt =
+        openingGexRec.regime === 'POS_GAMMA'
+          ? '+Gamma日'
+          : openingGexRec.regime === 'NEG_GAMMA'
+            ? '-Gamma日'
+            : '中性Gamma';
+      this.elLegGamma.textContent = `${regimeTxt} · 09:31 ${fmtGex(openingGexRec.totalGexUsd)}`;
       this.elLegGamma.className = `tv-leg-gamma ${clsSuffix}`;
+      const regimeCn =
+        openingGexRec.regime === 'POS_GAMMA'
+          ? '正Gamma日 (偏震荡/Reject)'
+          : openingGexRec.regime === 'NEG_GAMMA'
+            ? '负Gamma日 (偏趋势/Cross)'
+            : '中性';
       const tipLines: string[] = [
         `${openingGexRec.ticker} ${openingGexRec.sessionDate} (1m 0DTE Dealer GEX)`,
+        `开盘 ${openingGexRec.snapshotTimeEt ?? '09:31'} ET: ${fmtGex(openingGexRec.totalGexUsd)} (${openingGexRec.totalGexUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })} USD) · ${regimeCn}`,
       ];
-      if (openingGexRec.totalGexUsd !== null) {
-        const regimeCn =
-          openingGexRec.regime === 'POS_GAMMA'
-            ? '正Gamma日 (偏震荡/Reject)'
-            : openingGexRec.regime === 'NEG_GAMMA'
-              ? '负Gamma日 (偏趋势/Cross)'
-              : '中性';
-        tipLines.push(
-          `开盘 ${openingGexRec.snapshotTimeEt ?? '09:31'} ET: ${fmtGex(openingGexRec.totalGexUsd)} (${openingGexRec.totalGexUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })} USD) · ${regimeCn}`,
-        );
-        const lvls: string[] = [];
-        if (openingGexRec.spotUsd !== null) lvls.push(`Spot ${openingGexRec.spotUsd.toFixed(2)}`);
-        if (openingGexRec.gammaFlipUsd !== null) lvls.push(`Flip ${openingGexRec.gammaFlipUsd.toFixed(2)}`);
-        if (openingGexRec.kingStrikeUsd !== null) lvls.push(`King ${openingGexRec.kingStrikeUsd}`);
-        if (openingGexRec.callWallStrikeUsd !== null) lvls.push(`CW ${openingGexRec.callWallStrikeUsd}`);
-        if (openingGexRec.putWallStrikeUsd !== null) lvls.push(`PW ${openingGexRec.putWallStrikeUsd}`);
-        if (lvls.length > 0) tipLines.push(lvls.join(' · '));
-      }
-      if (openingGexRec.closeTotalGexUsd !== null) {
-        tipLines.push(
-          `收盘 ${openingGexRec.closeSnapshotTimeEt ?? '15:59'} ET: ${fmtGex(openingGexRec.closeTotalGexUsd)} (${openingGexRec.closeTotalGexUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })} USD)`,
-        );
-      }
+      const lvls: string[] = [];
+      if (openingGexRec.spotUsd !== null) lvls.push(`Spot ${openingGexRec.spotUsd.toFixed(2)}`);
+      if (openingGexRec.gammaFlipUsd !== null) lvls.push(`Flip ${openingGexRec.gammaFlipUsd.toFixed(2)}`);
+      if (openingGexRec.kingStrikeUsd !== null) lvls.push(`King ${openingGexRec.kingStrikeUsd}`);
+      if (openingGexRec.callWallStrikeUsd !== null) lvls.push(`CW ${openingGexRec.callWallStrikeUsd}`);
+      if (openingGexRec.putWallStrikeUsd !== null) lvls.push(`PW ${openingGexRec.putWallStrikeUsd}`);
+      if (lvls.length > 0) tipLines.push(lvls.join(' · '));
       this.elLegGamma.title = tipLines.join('\n');
     } else {
       this.elLegGamma.className = 'tv-leg-gamma hidden';
@@ -3115,6 +3462,18 @@ export class UnifiedSpxChartPanel {
         if (segs.length > 0) {
           parts.push(`<span class="hm-leg-chip title">GEX ${dteTxt}</span> ${segs.join(' ')}`);
         }
+      }
+    }
+
+    if (this.straddleVisible && !isHigherTimeframe(this.timeframe)) {
+      const refBar = this.hoveredBar ?? this.displayBars[this.displayBars.length - 1] ?? null;
+      const stPt = refBar ? this.straddleByDisplayTime.get(refBar.time) : undefined;
+      if (stPt) {
+        const startVal = this.straddleSessionStartByDate.get(stPt.sessionDate);
+        const deltaTxt = startVal !== undefined ? `Δ ${fmtSigned(stPt.straddle - startVal)} · ` : '';
+        parts.push(
+          `<span class="straddle-leg-chip">ATM Straddle $${stPt.straddle.toFixed(2)} (${deltaTxt}${stPt.strike} · C ${stPt.callPrice.toFixed(2)} + P ${stPt.putPrice.toFixed(2)})</span>`,
+        );
       }
     }
 
@@ -3365,6 +3724,7 @@ export class UnifiedSpxChartPanel {
       if (this.historyLoadReqId === reqId) {
         this.isLoadingHistory = false;
         this.elHistoryPill.classList.add('hidden');
+        this.triggerStraddleViewportGapCheck(false);
       }
     }
   }

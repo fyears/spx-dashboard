@@ -1,10 +1,12 @@
 import type {
+  AtmStraddlePoint,
   CandleBar,
   DailyMapping,
   StorageInstrument,
   StorageStatsResponse,
   StorageSymbolStat,
   StoredKeyLevel,
+  StraddleTicker,
 } from '../../shared/types.ts';
 import { DEFAULT_INSTRUMENTS, computeTradeDate } from './types.ts';
 import type { Aligned1mSample, BarsRangeOptions, LatestBarMeta, MarketStore } from './types.ts';
@@ -168,6 +170,22 @@ class BaseD1MarketStore implements MarketStore {
         PRIMARY KEY (symbol, trade_date, price)
       )`,
       `CREATE INDEX IF NOT EXISTS idx_key_levels_sym_date ON key_levels(symbol, trade_date)`,
+      `CREATE TABLE IF NOT EXISTS atm_straddle_1m (
+        ticker TEXT NOT NULL,
+        time_sec INTEGER NOT NULL,
+        session_date TEXT NOT NULL,
+        strike REAL NOT NULL,
+        spot REAL NOT NULL,
+        call_price REAL NOT NULL,
+        put_price REAL NOT NULL,
+        straddle REAL NOT NULL,
+        call_iv REAL,
+        put_iv REAL,
+        source TEXT NOT NULL DEFAULT 'futu-1m',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (ticker, time_sec)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_atm_straddle_lookup ON atm_straddle_1m(ticker, session_date, time_sec)`,
     ];
     for (const sql of ddlStatements) {
       await this.exec.run(sql);
@@ -767,6 +785,84 @@ class BaseD1MarketStore implements MarketStore {
     }
     await this.exec.run('DELETE FROM key_levels WHERE symbol = ?', [symbol]);
     return 1;
+  }
+
+  async upsertStraddlePoints(points: readonly AtmStraddlePoint[]): Promise<number> {
+    if (points.length === 0) return 0;
+    const now = Date.now();
+    // 8 rows * 12 params = 96 params per statement (safe under D1's 100-param bound)
+    const rowsPerStmt = 8;
+    const stmts: Array<{ sql: string; params: unknown[] }> = [];
+    for (let i = 0; i < points.length; i += rowsPerStmt) {
+      const slice = points.slice(i, i + rowsPerStmt);
+      const placeholders = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+      const params: unknown[] = [];
+      for (const p of slice) {
+        params.push(
+          p.ticker,
+          Math.floor(p.timeSec),
+          p.sessionDate,
+          p.strike,
+          p.spot,
+          p.callPrice,
+          p.putPrice,
+          p.straddle,
+          p.callIv,
+          p.putIv,
+          p.source ?? 'futu-1m',
+          now,
+        );
+      }
+      stmts.push({
+        sql: `INSERT OR REPLACE INTO atm_straddle_1m
+                (ticker, time_sec, session_date, strike, spot, call_price, put_price, straddle, call_iv, put_iv, source, updated_at)
+              VALUES ${placeholders}`,
+        params,
+      });
+    }
+    if (stmts.length > 0) {
+      await this.exec.batch(stmts);
+    }
+    return points.length;
+  }
+
+  async getStraddleRange(
+    ticker: StraddleTicker,
+    fromSec: number,
+    toSec: number,
+  ): Promise<AtmStraddlePoint[]> {
+    const rows = await this.exec.queryAll<{
+      ticker: StraddleTicker;
+      time_sec: number;
+      session_date: string;
+      strike: number;
+      spot: number;
+      call_price: number;
+      put_price: number;
+      straddle: number;
+      call_iv: number | null;
+      put_iv: number | null;
+      source: string;
+    }>(
+      `SELECT ticker, time_sec, session_date, strike, spot, call_price, put_price, straddle, call_iv, put_iv, source
+       FROM atm_straddle_1m
+       WHERE ticker = ? AND time_sec >= ? AND time_sec <= ?
+       ORDER BY time_sec ASC`,
+      [ticker, Math.floor(fromSec), Math.ceil(toSec)],
+    );
+    return rows.map((r) => ({
+      ticker: r.ticker,
+      timeSec: Number(r.time_sec),
+      sessionDate: r.session_date,
+      strike: Number(r.strike),
+      spot: Number(r.spot),
+      callPrice: Number(r.call_price),
+      putPrice: Number(r.put_price),
+      straddle: Number(r.straddle),
+      callIv: r.call_iv !== null ? Number(r.call_iv) : null,
+      putIv: r.put_iv !== null ? Number(r.put_iv) : null,
+      source: r.source,
+    }));
   }
 }
 

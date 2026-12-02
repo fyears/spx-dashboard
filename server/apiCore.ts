@@ -10,18 +10,40 @@ import type {
   HeatmapTicker,
   OpeningDealerGexFetchRequest,
   SaveLevelsRequest,
+  StockSymbol,
+  StraddleFillRequest,
+  StraddleTicker,
   VisitAction,
   WsIngestRequest,
 } from '../shared/types.ts';
+import { isStockSymbol, normalizeStockTicker } from '../shared/types.ts';
 import type { PendingOAuthFlow } from './oauth.ts';
-import { parseTrackedSymbol } from './engine.ts';
+import { getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import type { MarketEngine } from './engine.ts';
+import { FutuApiError } from './futuRest.ts';
 import { YehangsheApiError } from './yehangsheRest.ts';
 
+/** SPX (default) / SPY / QQQ / any valid bare stock ticker. */
 function parseHeatmapTicker(raw: string | null | undefined): HeatmapTicker {
   const up = (raw ?? 'SPX').trim().toUpperCase();
   if (up === 'SPY' || up === 'QQQ') return up;
-  return 'SPX';
+  return normalizeStockTicker(up) ?? 'SPX';
+}
+
+function parseStraddleTicker(raw: string | null | undefined): StraddleTicker | null {
+  const up = (raw ?? '').trim().toUpperCase();
+  if (!up) return null;
+  return normalizeStockTicker(up);
+}
+
+/** Valid ticker list (SPX/SPY/QQQ/stocks) for heatmap backfill endpoints. */
+function parseHeatmapTickerList(raw: unknown[]): HeatmapTicker[] {
+  const out: HeatmapTicker[] = [];
+  for (const t of raw) {
+    const n = typeof t === 'string' ? normalizeStockTicker(t) : null;
+    if (n && !out.includes(n)) out.push(n);
+  }
+  return out.slice(0, 12);
 }
 
 function parseHeatmapDte(raw: string | null | undefined): HeatmapDteFilter {
@@ -100,6 +122,22 @@ async function routeApiRequest(
   engine: MarketEngine,
   hooks: ApiHooks,
 ): Promise<Response> {
+
+  if (method === 'GET' && pathname === '/api/snapshot' && isStockSymbol(url.searchParams.get('symbol'))) {
+    const code = url.searchParams.get('symbol') as StockSymbol;
+    const sinceRaw = Number(url.searchParams.get('since') ?? 0);
+    const sinceSec = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
+    try {
+      const snap = await engine.stocks.getSnapshot(code);
+      if (sinceSec > 0 && snap.bars.length > 0) {
+        const filtered = snap.bars.filter((b) => b.time >= sinceSec);
+        snap.bars = filtered.length > 0 ? filtered : [snap.bars[snap.bars.length - 1]!];
+      }
+      return jsonResponse(snap);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
+    }
+  }
 
   if (method === 'GET' && pathname === '/api/snapshot') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
@@ -316,6 +354,21 @@ async function routeApiRequest(
     return jsonResponse({ ok: true, transport: engine.getTransportStatus() });
   }
 
+  if (method === 'GET' && pathname === '/api/history' && isStockSymbol(url.searchParams.get('symbol'))) {
+    const code = url.searchParams.get('symbol') as StockSymbol;
+    const beforeSec = Number(url.searchParams.get('before'));
+    const numParam = Number(url.searchParams.get('num') ?? 1440);
+    const num = Math.max(60, Math.min(2880, Number.isFinite(numParam) ? Math.round(numParam) : 1440));
+    if (!Number.isFinite(beforeSec) || beforeSec <= 0) {
+      return jsonResponse({ error: 'Invalid before timestamp (seconds)' }, 400);
+    }
+    try {
+      return jsonResponse(await engine.stocks.getHistoryBefore(code, beforeSec, num));
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
+    }
+  }
+
   if (method === 'GET' && pathname === '/api/history') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const provider = parseProvider(url.searchParams.get('provider'));
@@ -335,6 +388,14 @@ async function routeApiRequest(
     } catch (err) {
       const status = err instanceof YehangsheApiError ? err.status : 502;
       return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/daily' && isStockSymbol(url.searchParams.get('symbol'))) {
+    try {
+      return jsonResponse(await engine.stocks.getDaily(url.searchParams.get('symbol') as StockSymbol));
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
     }
   }
 
@@ -530,9 +591,7 @@ async function routeApiRequest(
     if (!body?.startDate || !body?.endDate || !Array.isArray(body.tickers)) {
       return jsonResponse({ error: 'Invalid estimate request' }, 400);
     }
-    const tickers = body.tickers
-      .map((t) => (typeof t === 'string' ? t.trim().toUpperCase() : ''))
-      .filter((t): t is HeatmapTicker => t === 'SPX' || t === 'SPY' || t === 'QQQ');
+    const tickers = parseHeatmapTickerList(body.tickers);
     return jsonResponse(
       await engine.estimateHeatmapBackfill({
         tickers: tickers.length > 0 ? tickers : ['SPX'],
@@ -548,9 +607,7 @@ async function routeApiRequest(
     if (!body?.startDate || !body?.endDate || !Array.isArray(body.tickers)) {
       return jsonResponse({ error: 'Invalid plan request' }, 400);
     }
-    const tickers = body.tickers
-      .map((t) => (typeof t === 'string' ? t.trim().toUpperCase() : ''))
-      .filter((t): t is HeatmapTicker => t === 'SPX' || t === 'SPY' || t === 'QQQ');
+    const tickers = parseHeatmapTickerList(body.tickers);
     return jsonResponse(
       await engine.planHeatmapBackfill({
         tickers: tickers.length > 0 ? tickers : ['SPX'],
@@ -568,7 +625,7 @@ async function routeApiRequest(
     }
     const body = (await request.json().catch(() => null)) as Partial<HeatmapBackfillStepRequest> | null;
     const tickerRaw = typeof body?.ticker === 'string' ? body.ticker.trim().toUpperCase() : '';
-    const ticker = tickerRaw === 'SPX' || tickerRaw === 'SPY' || tickerRaw === 'QQQ' ? tickerRaw : null;
+    const ticker = normalizeStockTicker(tickerRaw);
     if (
       !ticker ||
       !body?.expiration ||
@@ -616,9 +673,7 @@ async function routeApiRequest(
     if (!body?.startDate || !body?.endDate || !Array.isArray(body.tickers)) {
       return jsonResponse({ ok: false, error: 'Invalid backfill request' }, 400);
     }
-    const tickers = body.tickers
-      .map((t) => (typeof t === 'string' ? t.trim().toUpperCase() : ''))
-      .filter((t): t is HeatmapTicker => t === 'SPX' || t === 'SPY' || t === 'QQQ');
+    const tickers = parseHeatmapTickerList(body.tickers);
     const job = engine.runHeatmapBackfill(apiKey, {
       tickers: tickers.length > 0 ? tickers : ['SPX'],
       startDate: body.startDate,
@@ -641,9 +696,22 @@ async function routeApiRequest(
     );
   }
 
+  if (method === 'POST' && pathname === '/api/refresh' && isStockSymbol(url.searchParams.get('symbol'))) {
+    if (url.searchParams.get('auto') !== '1') {
+      hooks.recordVisit?.(request, 'refresh_ticker');
+    }
+    try {
+      return jsonResponse(await engine.stocks.getSnapshot(url.searchParams.get('symbol') as StockSymbol, true));
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
+    }
+  }
+
   if (method === 'POST' && pathname === '/api/refresh') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const provider = parseProvider(url.searchParams.get('provider'));
+    const scope = url.searchParams.get('scope') === 'minute' ? 'minute' : 'full';
+    const includeSpy = url.searchParams.get('includeSpy') !== '0';
     if (url.searchParams.get('auto') !== '1') {
       hooks.recordVisit?.(request, 'refresh_ticker');
     }
@@ -653,16 +721,84 @@ async function routeApiRequest(
         return jsonResponse({ error: '请先输入夜航社 API Key' }, 401);
       }
       try {
-        return jsonResponse(await engine.refreshYehangsheRecent(symbol, apiKey));
+        return jsonResponse(await engine.refreshYehangsheRecent(symbol, apiKey, { scope, includeSpy }));
       } catch (err) {
         const status = err instanceof YehangsheApiError ? err.status : 502;
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
       }
     }
     await engine.syncMarketStates();
-    await engine.runBackgroundSync(true);
-    await engine.repairZeroVolumeIndexBarsFromFutu(true);
+    if (scope === 'minute') {
+      await engine.runBackgroundSync(true, {
+        family: getFamilySpec(symbol).family,
+        skipFreshDaily: true,
+      });
+      await engine.repairZeroVolumeIndexBarsFromFutu(false);
+    } else {
+      await engine.runBackgroundSync(true);
+      await engine.repairZeroVolumeIndexBarsFromFutu(true);
+    }
     return jsonResponse(engine.getSnapshot(symbol, 'futu'));
+  }
+
+  if (method === 'GET' && pathname === '/api/straddle/range') {
+    const ticker = parseStraddleTicker(url.searchParams.get('ticker'));
+    if (!ticker) {
+      return jsonResponse({ error: 'Invalid ticker (SPX|SPY|QQQ)' }, 400);
+    }
+    const fromSec = Number(url.searchParams.get('from') ?? 0);
+    const toSec = Number(url.searchParams.get('to') ?? 0);
+    if (!Number.isFinite(fromSec) || !Number.isFinite(toSec) || toSec < fromSec) {
+      return jsonResponse({ error: 'Invalid from/to range' }, 400);
+    }
+    return jsonResponse(
+      await engine.getStraddleRange(ticker, Math.floor(fromSec), Math.ceil(toSec)),
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/straddle/fill') {
+    const body = (await request.json().catch(() => null)) as Partial<StraddleFillRequest> | null;
+    const ticker = parseStraddleTicker(body?.ticker);
+    if (!ticker || !Array.isArray(body?.points)) {
+      return jsonResponse({ ok: false, error: 'Invalid straddle fill request' }, 400);
+    }
+    try {
+      const res = await engine.fillStraddlePoints({
+        ticker,
+        points: body.points,
+        maxStrikes: typeof body.maxStrikes === 'number' ? body.maxStrikes : 8,
+      });
+      return jsonResponse(res);
+    } catch (err) {
+      if (err instanceof FutuApiError) {
+        const status = err.unauthorized ? 401 : err.rateLimited ? 429 : err.permissionDenied ? 403 : 502;
+        return jsonResponse({ ok: false, ticker, error: err.message }, status);
+      }
+      return jsonResponse(
+        { ok: false, ticker, error: err instanceof Error ? err.message : String(err) },
+        502,
+      );
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/straddle/live') {
+    const ticker = parseStraddleTicker(url.searchParams.get('ticker'));
+    const spot = Number(url.searchParams.get('spot') ?? 0);
+    if (!ticker || !Number.isFinite(spot) || spot <= 0) {
+      return jsonResponse({ ok: false, error: 'Invalid ticker or spot' }, 400);
+    }
+    try {
+      return jsonResponse(await engine.fetchLiveStraddle(ticker, spot));
+    } catch (err) {
+      if (err instanceof FutuApiError) {
+        const status = err.unauthorized ? 401 : err.rateLimited ? 429 : err.permissionDenied ? 403 : 502;
+        return jsonResponse({ ok: false, ticker, error: err.message }, status);
+      }
+      return jsonResponse(
+        { ok: false, ticker, error: err instanceof Error ? err.message : String(err) },
+        502,
+      );
+    }
   }
 
   return jsonResponse({ error: 'Not found' }, 404);

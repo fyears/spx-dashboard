@@ -82,6 +82,11 @@ interface RawStockQuote {
   pre_market?: RawSessionPrice;
   after_market?: RawSessionPrice;
   overnight?: RawSessionPrice;
+  option_ex_data?: {
+    implied_volatility?: number;
+    strike_price?: number;
+    option_type?: string;
+  };
 }
 
 interface RawHistoryRow {
@@ -93,6 +98,7 @@ interface RawHistoryRow {
   close?: number;
   last_close?: number;
   volume?: number;
+  implied_volatility?: number;
   name?: string;
   sc_name?: string;
 }
@@ -425,6 +431,40 @@ export class FutuCloudRestClient {
     for (const item of data.market_state_list ?? []) {
       const upper = (item.market_state || 'UNKNOWN').toUpperCase();
       out[item.code] = { state: upper, active: ACTIVE_MARKET_STATES.has(upper) };
+    }
+    return out;
+  }
+
+  async fetchOptionQuotes(
+    symbols: string[],
+  ): Promise<Map<string, { lastPrice: number; impliedVolatility: number | null; dataTimeMs: number }>> {
+    const out = new Map<
+      string,
+      { lastPrice: number; impliedVolatility: number | null; dataTimeMs: number }
+    >();
+    if (symbols.length === 0) return out;
+    const { data } = await this.call<{ quote_list?: RawStockQuote[] }>(
+      'POST',
+      '/api/v1.0/quote/stock-quote',
+      { body: { code_list: symbols } },
+    );
+    for (const item of data.quote_list ?? []) {
+      if (!item.code || typeof item.last_price !== 'number' || item.last_price <= 0) continue;
+      const rawDataTime = Number(item.data_time ?? 0);
+      const dataTimeMs =
+        Number.isFinite(rawDataTime) && rawDataTime > 0
+          ? rawDataTime > 1e11
+            ? rawDataTime
+            : rawDataTime * 1000
+          : Date.now();
+      const ivRaw = item.option_ex_data?.implied_volatility;
+      const impliedVolatility =
+        typeof ivRaw === 'number' && Number.isFinite(ivRaw) && ivRaw > 0 ? ivRaw : null;
+      out.set(item.code, {
+        lastPrice: item.last_price,
+        impliedVolatility,
+        dataTimeMs,
+      });
     }
     return out;
   }

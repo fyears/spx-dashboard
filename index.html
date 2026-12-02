@@ -35,6 +35,20 @@
               <button type="button" class="sym-btn" data-sym="US..NDX">NDX</button>
               <button type="button" class="sym-btn" data-sym="US.NQmain">NQ</button>
               <button type="button" class="sym-btn" data-sym="US.QQQ">QQQ</button>
+              <span class="sym-div" id="stock-div"></span>
+              <span class="stock-chips" id="stock-chips"></span>
+              <form class="stock-form" id="stock-form" autocomplete="off">
+                <input
+                  type="text"
+                  class="stock-input"
+                  id="stock-input"
+                  placeholder="+ 个股"
+                  maxlength="12"
+                  spellcheck="false"
+                  autocapitalize="characters"
+                  title="输入任意美股代码后回车（如 AAPL、NVDA、BRK.B）。行情正常拉取；热力图 / ATM 默认不加载，需手动开启"
+                />
+              </form>
             </div>
           </div>
 
@@ -97,6 +111,12 @@
           </button>
           <button type="button" class="tv-toggle-btn" id="toggle-heatmap-btn" title="叠加/关闭 Dealer GEX Heatmap（兼容 1m / 5m K线）">
             Heatmap
+          </button>
+          <button type="button" class="tv-toggle-btn" id="toggle-straddle-btn" title="叠加/关闭 0DTE ATM Straddle 曲线（Futu API，1:1 锁定主图比例，起点锚定当天常规时段高低点中位）">
+            Straddle
+          </button>
+          <button type="button" class="tv-toggle-btn active" id="toggle-straddle-autofill-btn" title="开启/关闭 Straddle 可视界面自动补录（拖动/缩放图表时自动通过 Futu API 补齐视野内缺失点位）">
+            自动补录
           </button>
           <button type="button" class="tv-toggle-btn" id="toggle-vrvp-btn" title="叠加/关闭 VRVP 可视范围成交量分布 (Visible Range Volume Profile)">
             VRVP
@@ -328,11 +348,11 @@
               <label class="tv-inline-check"><input type="checkbox" id="hm-poll-spx" /><span>SPX</span></label>
               <label class="tv-inline-check"><input type="checkbox" id="hm-poll-spy" /><span>SPY</span></label>
               <label class="tv-inline-check"><input type="checkbox" id="hm-poll-qqq" /><span>QQQ</span></label>
-              <button type="button" class="tv-btn-sm" id="hm-fetch-opening-gex-btn" style="margin-left:auto;" title="拉取当前查看交易日（或今日）开盘 09:31 ET（及收盘前 15:59 ET）1m Dealer GEX，耗费夜航社 Credit（DB 已缓存则 0 消耗）">拉取 09:31 1m GEX</button>
+              <button type="button" class="tv-btn-sm" id="hm-fetch-opening-gex-btn" style="margin-left:auto;" title="拉取当前查看交易日（或今日）开盘第一分钟 09:31 ET 1m Dealer GEX，耗费夜航社 Credit（DB 已缓存则 0 消耗）">拉取 09:31 1m GEX</button>
               <button type="button" class="tv-btn-sm" id="hm-poll-now-btn">立即探测一次</button>
             </div>
             <div class="hm-note-small">
-              机制：5m 采样点（如 10:00~10:04:59）取 10:04 终值，并于 10:05 ET 后发布。轮询器在 5m 收线 +2s 携带 <code>ETag</code> 探测；未就绪 <code>503</code> 与未更新 <code>304</code> 均 <strong>0 扣费</strong>，命中即停。另在交易日 <code>09:31 ET</code> 与收盘前 <code>15:59 ET</code> 各拉 1 次 <strong>1m Dealer GEX</strong>（仅此 2 点/日，绝不拉全天）以判定 <code>+Gamma日 / -Gamma日</code> 并显示在图表左上角标题栏。单标的整天约 <strong>80 credits/日</strong>（同时勾选 SPX+SPY+QQQ 约 <strong>240 credits/日</strong>）。
+              机制：5m 采样点（如 10:00~10:04:59）取 10:04 终值，并于 10:05 ET 后发布。轮询器在 5m 收线 +2s 携带 <code>ETag</code> 探测；未就绪 <code>503</code> 与未更新 <code>304</code> 均 <strong>0 扣费</strong>，命中即停。另仅在交易日开盘第一分钟 <code>09:31 ET</code> 拉 1 次 <strong>1m Dealer GEX</strong>（每日仅此 1 点，绝不拉全天）以判定 <code>+Gamma日 / -Gamma日</code> 并显示在图表左上角标题栏。单标的整天约 <strong>79 credits/日</strong>（同时勾选 SPX+SPY+QQQ 约 <strong>237 credits/日</strong>）。
             </div>
             <div class="hm-poll-status" id="hm-poll-status-line">轮询状态：未开启</div>
           </div>
@@ -474,6 +494,22 @@
               </button>
             </div>
           </div>
+          <div class="tv-sheet-section" id="mob-stock-section">
+            <div class="tv-sheet-label">个股（热力图 / ATM 默认不加载）</div>
+            <form class="stock-form stock-form-mob" id="mob-stock-form" autocomplete="off">
+              <input
+                type="text"
+                class="stock-input"
+                id="mob-stock-input"
+                placeholder="输入美股代码，如 AAPL"
+                maxlength="12"
+                spellcheck="false"
+                autocapitalize="characters"
+              />
+              <button type="submit" class="tv-chip-btn">切换</button>
+            </form>
+            <div class="tv-sheet-grid cols-3" id="mob-stock-grid"></div>
+          </div>
         </div>
       </div>
 
@@ -534,6 +570,14 @@
               <button type="button" class="tv-sheet-toggle" id="mob-toggle-heatmap">
                 <span>Heatmap</span>
                 <span class="tv-sheet-pill">关</span>
+              </button>
+              <button type="button" class="tv-sheet-toggle" id="mob-toggle-straddle">
+                <span>ATM Straddle</span>
+                <span class="tv-sheet-pill">关</span>
+              </button>
+              <button type="button" class="tv-sheet-toggle active" id="mob-toggle-straddle-autofill">
+                <span>Straddle 自动补录</span>
+                <span class="tv-sheet-pill">开</span>
               </button>
               <button type="button" class="tv-sheet-toggle" id="mob-toggle-vrvp">
                 <span>VRVP</span>

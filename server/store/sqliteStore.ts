@@ -2,12 +2,14 @@ import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AtmStraddlePoint,
   CandleBar,
   DailyMapping,
   StorageInstrument,
   StorageStatsResponse,
   StorageSymbolStat,
   StoredKeyLevel,
+  StraddleTicker,
 } from '../../shared/types.ts';
 import {
   DEFAULT_INSTRUMENTS,
@@ -97,6 +99,25 @@ export class SqliteMarketStore implements MarketStore {
 
       CREATE INDEX IF NOT EXISTS idx_key_levels_sym_date
         ON key_levels(symbol, trade_date);
+
+      CREATE TABLE IF NOT EXISTS atm_straddle_1m (
+        ticker TEXT NOT NULL,
+        time_sec INTEGER NOT NULL,
+        session_date TEXT NOT NULL,
+        strike REAL NOT NULL,
+        spot REAL NOT NULL,
+        call_price REAL NOT NULL,
+        put_price REAL NOT NULL,
+        straddle REAL NOT NULL,
+        call_iv REAL,
+        put_iv REAL,
+        source TEXT NOT NULL DEFAULT 'futu-1m',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (ticker, time_sec)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_atm_straddle_lookup
+        ON atm_straddle_1m(ticker, session_date, time_sec);
     `);
 
     const seedStmt = this.db.prepare(`
@@ -713,5 +734,79 @@ export class SqliteMarketStore implements MarketStore {
     }
     const res = this.db.prepare('DELETE FROM key_levels WHERE symbol = ?').run(symbol);
     return Number(res.changes ?? 0);
+  }
+
+  async upsertStraddlePoints(points: readonly AtmStraddlePoint[]): Promise<number> {
+    if (points.length === 0) return 0;
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO atm_straddle_1m
+        (ticker, time_sec, session_date, strike, spot, call_price, put_price, straddle, call_iv, put_iv, source, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.db.exec('BEGIN');
+    try {
+      for (const p of points) {
+        stmt.run(
+          p.ticker,
+          Math.floor(p.timeSec),
+          p.sessionDate,
+          p.strike,
+          p.spot,
+          p.callPrice,
+          p.putPrice,
+          p.straddle,
+          p.callIv,
+          p.putIv,
+          p.source ?? 'futu-1m',
+          now,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return points.length;
+  }
+
+  async getStraddleRange(
+    ticker: StraddleTicker,
+    fromSec: number,
+    toSec: number,
+  ): Promise<AtmStraddlePoint[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT ticker, time_sec, session_date, strike, spot, call_price, put_price, straddle, call_iv, put_iv, source
+         FROM atm_straddle_1m
+         WHERE ticker = ? AND time_sec >= ? AND time_sec <= ?
+         ORDER BY time_sec ASC`,
+      )
+      .all(ticker, Math.floor(fromSec), Math.ceil(toSec)) as Array<{
+      ticker: StraddleTicker;
+      time_sec: number;
+      session_date: string;
+      strike: number;
+      spot: number;
+      call_price: number;
+      put_price: number;
+      straddle: number;
+      call_iv: number | null;
+      put_iv: number | null;
+      source: string;
+    }>;
+    return rows.map((r) => ({
+      ticker: r.ticker,
+      timeSec: Number(r.time_sec),
+      sessionDate: r.session_date,
+      strike: Number(r.strike),
+      spot: Number(r.spot),
+      callPrice: Number(r.call_price),
+      putPrice: Number(r.put_price),
+      straddle: Number(r.straddle),
+      callIv: r.call_iv !== null ? Number(r.call_iv) : null,
+      putIv: r.put_iv !== null ? Number(r.put_iv) : null,
+      source: r.source,
+    }));
   }
 }

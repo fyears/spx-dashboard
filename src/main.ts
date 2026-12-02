@@ -11,14 +11,23 @@ import type {
   LevelsApiResponse,
   OpeningDealerGexFetchResponse,
   StorageStatsResponse,
+  StraddleFillInputPoint,
+  StraddleFillResponse,
+  StraddleLiveResponse,
   TickEvent,
   TimeframeKey,
+  ChartSymbol,
   TrackedSymbol,
   TransportStatus,
   VolumeSourceMode,
   YehangsheQuotaInfo,
 } from '../shared/types.ts';
-import { YEHANGSHE_SYMBOLS } from '../shared/types.ts';
+import {
+  isStockSymbol,
+  isYehangsheChartSymbol,
+  normalizeStockTicker,
+  stockSymbolToTicker,
+} from '../shared/types.ts';
 import { UnifiedSpxChartPanel } from './chartPanel.ts';
 import type {
   ChartMode,
@@ -27,6 +36,7 @@ import type {
   HeatmapViewportGapRequest,
   HeatmapViewportGapTask,
   SessionFilterMode,
+  StraddleViewportGapRequest,
   TimezoneId,
 } from './chartPanel.ts';
 import { SmcSettingsPopover, loadSmcOptions, saveSmcOptions } from './smc/index.ts';
@@ -67,6 +77,8 @@ const STORAGE_KEY_YHS_API_KEY = 'spx-dashboard.yehangsheApiKey.v1';
 const STORAGE_KEY_YHS_HEATMAP_KEY = 'spx-dashboard.yehangsheHeatmapKey.v1';
 const STORAGE_KEY_HEATMAP_OPTS = 'spx-dashboard.heatmapOverlay.v2';
 const STORAGE_KEY_HEATMAP_POLL = 'spx-dashboard.heatmapPoll.v1';
+const STORAGE_KEY_STRADDLE_VISIBLE = 'spx-dashboard.straddleVisible.v1';
+const STORAGE_KEY_STRADDLE_AUTOFILL = 'spx-dashboard.straddleAutoFill.v1';
 const STORAGE_KEY_SYMBOL = 'spx-dashboard.symbol.v3';
 const STORAGE_KEY_TIMEFRAME = 'spx-dashboard.timeframe.v3';
 const STORAGE_KEY_TZ = 'spx-dashboard.tz.v3';
@@ -86,6 +98,10 @@ const toggleSessionsBtn = document.getElementById('toggle-sessions-btn') as HTML
 const toggleLevelsBtn = document.getElementById('toggle-levels-btn') as HTMLButtonElement;
 const toggleVwapBtn = document.getElementById('toggle-vwap-btn') as HTMLButtonElement;
 const toggleHeatmapBtn = document.getElementById('toggle-heatmap-btn') as HTMLButtonElement;
+const toggleStraddleBtn = document.getElementById('toggle-straddle-btn') as HTMLButtonElement;
+const toggleStraddleAutofillBtn = document.getElementById(
+  'toggle-straddle-autofill-btn',
+) as HTMLButtonElement;
 const toggleVrvpBtn = document.getElementById('toggle-vrvp-btn') as HTMLButtonElement;
 const toggleSmcBtn = document.getElementById('toggle-smc-btn') as HTMLButtonElement;
 const toggleChartModeBtn = document.getElementById('toggle-chart-mode-btn') as HTMLButtonElement;
@@ -128,6 +144,10 @@ const mobToggleSessions = document.getElementById('mob-toggle-sessions') as HTML
 const mobToggleLevels = document.getElementById('mob-toggle-levels') as HTMLButtonElement;
 const mobToggleVwap = document.getElementById('mob-toggle-vwap') as HTMLButtonElement;
 const mobToggleHeatmap = document.getElementById('mob-toggle-heatmap') as HTMLButtonElement;
+const mobToggleStraddle = document.getElementById('mob-toggle-straddle') as HTMLButtonElement;
+const mobToggleStraddleAutofill = document.getElementById(
+  'mob-toggle-straddle-autofill',
+) as HTMLButtonElement;
 const mobToggleVrvp = document.getElementById('mob-toggle-vrvp') as HTMLButtonElement;
 const mobToggleSmc = document.getElementById('mob-toggle-smc') as HTMLButtonElement;
 const mobToggleChartMode = document.getElementById('mob-toggle-chart-mode') as HTMLButtonElement;
@@ -249,15 +269,39 @@ let heatmapBackfillTimer: number | null = null;
 let clientBackfillRunning = false;
 let autoHeatmapFillRunning = false;
 const attemptedAutoHeatmapKeys = new Set<string>();
+let autoStraddleFillRunning = false;
+let straddleAutoFillEnabled = true;
+let pendingStraddleRecheck = false;
+let straddleCooldownUntilMs = 0;
+let straddleConsecutiveRateLimits = 0;
+let straddleRetryTimer: number | null = null;
+const attemptedAutoStraddleKeys = new Set<string>();
+let straddleLiveTimer: number | null = null;
 let yehangsheWsState: YehangsheWsState = 'disconnected';
 let yehangsheWsDetail = '尚未连接';
 let yehangsheQuotaTimer: number | null = null;
 
-let activeSymbol: TrackedSymbol = 'US..SPX';
+let activeSymbol: ChartSymbol = 'US..SPX';
+/** Hooks installed by init*Controls so a symbol switch can force-reset the heatmap / ATM toggles for single stocks. */
+let heatmapUiSyncHook: (() => void) | null = null;
+let straddleUiSyncHook: ((next: boolean) => void) | null = null;
+/** Index-symbol heatmap / ATM preferences parked while a single stock is displayed (never persisted as "off"). */
+let stockExtrasSaved: {
+  heatmap: boolean;
+  heatmapDte: HeatmapDteFilter;
+  straddle: boolean;
+} | null = null;
+const STOCK_POLL_MS = 8_000;
+const STORAGE_KEY_STOCK_TICKERS = 'spx-dashboard.stockTickers.v1';
+const MAX_RECENT_STOCKS = 8;
 let activeStream: EventSource | null = null;
 let isWorkerRuntime = false;
 let workerPollTimer: number | null = null;
 let streamConnectSeq = 0;
+const MINUTE_CLOSE_BACKFILL_DELAY_MS = 4_000;
+let minuteCloseBackfillTimer: number | null = null;
+let minuteCloseBackfillKey: string | null = null;
+let minuteCloseBackfillDoneKey: string | null = null;
 let futuBrowserWsState: WsConnectionState = 'disconnected';
 let futuBrowserWsDetail = '';
 let liveTradingDate = '';
@@ -323,9 +367,12 @@ let fetchHeatmapStatsFn: (() => Promise<void>) | null = null;
 
 async function runAutoHeatmapViewportFill(req: HeatmapViewportGapRequest): Promise<void> {
   const st = hmPoller.getStatus();
+  const isOnDemandStock =
+    isStockSymbol(activeSymbol) &&
+    heatmapOpts.enabled &&
+    symbolToHeatmapTicker(activeSymbol) === req.ticker;
   if (
-    !st.active ||
-    !st.selectedTickers.includes(req.ticker) ||
+    (!isOnDemandStock && (!st.active || !st.selectedTickers.includes(req.ticker))) ||
     !yehangsheHeatmapApiKey ||
     clientBackfillRunning ||
     autoHeatmapFillRunning
@@ -418,6 +465,174 @@ async function runAutoHeatmapViewportFill(req: HeatmapViewportGapRequest): Promi
 
 panel.onHeatmapViewportGap((req) => {
   void runAutoHeatmapViewportFill(req);
+});
+
+function scheduleStraddleRetry(delayMs: number): void {
+  if (straddleRetryTimer !== null) {
+    window.clearTimeout(straddleRetryTimer);
+    straddleRetryTimer = null;
+  }
+  if (!straddleAutoFillEnabled || !panel.isStraddleVisible()) return;
+  straddleRetryTimer = window.setTimeout(() => {
+    straddleRetryTimer = null;
+    if (straddleAutoFillEnabled && panel.isStraddleVisible()) {
+      panel.triggerStraddleViewportGapCheck(true);
+    }
+  }, Math.max(200, delayMs));
+}
+
+async function runAutoStraddleViewportFill(req: StraddleViewportGapRequest): Promise<void> {
+  if (!straddleAutoFillEnabled || !panel.isStraddleVisible()) {
+    return;
+  }
+  if (autoStraddleFillRunning) {
+    pendingStraddleRecheck = true;
+    return;
+  }
+  const nowMs = Date.now();
+  if (nowMs < straddleCooldownUntilMs) {
+    const waitSec = Math.max(1, Math.ceil((straddleCooldownUntilMs - nowMs) / 1000));
+    panel.setStraddleAutoFillStatus(`⏳ Futu 期权接口冷却中，${waitSec}s 后自动继续补录...`);
+    scheduleStraddleRetry(straddleCooldownUntilMs - nowMs + 250);
+    return;
+  }
+  if (!getStoredFutuOAuth()) {
+    panel.setStraddleAutoFillStatus('需先完成富途授权以自动补录 Straddle');
+    window.setTimeout(() => {
+      if (!autoStraddleFillRunning) panel.setStraddleAutoFillStatus(null);
+    }, 3000);
+    return;
+  }
+
+  const remaining: StraddleFillInputPoint[] = [];
+  for (const pt of req.points) {
+    const k = `${req.ticker}|${pt.timeSec}`;
+    if (attemptedAutoStraddleKeys.has(k)) continue;
+    remaining.push(pt);
+  }
+  if (remaining.length === 0) return;
+
+  autoStraddleFillRunning = true;
+  pendingStraddleRecheck = false;
+  const MAX_BATCHES_PER_PASS = 4;
+  let pendingPoints = remaining;
+  let totalWritten = 0;
+  let hitBlockingError = false;
+  let statusNotice: string | null = null;
+  let retryDelayMs: number | null = null;
+
+  try {
+    for (let batch = 0; batch < MAX_BATCHES_PER_PASS && pendingPoints.length > 0; batch++) {
+      if (!straddleAutoFillEnabled || !panel.isStraddleVisible()) break;
+      panel.setStraddleAutoFillStatus(
+        `⏳ 自动补录 ${req.ticker} Straddle (已补 ${totalWritten} 点)...`,
+      );
+      const res = await fetch('/api/straddle/fill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ticker: req.ticker,
+          points: pendingPoints,
+          maxStrikes: 2,
+        }),
+      });
+      if (res.status === 401) {
+        statusNotice = '需先完成富途授权以补录 Straddle';
+        hitBlockingError = true;
+        break;
+      }
+      if (res.status === 403) {
+        statusNotice = '当前富途账号无期权行情权限';
+        hitBlockingError = true;
+        break;
+      }
+      const data = (await res.json().catch(() => ({}))) as Partial<StraddleFillResponse>;
+      const received = Array.isArray(data.points) ? data.points : [];
+      if (received.length > 0) {
+        totalWritten += received.length;
+        panel.mergeStraddlePoints(req.ticker, received);
+      }
+      const coveredList =
+        Array.isArray(data.attemptedTimeSecs) && data.attemptedTimeSecs.length > 0
+          ? data.attemptedTimeSecs
+          : received.map((p) => p.timeSec);
+      const covered = new Set(coveredList);
+      for (const sec of covered) {
+        attemptedAutoStraddleKeys.add(`${req.ticker}|${sec}`);
+      }
+      pendingPoints = pendingPoints.filter((p) => !covered.has(p.timeSec));
+
+      if (res.status === 429 || data.rateLimited) {
+        straddleConsecutiveRateLimits += 1;
+        const retrySec = Math.min(
+          45,
+          (data.retryAfterSec ?? 15) * Math.min(3, straddleConsecutiveRateLimits),
+        );
+        straddleCooldownUntilMs = Date.now() + retrySec * 1000;
+        retryDelayMs = retrySec * 1000 + 250;
+        statusNotice = `⏳ Futu 期权接口限频，${retrySec}s 后自动继续补录...`;
+        hitBlockingError = true;
+        break;
+      }
+
+      if (!res.ok || data.ok === false) {
+        hitBlockingError = true;
+        break;
+      }
+
+      straddleConsecutiveRateLimits = 0;
+      if (covered.size === 0) {
+        break;
+      }
+      const remStrikes = typeof data.remainingStrikes === 'number' ? data.remainingStrikes : 0;
+      panel.setStraddleAutoFillStatus(
+        `⏳ 自动补录 ${req.ticker} Straddle (已补 ${totalWritten} 点${remStrikes > 0 ? `，剩余 ${remStrikes} 档` : ''})...`,
+      );
+      if (data.done || pendingPoints.length === 0) {
+        break;
+      }
+      await new Promise<void>((r) => window.setTimeout(r, 1200));
+    }
+  } catch (err) {
+    console.warn('[straddle:auto-fill]', err);
+    hitBlockingError = true;
+  } finally {
+    autoStraddleFillRunning = false;
+    if (retryDelayMs !== null && straddleAutoFillEnabled && panel.isStraddleVisible()) {
+      panel.setStraddleAutoFillStatus(statusNotice);
+      scheduleStraddleRetry(retryDelayMs);
+    } else {
+      const needFollowup =
+        !hitBlockingError &&
+        straddleAutoFillEnabled &&
+        panel.isStraddleVisible() &&
+        (pendingStraddleRecheck || pendingPoints.length > 0);
+      if (needFollowup) {
+        pendingStraddleRecheck = false;
+        window.setTimeout(() => {
+          panel.triggerStraddleViewportGapCheck(true);
+        }, 1200);
+      } else if (statusNotice) {
+        panel.setStraddleAutoFillStatus(statusNotice);
+        window.setTimeout(() => {
+          if (!autoStraddleFillRunning) panel.setStraddleAutoFillStatus(null);
+        }, 3500);
+      } else if (totalWritten > 0) {
+        panel.setStraddleAutoFillStatus(
+          `✅ 视野内 ${req.ticker} Straddle 补录完成 (+${totalWritten} 点)`,
+        );
+        window.setTimeout(() => {
+          if (!autoStraddleFillRunning) panel.setStraddleAutoFillStatus(null);
+        }, 2200);
+      } else {
+        panel.setStraddleAutoFillStatus(null);
+      }
+    }
+  }
+}
+
+panel.onStraddleViewportGap((req) => {
+  void runAutoStraddleViewportFill(req);
 });
 
 const yhsWsPersister = new YehangsheWsPersister();
@@ -697,26 +912,147 @@ function stopYehangsheQuotaHourlyPolling(): void {
   }
 }
 
+function cancelMinuteCloseBackfill(): void {
+  if (minuteCloseBackfillTimer !== null) {
+    window.clearTimeout(minuteCloseBackfillTimer);
+    minuteCloseBackfillTimer = null;
+  }
+  minuteCloseBackfillKey = null;
+}
+
+async function runMinuteCloseBackfill(
+  provider: DataProvider,
+  symbol: ChartSymbol,
+  key: string,
+  isRetry: boolean,
+): Promise<void> {
+  minuteCloseBackfillTimer = null;
+  minuteCloseBackfillKey = null;
+  if (activeProvider !== provider || activeSymbol !== symbol) return;
+  if (provider === 'yehangshe' && !yehangsheApiKey) return;
+  if (provider === 'futu' && !getStoredFutuOAuth() && !latestTransport?.oauthAuthorized) return;
+
+  minuteCloseBackfillDoneKey = key;
+  try {
+    const headers: Record<string, string> = {};
+    const qsParts = [
+      `symbol=${encodeURIComponent(symbol)}`,
+      `provider=${encodeURIComponent(provider)}`,
+      'auto=1',
+      'scope=minute',
+    ];
+    if (provider === 'yehangshe') {
+      headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
+      const includeSpy =
+        symbol !== 'US..SPX' || volSourceYhs === 'etf' || dataFilter === 'with-synth';
+      qsParts.push(`includeSpy=${includeSpy ? '1' : '0'}`);
+    }
+    const res = await fetch(`/api/refresh?${qsParts.join('&')}`, {
+      method: 'POST',
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const snap = (await res.json()) as DashboardSnapshot;
+    if (activeProvider !== provider || activeSymbol !== symbol) return;
+    if (provider === 'futu') {
+      futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
+      renderTransportStatus(snap.transport, snap.live.liveTradingDate);
+    } else {
+      liveTradingDate = snap.live.liveTradingDate;
+      if (snap.yehangsheQuota) renderYehangsheQuota(snap.yehangsheQuota);
+    }
+    panel.applySnapshot(snap);
+  } catch (err) {
+    console.warn('[auto-minute-backfill]', err);
+    if (!isRetry && activeProvider === provider && activeSymbol === symbol) {
+      minuteCloseBackfillDoneKey = null;
+      minuteCloseBackfillKey = key;
+      minuteCloseBackfillTimer = window.setTimeout(() => {
+        void runMinuteCloseBackfill(provider, symbol, key, true);
+      }, 5_000);
+    }
+  }
+}
+
+/**
+ * Single stocks never auto-load the dealer heatmap or the ATM straddle (credits / option-quote cost).
+ * Switching to a stock parks the index preferences and shows both overlays as OFF; the user turns them on
+ * explicitly. Switching back to an index/ETF family symbol restores the parked preferences.
+ */
+function enforceStockExtrasPolicy(): void {
+  if (!heatmapUiSyncHook || !straddleUiSyncHook) return;
+  if (isStockSymbol(activeSymbol)) {
+    if (!stockExtrasSaved) {
+      stockExtrasSaved = {
+        heatmap: heatmapOpts.enabled,
+        heatmapDte: heatmapOpts.dte,
+        straddle: panel.isStraddleVisible(),
+      };
+    }
+    heatmapOpts.enabled = false;
+    heatmapOpts.dte = 'all';
+    heatmapUiSyncHook();
+    straddleUiSyncHook(false);
+  } else if (stockExtrasSaved) {
+    const saved = stockExtrasSaved;
+    stockExtrasSaved = null;
+    heatmapOpts.enabled = saved.heatmap;
+    heatmapOpts.dte = saved.heatmapDte;
+    heatmapUiSyncHook();
+    straddleUiSyncHook(saved.straddle);
+  }
+}
+
+function scheduleMinuteCloseBackfill(
+  provider: DataProvider,
+  symbol: ChartSymbol,
+  snap: DashboardSnapshot,
+  requestStartedAtMs: number,
+): void {
+  // Single stocks are re-polled every few seconds; no minute-close server backfill needed.
+  if (isStockSymbol(symbol)) return;
+  if (snap.live.marketPhase === 'CLOSED') return;
+  if (provider === 'yehangshe' && !yehangsheApiKey) return;
+  if (provider === 'futu' && !snap.transport.oauthAuthorized && !getStoredFutuOAuth()) return;
+
+  const loadedMinuteSec = Math.floor(requestStartedAtMs / 60_000) * 60;
+  const key = `${provider}|${symbol}|${loadedMinuteSec}`;
+  if (minuteCloseBackfillDoneKey === key || minuteCloseBackfillKey === key) return;
+
+  cancelMinuteCloseBackfill();
+  minuteCloseBackfillKey = key;
+  const targetMs = (loadedMinuteSec + 60) * 1000 + MINUTE_CLOSE_BACKFILL_DELAY_MS;
+  const delayMs = Math.max(1500, targetMs - Date.now());
+  minuteCloseBackfillTimer = window.setTimeout(() => {
+    void runMinuteCloseBackfill(provider, symbol, key, false);
+  }, delayMs);
+}
+
 async function loadYehangsheSnapshot(): Promise<void> {
+  const snapSymbol = activeSymbol;
+  const requestStartedAtMs = Date.now();
   try {
     const headers: Record<string, string> = {};
     if (yehangsheApiKey) {
       headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
     }
     const includeSpy =
-      activeSymbol !== 'US..SPX' || volSourceYhs === 'etf' || dataFilter === 'with-synth';
+      snapSymbol !== 'US..SPX' || volSourceYhs === 'etf' || dataFilter === 'with-synth';
     const res = await fetch(
-      `/api/snapshot?symbol=${encodeURIComponent(activeSymbol)}&provider=yehangshe&includeSpy=${includeSpy ? '1' : '0'}`,
+      `/api/snapshot?symbol=${encodeURIComponent(snapSymbol)}&provider=yehangshe&includeSpy=${includeSpy ? '1' : '0'}`,
       { headers },
     );
     if (!res.ok) return;
     const snap = (await res.json()) as DashboardSnapshot;
-    if (activeProvider !== 'yehangshe') return;
+    if (activeProvider !== 'yehangshe' || activeSymbol !== snapSymbol) return;
     liveTradingDate = snap.live.liveTradingDate;
     if (snap.yehangsheQuota) {
       renderYehangsheQuota(snap.yehangsheQuota);
     }
     panel.applySnapshot(snap);
+    scheduleMinuteCloseBackfill('yehangshe', snapSymbol, snap, requestStartedAtMs);
     void fetchStorageStats();
   } catch (err) {
     console.warn('[yehangshe:snapshot]', err);
@@ -889,9 +1225,9 @@ function initToolbarControls(): void {
     'US.QQQ',
   ];
   try {
-    const savedSym = localStorage.getItem(STORAGE_KEY_SYMBOL) as TrackedSymbol | null;
-    if (savedSym && validSyms.includes(savedSym)) {
-      activeSymbol = savedSym;
+    const savedSym = localStorage.getItem(STORAGE_KEY_SYMBOL);
+    if (savedSym && (validSyms.includes(savedSym as TrackedSymbol) || isStockSymbol(savedSym))) {
+      activeSymbol = savedSym as ChartSymbol;
     }
     const savedVolFutu = localStorage.getItem(STORAGE_KEY_VOL_FUTU) as VolumeSourceMode | null;
     if (savedVolFutu === 'self' || savedVolFutu === 'future' || savedVolFutu === 'etf') {
@@ -988,7 +1324,7 @@ function initToolbarControls(): void {
   const mobProviderBtns = Array.from(
     mobProviderGroup.querySelectorAll<HTMLButtonElement>('[data-provider]'),
   );
-  const SYMBOL_SHORT_LABELS: Record<TrackedSymbol, string> = {
+  const SYMBOL_SHORT_LABELS: Record<string, string> = {
     'US..SPX': 'SPX',
     'US.ESmain': 'ES',
     'US.SPY': 'SPY',
@@ -997,17 +1333,178 @@ function initToolbarControls(): void {
     'US.QQQ': 'QQQ',
   };
 
+  // ---- Arbitrary single-stock tickers (Futu quotes only; heatmap / ATM are opt-in) ----
+  const stockDiv = document.getElementById('stock-div')!;
+  const stockChipsEl = document.getElementById('stock-chips')!;
+  const stockForm = document.getElementById('stock-form') as HTMLFormElement;
+  const stockInput = document.getElementById('stock-input') as HTMLInputElement;
+  const mobStockSection = document.getElementById('mob-stock-section')!;
+  const mobStockForm = document.getElementById('mob-stock-form') as HTMLFormElement;
+  const mobStockInput = document.getElementById('mob-stock-input') as HTMLInputElement;
+  const mobStockGrid = document.getElementById('mob-stock-grid')!;
+
+  let recentStocks: string[] = [];
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_STOCK_TICKERS) ?? '[]') as unknown;
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        const tk = typeof item === 'string' ? normalizeStockTicker(item) : null;
+        if (tk && !recentStocks.includes(tk)) recentStocks.push(tk);
+      }
+      recentStocks = recentStocks.slice(0, MAX_RECENT_STOCKS);
+    }
+  } catch {
+    recentStocks = [];
+  }
+  if (isStockSymbol(activeSymbol) && !recentStocks.includes(stockSymbolToTicker(activeSymbol))) {
+    recentStocks.unshift(stockSymbolToTicker(activeSymbol));
+    recentStocks = recentStocks.slice(0, MAX_RECENT_STOCKS);
+  }
+
+  const persistRecentStocks = () => {
+    try {
+      localStorage.setItem(STORAGE_KEY_STOCK_TICKERS, JSON.stringify(recentStocks));
+    } catch {
+      // ignore
+    }
+  };
+
+  const syncSymbolActiveState = (target: ChartSymbol) => {
+    for (const btn of symGroup.querySelectorAll<HTMLButtonElement>('.sym-btn')) {
+      btn.classList.toggle('active', btn.dataset.sym === target);
+    }
+    for (const card of mobSymCards) {
+      card.classList.toggle('active', card.dataset.sym === target);
+    }
+    for (const card of mobStockGrid.querySelectorAll<HTMLButtonElement>('[data-sym]')) {
+      card.classList.toggle('active', card.dataset.sym === target);
+    }
+  };
+
+  const renderStockChips = () => {
+    stockChipsEl.replaceChildren();
+    mobStockGrid.replaceChildren();
+    for (const tk of recentStocks) {
+      const sym = `US.${tk}`;
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'sym-btn stock-chip';
+      chip.dataset.sym = sym;
+      chip.title = `${tk}`;
+      chip.append(document.createTextNode(tk));
+      const x = document.createElement('span');
+      x.className = 'stock-chip-x';
+      x.dataset.remove = tk;
+      x.textContent = '\u00d7';
+      chip.append(x);
+      stockChipsEl.append(chip);
+
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'tv-sheet-card';
+      card.dataset.sym = sym;
+      const title = document.createElement('span');
+      title.className = 'tv-sheet-card-title';
+      title.textContent = tk;
+      card.append(title);
+      mobStockGrid.append(card);
+    }
+    syncSymbolActiveState(activeSymbol);
+  };
+
+  const rememberStock = (tk: string) => {
+    if (recentStocks[0] !== tk) {
+      recentStocks = [tk, ...recentStocks.filter((x) => x !== tk)].slice(0, MAX_RECENT_STOCKS);
+    }
+    persistRecentStocks();
+    renderStockChips();
+  };
+
+  const forgetStock = (tk: string) => {
+    recentStocks = recentStocks.filter((x) => x !== tk);
+    persistRecentStocks();
+    if (activeSymbol === `US.${tk}`) {
+      applySymbol('US..SPX', true);
+    }
+    renderStockChips();
+  };
+
+  const FAMILY_ALIASES: Record<string, TrackedSymbol> = {
+    SPX: 'US..SPX',
+    NDX: 'US..NDX',
+    ES: 'US.ESmain',
+    ESMAIN: 'US.ESmain',
+    NQ: 'US.NQmain',
+    NQMAIN: 'US.NQmain',
+    SPY: 'US.SPY',
+    QQQ: 'US.QQQ',
+  };
+
+  const submitStock = (input: HTMLInputElement) => {
+    const tk = normalizeStockTicker(input.value);
+    if (!tk) {
+      input.classList.remove('invalid');
+      void input.offsetWidth;
+      input.classList.add('invalid');
+      window.setTimeout(() => input.classList.remove('invalid'), 600);
+      return;
+    }
+    input.value = '';
+    input.blur();
+    mobileSymSheet.classList.add('hidden');
+    const canonical: ChartSymbol = FAMILY_ALIASES[tk] ?? `US.${tk}`;
+    if (activeProvider === 'yehangshe' && !isYehangsheChartSymbol(canonical)) {
+      // Stocks and futures/NDX are Futu-only: switch provider first (applyProvider re-reads activeSymbol).
+      applyProvider('futu', false);
+    }
+    if (activeSymbol !== canonical) {
+      applySymbol(canonical, true);
+    } else if (isStockSymbol(canonical)) {
+      rememberStock(tk);
+    }
+  };
+
+  const onStockChipClick = (ev: Event) => {
+    const el = ev.target as HTMLElement;
+    const rm = el.closest<HTMLElement>('[data-remove]');
+    if (rm?.dataset.remove) {
+      ev.stopPropagation();
+      forgetStock(rm.dataset.remove);
+      return;
+    }
+    const sym = el.closest<HTMLElement>('[data-sym]')?.dataset.sym as ChartSymbol | undefined;
+    if (sym && sym !== activeSymbol) {
+      applySymbol(sym, true);
+    }
+    mobileSymSheet.classList.add('hidden');
+  };
+  stockChipsEl.addEventListener('click', onStockChipClick);
+  mobStockGrid.addEventListener('click', onStockChipClick);
+  stockForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    submitStock(stockInput);
+  });
+  mobStockForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    submitStock(mobStockInput);
+  });
+  renderStockChips();
+
   const syncSymbolButtonsForProvider = () => {
     const isYhs = activeProvider === 'yehangshe';
     symFamilyDiv.classList.toggle('hidden', isYhs);
+    stockDiv.classList.toggle('hidden', isYhs);
+    stockChipsEl.classList.toggle('hidden', isYhs);
+    stockForm.classList.toggle('hidden', isYhs);
+    mobStockSection.classList.toggle('hidden', isYhs);
     for (const btn of symButtons) {
       const sym = btn.dataset.sym as TrackedSymbol | undefined;
-      const supported = !isYhs || (sym !== undefined && YEHANGSHE_SYMBOLS.includes(sym));
+      const supported = !isYhs || (sym !== undefined && isYehangsheChartSymbol(sym));
       btn.classList.toggle('hidden', !supported);
     }
     for (const card of mobSymCards) {
       const sym = card.dataset.sym as TrackedSymbol | undefined;
-      const supported = !isYhs || (sym !== undefined && YEHANGSHE_SYMBOLS.includes(sym));
+      const supported = !isYhs || (sym !== undefined && isYehangsheChartSymbol(sym));
       card.classList.toggle('hidden', !supported);
     }
     mobileProviderLabel.textContent = isYhs ? '夜航社' : 'Futu';
@@ -1016,21 +1513,21 @@ function initToolbarControls(): void {
     }
   };
 
-  const applySymbol = (sym: TrackedSymbol, reconnect: boolean) => {
+  const applySymbol = (sym: ChartSymbol, reconnect: boolean) => {
     const target =
-      activeProvider === 'yehangshe' && !YEHANGSHE_SYMBOLS.includes(sym)
+      activeProvider === 'yehangshe' && !isYehangsheChartSymbol(sym)
         ? sym === 'US..NDX' || sym === 'US.NQmain'
           ? 'US.QQQ'
           : 'US..SPX'
         : sym;
     activeSymbol = target;
-    for (const btn of symButtons) {
-      btn.classList.toggle('active', btn.dataset.sym === target);
+    if (isStockSymbol(target)) {
+      rememberStock(stockSymbolToTicker(target));
     }
-    for (const card of mobSymCards) {
-      card.classList.toggle('active', card.dataset.sym === target);
-    }
-    mobileSymLabel.textContent = SYMBOL_SHORT_LABELS[target] ?? target;
+    syncSymbolActiveState(target);
+    mobileSymLabel.textContent = isStockSymbol(target)
+      ? stockSymbolToTicker(target)
+      : (SYMBOL_SHORT_LABELS[target] ?? target);
     panel.setActiveSymbol(target);
     hmPoller.configure({ activeSymbol: target });
     syncVolSourceControl();
@@ -1040,7 +1537,10 @@ function initToolbarControls(): void {
       // ignore
     }
     renderKeyLevels();
+    // Single stocks: heatmap / ATM straddle start unloaded until the user explicitly turns them on.
+    enforceStockExtrasPolicy();
     if (reconnect) {
+      cancelMinuteCloseBackfill();
       if (activeProvider === 'yehangshe') {
         void loadYehangsheSnapshot();
       } else {
@@ -1050,6 +1550,7 @@ function initToolbarControls(): void {
   };
 
   const applyProvider = (provider: DataProvider, interactive: boolean) => {
+    cancelMinuteCloseBackfill();
     const previousProvider = activeProvider;
     activeProvider = provider;
     for (const btn of providerButtons) {
@@ -1068,7 +1569,7 @@ function initToolbarControls(): void {
 
     if (provider === 'yehangshe') {
       stopFutuStreamAndWs();
-      if (!YEHANGSHE_SYMBOLS.includes(activeSymbol)) {
+      if (!isYehangsheChartSymbol(activeSymbol)) {
         applySymbol(
           activeSymbol === 'US..NDX' || activeSymbol === 'US.NQmain' ? 'US.QQQ' : 'US..SPX',
           false,
@@ -1515,6 +2016,8 @@ function initToolbarControls(): void {
   });
 
   mobToggleHeatmap.addEventListener('click', () => toggleHeatmapBtn.click());
+  mobToggleStraddle.addEventListener('click', () => toggleStraddleBtn.click());
+  mobToggleStraddleAutofill.addEventListener('click', () => toggleStraddleAutofillBtn.click());
   mobToggleVrvp.addEventListener('click', () => toggleVrvpBtn.click());
   mobToggleSmc.addEventListener('click', () => toggleSmcBtn.click());
   mobVrvpSettingsBtn.addEventListener('click', () => {
@@ -1687,7 +2190,7 @@ async function triggerBackfill(symbols: string[], days: number): Promise<void> {
     }
     const targetSymbols =
       activeProvider === 'yehangshe'
-        ? symbols.filter((s) => YEHANGSHE_SYMBOLS.includes(s as TrackedSymbol))
+        ? symbols.filter((s) => isYehangsheChartSymbol(s))
         : symbols;
     const res = await fetch('/api/storage/backfill', {
       method: 'POST',
@@ -1735,6 +2238,7 @@ function initStoragePanel(): void {
 }
 
 function stopFutuStreamAndWs(): void {
+  cancelMinuteCloseBackfill();
   streamConnectSeq += 1;
   if (activeStream) {
     activeStream.close();
@@ -1796,7 +2300,7 @@ function renderTransportStatus(transport: TransportStatus, tradingDate: string):
 
 function scheduleWorkerSnapshotPoll(
   seq: number,
-  streamSymbol: TrackedSymbol,
+  streamSymbol: ChartSymbol,
   retryDelayMs?: number,
 ): void {
   if (workerPollTimer !== null) {
@@ -1805,7 +2309,9 @@ function scheduleWorkerSnapshotPoll(
   }
   const delayMs =
     retryDelayMs ??
-    (futuBrowserWsState === 'connected'
+    (isStockSymbol(streamSymbol)
+      ? STOCK_POLL_MS
+      : futuBrowserWsState === 'connected'
       ? 30_000
       : getStoredFutuOAuth()
         ? 15_000
@@ -1821,10 +2327,11 @@ function scheduleWorkerSnapshotPoll(
 
 async function fetchFutuWorkerSnapshot(
   seq: number,
-  streamSymbol: TrackedSymbol,
+  streamSymbol: ChartSymbol,
   repairVol = false,
   incremental = false,
 ): Promise<boolean> {
+  const requestStartedAtMs = Date.now();
   try {
     const qsParts: string[] = [];
     if (repairVol) qsParts.push('repairVol=1');
@@ -1844,7 +2351,7 @@ async function fetchFutuWorkerSnapshot(
     }
     if (!res.ok) {
       connDot.className = 'dot offline';
-      if (isWorkerRuntime) scheduleWorkerSnapshotPoll(seq, streamSymbol, 5000);
+      if (isWorkerRuntime || isStockSymbol(streamSymbol)) scheduleWorkerSnapshotPoll(seq, streamSymbol, 5000);
       return false;
     }
     const snap = (await res.json()) as DashboardSnapshot;
@@ -1852,6 +2359,9 @@ async function fetchFutuWorkerSnapshot(
     futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
     renderTransportStatus(snap.transport, snap.live.liveTradingDate);
     panel.applySnapshot(snap);
+    if (!incremental) {
+      scheduleMinuteCloseBackfill('futu', streamSymbol, snap, requestStartedAtMs);
+    }
 
     if (isWorkerRuntime) {
       if (snap.transport.oauthAuthorized || getStoredFutuOAuth()) {
@@ -1860,12 +2370,16 @@ async function fetchFutuWorkerSnapshot(
         futuBrowserWsClient.stop('未授权');
       }
       scheduleWorkerSnapshotPoll(seq, streamSymbol);
+    } else if (isStockSymbol(streamSymbol)) {
+      // Single stocks have no SSE/WS channel: plain polling (visible state shown via the dot).
+      connDot.className = 'dot live';
+      scheduleWorkerSnapshotPoll(seq, streamSymbol);
     }
     return true;
   } catch {
     if (seq !== streamConnectSeq || activeProvider !== 'futu') return false;
     connDot.className = 'dot offline';
-    if (isWorkerRuntime) scheduleWorkerSnapshotPoll(seq, streamSymbol, 5000);
+    if (isWorkerRuntime || isStockSymbol(streamSymbol)) scheduleWorkerSnapshotPoll(seq, streamSymbol, 5000);
     return false;
   }
 }
@@ -1888,7 +2402,7 @@ function connectStream(repairVol = false): void {
     if (seq !== streamConnectSeq || activeProvider !== 'futu') return;
     // On Cloudflare Worker (stateless), authenticated fetch polling + browser-direct Futu WS
     // replaces EventSource (which cannot send the X-Futu-OAuth header).
-    if (isWorkerRuntime) return;
+    if (isWorkerRuntime || isStockSymbol(streamSymbol)) return;
     if (!ok) {
       workerPollTimer = window.setTimeout(() => {
         workerPollTimer = null;
@@ -1950,18 +2464,22 @@ refreshBtn.addEventListener('click', async () => {
     return;
   }
   refreshBtn.disabled = true;
+  const refreshSymbol = activeSymbol;
+  const refreshProvider = activeProvider;
+  const requestStartedAtMs = Date.now();
   try {
     const headers: Record<string, string> = {};
-    if (activeProvider === 'yehangshe' && yehangsheApiKey) {
+    if (refreshProvider === 'yehangshe' && yehangsheApiKey) {
       headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
     }
     const res = await fetch(
-      `/api/refresh?symbol=${encodeURIComponent(activeSymbol)}&provider=${encodeURIComponent(activeProvider)}`,
+      `/api/refresh?symbol=${encodeURIComponent(refreshSymbol)}&provider=${encodeURIComponent(refreshProvider)}`,
       { method: 'POST', headers },
     );
     if (res.ok) {
       const snap = (await res.json()) as DashboardSnapshot;
-      if (activeProvider === 'futu') {
+      if (activeProvider !== refreshProvider || activeSymbol !== refreshSymbol) return;
+      if (refreshProvider === 'futu') {
         futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
         renderTransportStatus(snap.transport, snap.live.liveTradingDate);
       } else {
@@ -1969,8 +2487,9 @@ refreshBtn.addEventListener('click', async () => {
         if (snap.yehangsheQuota) renderYehangsheQuota(snap.yehangsheQuota);
       }
       panel.applySnapshot(snap);
+      scheduleMinuteCloseBackfill(refreshProvider, refreshSymbol, snap, requestStartedAtMs);
       void fetchStorageStats();
-    } else if (activeProvider === 'yehangshe') {
+    } else if (refreshProvider === 'yehangshe') {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
       window.alert(`夜航社刷新失败: ${err.error ?? `HTTP ${res.status}`}`);
     }
@@ -2048,6 +2567,8 @@ async function completeFutuOAuthSync(): Promise<void> {
       }
       void fetchStorageStats();
     }
+    attemptedAutoStraddleKeys.clear();
+    panel.triggerStraddleViewportGapCheck(true);
   } finally {
     oauthSyncInFlight = false;
   }
@@ -2135,6 +2656,16 @@ function initHeatmapControls(): void {
     // keep defaults
   }
 
+  if (isStockSymbol(activeSymbol)) {
+    stockExtrasSaved = {
+      heatmap: heatmapOpts.enabled,
+      heatmapDte: heatmapOpts.dte,
+      straddle: stockExtrasSaved?.straddle ?? false,
+    };
+    heatmapOpts.enabled = false;
+    heatmapOpts.dte = 'all';
+  }
+
   const syncHeatmapOverlayUi = () => {
     toggleHeatmapBtn.classList.toggle('active', heatmapOpts.enabled);
     mobToggleHeatmap.classList.toggle('active', heatmapOpts.enabled);
@@ -2154,13 +2685,22 @@ function initHeatmapControls(): void {
     hmOpacitySlider.value = String(Math.round(heatmapOpts.opacity * 100));
     hmOpacityVal.textContent = `${Math.round(heatmapOpts.opacity * 100)}%`;
     panel.setHeatmapConfig(heatmapOpts);
+    const onStock = isStockSymbol(activeSymbol);
+    hmPoller.configure({ stockLoad: onStock && heatmapOpts.enabled });
     try {
-      localStorage.setItem(STORAGE_KEY_HEATMAP_OPTS, JSON.stringify(heatmapOpts));
+      // While a stock is shown, its transient on/off must not overwrite the saved index preference.
+      const persistedEnabled = onStock ? (stockExtrasSaved?.heatmap ?? false) : heatmapOpts.enabled;
+      const persistedDte = onStock ? (stockExtrasSaved?.heatmapDte ?? '0') : heatmapOpts.dte;
+      localStorage.setItem(
+        STORAGE_KEY_HEATMAP_OPTS,
+        JSON.stringify({ ...heatmapOpts, enabled: persistedEnabled, dte: persistedDte }),
+      );
     } catch {
       // ignore
     }
   };
 
+  heatmapUiSyncHook = syncHeatmapOverlayUi;
   syncHeatmapOverlayUi();
 
   toggleHeatmapBtn.addEventListener('click', () => {
@@ -2265,32 +2805,7 @@ function initHeatmapControls(): void {
       if (data.record) {
         panel.ingestOpeningDealerGex(data.record);
       }
-      let totalCredits = data.creditsUsed ?? 0;
-
-      // If today and currently inside 15:59..16:02 ET window, also grab the closing 1m Dealer GEX
-      if (sessionDate === etToday) {
-        const etHm = new Intl.DateTimeFormat('en-GB', {
-          timeZone: 'America/New_York',
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-        }).format(new Date());
-        if (etHm >= '15:59' && etHm <= '16:02') {
-          const closeRes = await fetch('/api/heatmap/opening-gex/fetch', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
-            },
-            body: JSON.stringify({ ticker, sessionDate, slot: 'close' }),
-          });
-          const closeData = (await closeRes.json().catch(() => ({}))) as Partial<OpeningDealerGexFetchResponse>;
-          if (closeRes.ok && closeData.record) {
-            panel.ingestOpeningDealerGex(closeData.record);
-            totalCredits += closeData.creditsUsed ?? 0;
-          }
-        }
-      }
+      const totalCredits = data.creditsUsed ?? 0;
 
       if (data.record && data.record.totalGexUsd !== null) {
         const gexM = (data.record.totalGexUsd / 1e6).toFixed(2);
@@ -2620,6 +3135,112 @@ function initVrvpControls(): void {
   });
 }
 
+function initStraddleControls(): void {
+  let straddleVisible = false;
+  try {
+    straddleVisible = localStorage.getItem(STORAGE_KEY_STRADDLE_VISIBLE) === '1';
+  } catch {
+    straddleVisible = false;
+  }
+  try {
+    straddleAutoFillEnabled = localStorage.getItem(STORAGE_KEY_STRADDLE_AUTOFILL) !== '0';
+  } catch {
+    straddleAutoFillEnabled = true;
+  }
+
+  if (isStockSymbol(activeSymbol)) {
+    stockExtrasSaved = {
+      heatmap: stockExtrasSaved?.heatmap ?? heatmapOpts.enabled,
+      heatmapDte: stockExtrasSaved?.heatmapDte ?? heatmapOpts.dte,
+      straddle: straddleVisible,
+    };
+    straddleVisible = false;
+  }
+
+  const syncAutofillUi = (next: boolean) => {
+    straddleAutoFillEnabled = next;
+    toggleStraddleAutofillBtn.classList.toggle('active', straddleAutoFillEnabled);
+    mobToggleStraddleAutofill.classList.toggle('active', straddleAutoFillEnabled);
+    const pill = mobToggleStraddleAutofill.querySelector('.tv-sheet-pill');
+    if (pill) pill.textContent = straddleAutoFillEnabled ? '开' : '关';
+    try {
+      localStorage.setItem(STORAGE_KEY_STRADDLE_AUTOFILL, straddleAutoFillEnabled ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    if (straddleAutoFillEnabled && panel.isStraddleVisible()) {
+      attemptedAutoStraddleKeys.clear();
+      panel.triggerStraddleViewportGapCheck(true);
+    } else if (!straddleAutoFillEnabled && straddleRetryTimer !== null) {
+      window.clearTimeout(straddleRetryTimer);
+      straddleRetryTimer = null;
+    }
+  };
+
+  const syncStraddleUi = (next: boolean) => {
+    straddleVisible = next;
+    toggleStraddleBtn.classList.toggle('active', straddleVisible);
+    mobToggleStraddle.classList.toggle('active', straddleVisible);
+    const pill = mobToggleStraddle.querySelector('.tv-sheet-pill');
+    if (pill) pill.textContent = straddleVisible ? '开' : '关';
+    if (straddleVisible) {
+      attemptedAutoStraddleKeys.clear();
+    } else if (straddleRetryTimer !== null) {
+      window.clearTimeout(straddleRetryTimer);
+      straddleRetryTimer = null;
+    }
+    panel.setStraddleVisible(straddleVisible);
+    try {
+      const persistedVisible = isStockSymbol(activeSymbol)
+        ? (stockExtrasSaved?.straddle ?? false)
+        : straddleVisible;
+      localStorage.setItem(STORAGE_KEY_STRADDLE_VISIBLE, persistedVisible ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  };
+
+  straddleUiSyncHook = syncStraddleUi;
+  syncAutofillUi(straddleAutoFillEnabled);
+  syncStraddleUi(straddleVisible);
+
+  toggleStraddleBtn.addEventListener('click', () => {
+    syncStraddleUi(!straddleVisible);
+  });
+  toggleStraddleAutofillBtn.addEventListener('click', () => {
+    syncAutofillUi(!straddleAutoFillEnabled);
+  });
+
+  if (straddleLiveTimer !== null) {
+    window.clearInterval(straddleLiveTimer);
+  }
+  straddleLiveTimer = window.setInterval(() => {
+    if (
+      !panel.isStraddleVisible() ||
+      !getStoredFutuOAuth() ||
+      autoStraddleFillRunning ||
+      Date.now() < straddleCooldownUntilMs
+    ) {
+      return;
+    }
+    const target = panel.getLiveStraddleTarget();
+    if (!target) return;
+    void fetch(
+      `/api/straddle/live?ticker=${encodeURIComponent(target.ticker)}&spot=${encodeURIComponent(String(target.spot))}`,
+    )
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json().catch(() => null)) as StraddleLiveResponse | null;
+        if (data?.ok && data.point) {
+          panel.mergeStraddlePoints(target.ticker, [data.point]);
+        }
+      })
+      .catch(() => {
+        // ignore transient live poll failure
+      });
+  }, 15_000);
+}
+
 function initMobileViewportZoomGuard(): void {
   const preventGesture = (ev: Event) => {
     ev.preventDefault();
@@ -2672,8 +3293,8 @@ function initMobileLifecycleRecovery(): void {
     if (now - lastWakeRecoverAt < 2000) return;
     lastWakeRecoverAt = now;
     if (activeProvider === 'futu') {
-      if (isWorkerRuntime) {
-        if (getStoredFutuOAuth()) {
+      if (isWorkerRuntime || isStockSymbol(activeSymbol)) {
+        if (isWorkerRuntime && getStoredFutuOAuth()) {
           futuBrowserWsClient.start();
           futuBrowserWsClient.reconnectIfNeeded();
         }
@@ -2699,8 +3320,10 @@ initToolbarControls();
 initKeyLevels();
 initStoragePanel();
 initHeatmapControls();
+initStraddleControls();
 initSmcControls();
 initVrvpControls();
+enforceStockExtrasPolicy();
 const applyInitProvider = (window as unknown as { __applyInitialProvider?: () => void })
   .__applyInitialProvider;
 if (applyInitProvider) {

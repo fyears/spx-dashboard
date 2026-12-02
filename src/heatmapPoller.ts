@@ -4,9 +4,10 @@ import type {
   HeatmapTicker,
   OpeningDealerGexFetchResponse,
   OpeningDealerGexRecord,
-  TrackedSymbol,
+  ChartSymbol,
   YehangsheQuotaInfo,
 } from '../shared/types.ts';
+import { isStockSymbol, stockSymbolToTicker } from '../shared/types.ts';
 
 export interface HeatmapPollSelection {
   followCurrent: boolean;
@@ -21,7 +22,7 @@ export interface HeatmapPollerStatus {
   estimatedDailyCredits: number;
   stateLabel: string;
   sessionCreditsSpent: number;
-  perTickerInfo: Record<HeatmapTicker, string>;
+  perTickerInfo: Record<string, string>;
 }
 
 const US_HOLIDAYS = new Set([
@@ -109,7 +110,6 @@ function getEtClockInfo(nowMs: number): {
   secInMin: number;
   inSnapshotWindow: boolean;
   inOpeningGexWindow: boolean;
-  inClosingGexWindow: boolean;
   expectedLatestBucketSec: number;
 } {
   const parts = etPartsFmt.formatToParts(new Date(nowMs));
@@ -127,9 +127,6 @@ function getEtClockInfo(nowMs: number): {
   // Opening 1m Dealer GEX is ready starting ~09:31:10 ET on trading days (fetched once per day).
   const inOpeningGexWindow =
     isTradingDay && (mins > 9 * 60 + 31 || (mins === 9 * 60 + 31 && s >= 10));
-  // Closing 1m Dealer GEX is captured ONLY in the final minute before close (15:59:10..16:02:59 ET).
-  const inClosingGexWindow =
-    isTradingDay && ((mins === 15 * 60 + 59 && s >= 10) || (mins >= 16 * 60 && mins <= 16 * 60 + 2));
   const nowSec = Math.floor(nowMs / 1000);
   const currentBoundary = Math.floor(nowSec / 300) * 300;
   // At 10:05:xx ET, newest closed 5m bucket starts at 10:00 (= currentBoundary - 300).
@@ -146,21 +143,23 @@ function getEtClockInfo(nowMs: number): {
     secInMin: s,
     inSnapshotWindow,
     inOpeningGexWindow,
-    inClosingGexWindow,
     expectedLatestBucketSec,
   };
 }
 
-export function symbolToHeatmapTicker(sym: TrackedSymbol): HeatmapTicker | null {
+export function symbolToHeatmapTicker(sym: ChartSymbol): HeatmapTicker | null {
   if (sym === 'US..SPX' || sym === 'US.ESmain') return 'SPX';
   if (sym === 'US.SPY') return 'SPY';
   if (sym === 'US.QQQ') return 'QQQ';
+  if (isStockSymbol(sym)) return stockSymbolToTicker(sym);
   return null;
 }
 
 export function resolveSelectedHeatmapTickers(
   sel: HeatmapPollSelection,
-  activeSymbol: TrackedSymbol,
+  activeSymbol: ChartSymbol,
+  /** Single stocks are never polled (credits!) until the user explicitly loads their heatmap. */
+  stockLoad = false,
 ): HeatmapTicker[] {
   const set = new Set<HeatmapTicker>();
   if (sel.spx) set.add('SPX');
@@ -168,7 +167,7 @@ export function resolveSelectedHeatmapTickers(
   if (sel.qqq) set.add('QQQ');
   if (sel.followCurrent) {
     const cur = symbolToHeatmapTicker(activeSymbol);
-    if (cur) set.add(cur);
+    if (cur && (stockLoad || !isStockSymbol(activeSymbol))) set.add(cur);
   }
   return Array.from(set);
 }
@@ -189,7 +188,8 @@ export class HeatmapLivePoller {
     spy: false,
     qqq: false,
   };
-  private activeSymbol: TrackedSymbol = 'US..SPX';
+  private activeSymbol: ChartSymbol = 'US..SPX';
+  private stockLoad = false;
   private apiKey = '';
   private timer: number | null = null;
   private stoppedWithAuthErr: string | null = null;
@@ -199,7 +199,7 @@ export class HeatmapLivePoller {
   private readonly retryCountForTarget = new Map<string, number>();
   private readonly gexSlotDoneKey = new Set<string>();
   private readonly gexSlotRetryCount = new Map<string, number>();
-  private readonly infoByTicker: Record<HeatmapTicker, string> = {
+  private readonly infoByTicker: Record<string, string> = {
     SPX: '未启用',
     SPY: '未启用',
     QQQ: '未启用',
@@ -224,10 +224,13 @@ export class HeatmapLivePoller {
 
   configure(opts: {
     selection?: HeatmapPollSelection;
-    activeSymbol?: TrackedSymbol;
+    activeSymbol?: ChartSymbol;
+    /** True once the user turned the heatmap overlay on for a single stock. */
+    stockLoad?: boolean;
     apiKey?: string;
   }): void {
     if (opts.selection) this.selection = { ...opts.selection };
+    if (opts.stockLoad !== undefined) this.stockLoad = opts.stockLoad;
     if (opts.activeSymbol) this.activeSymbol = opts.activeSymbol;
     if (opts.apiKey !== undefined) {
       const trimmed = opts.apiKey.trim();
@@ -245,7 +248,7 @@ export class HeatmapLivePoller {
   }
 
   getStatus(): HeatmapPollerStatus {
-    const selected = resolveSelectedHeatmapTickers(this.selection, this.activeSymbol);
+    const selected = resolveSelectedHeatmapTickers(this.selection, this.activeSymbol, this.stockLoad);
     const anyToggleOn =
       this.selection.followCurrent || this.selection.spx || this.selection.spy || this.selection.qqq;
     const active = anyToggleOn && selected.length > 0 && this.apiKey.length > 0 && !this.stoppedWithAuthErr;
@@ -267,7 +270,7 @@ export class HeatmapLivePoller {
     return {
       active,
       selectedTickers: selected,
-      estimatedDailyCredits: selected.length * 80,
+      estimatedDailyCredits: selected.length * 79,
       stateLabel,
       sessionCreditsSpent: this.sessionCreditsSpent,
       perTickerInfo: { ...this.infoByTicker },
@@ -288,7 +291,9 @@ export class HeatmapLivePoller {
   private restartSchedule(immediate = false): void {
     this.clearTimer();
     const status = this.getStatus();
-    for (const t of ['SPX', 'SPY', 'QQQ'] as const) {
+    const infoTickers = Array.from(new Set<string>(['SPX', 'SPY', 'QQQ', ...status.selectedTickers]));
+    for (const t of infoTickers) {
+      if (this.infoByTicker[t] === undefined) this.infoByTicker[t] = '未启用';
       if (!status.selectedTickers.includes(t)) {
         this.infoByTicker[t] = '未启用';
       } else if (!this.apiKey) {
@@ -303,7 +308,7 @@ export class HeatmapLivePoller {
 
     const nowMs = Date.now();
     const clk = getEtClockInfo(nowMs);
-    if (immediate && (clk.inSnapshotWindow || clk.inOpeningGexWindow || clk.inClosingGexWindow)) {
+    if (immediate && (clk.inSnapshotWindow || clk.inOpeningGexWindow)) {
       void this.runCycle();
       return;
     }
@@ -339,25 +344,14 @@ export class HeatmapLivePoller {
     const openPending =
       clk.inOpeningGexWindow &&
       status.selectedTickers.some((t) => !this.gexSlotDoneKey.has(`${t}|${clk.dateStr}|open`));
-    const closePending =
-      clk.inClosingGexWindow &&
-      status.selectedTickers.some((t) => !this.gexSlotDoneKey.has(`${t}|${clk.dateStr}|close`));
 
     let delay: number;
-    if (pending5m || openPending || closePending) {
+    if (pending5m || openPending) {
       const minReadyMs = (clk.expectedLatestBucketSec + 302) * 1000;
-      delay = openPending || closePending ? 400 : Math.max(300, minReadyMs - nowMs);
+      delay = openPending ? 400 : Math.max(300, minReadyMs - nowMs);
     } else {
       const nextBoundaryReadyMs = (clk.expectedLatestBucketSec + 602) * 1000;
       delay = Math.max(2_000, nextBoundaryReadyMs - nowMs);
-      // Also wake up right at 15:59:12 ET so closing 1m Dealer GEX is fetched in time
-      if (clk.mins >= 15 * 60 + 54 && clk.mins < 16 * 60) {
-        const curSecInDay = clk.mins * 60 + clk.secInMin;
-        const closeTriggerSec = (15 * 60 + 59) * 60 + 12;
-        if (curSecInDay < closeTriggerSec) {
-          delay = Math.min(delay, Math.max(500, (closeTriggerSec - curSecInDay) * 1000));
-        }
-      }
     }
     this.timer = window.setTimeout(() => void this.runCycle(), delay);
   }
@@ -365,9 +359,8 @@ export class HeatmapLivePoller {
   private async fetchOneDealerGexSlot(
     ticker: HeatmapTicker,
     sessionDate: string,
-    slot: 'open' | 'close',
   ): Promise<number> {
-    const key = `${ticker}|${sessionDate}|${slot}`;
+    const key = `${ticker}|${sessionDate}|open`;
     if (this.gexSlotDoneKey.has(key)) return 0;
     const attempts = this.gexSlotRetryCount.get(key) ?? 0;
     if (attempts >= 5) {
@@ -382,7 +375,7 @@ export class HeatmapLivePoller {
           'Content-Type': 'application/json',
           'X-Yehangshe-Api-Key': this.apiKey,
         },
-        body: JSON.stringify({ ticker, sessionDate, slot }),
+        body: JSON.stringify({ ticker, sessionDate, slot: 'open' }),
       });
       const data = (await res.json().catch(() => ({}))) as Partial<OpeningDealerGexFetchResponse> & {
         error?: string;
@@ -423,7 +416,7 @@ export class HeatmapLivePoller {
     if (!status.active) return;
 
     const clk = getEtClockInfo(Date.now());
-    if (!clk.inSnapshotWindow && !clk.inOpeningGexWindow && !clk.inClosingGexWindow) {
+    if (!clk.inSnapshotWindow && !clk.inOpeningGexWindow) {
       this.restartSchedule(false);
       return;
     }
@@ -431,19 +424,11 @@ export class HeatmapLivePoller {
     const targetSec = clk.expectedLatestBucketSec;
     let maxBackoffSec = 0;
 
-    // 1. Opening (09:31 ET) & Closing (15:59 ET) 1-minute Dealer GEX — at most 2 points/day/ticker
+    // 1. Opening (09:31 ET) 1-minute Dealer GEX — at most 1 point/day/ticker
     for (const ticker of status.selectedTickers) {
       if (this.stoppedWithAuthErr) break;
       if (clk.inOpeningGexWindow && !this.gexSlotDoneKey.has(`${ticker}|${clk.dateStr}|open`)) {
-        const b = await this.fetchOneDealerGexSlot(ticker, clk.dateStr, 'open');
-        if (b > 0) maxBackoffSec = Math.max(maxBackoffSec, b);
-      }
-      if (
-        !this.stoppedWithAuthErr &&
-        clk.inClosingGexWindow &&
-        !this.gexSlotDoneKey.has(`${ticker}|${clk.dateStr}|close`)
-      ) {
-        const b = await this.fetchOneDealerGexSlot(ticker, clk.dateStr, 'close');
+        const b = await this.fetchOneDealerGexSlot(ticker, clk.dateStr);
         if (b > 0) maxBackoffSec = Math.max(maxBackoffSec, b);
       }
     }

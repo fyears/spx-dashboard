@@ -1,9 +1,11 @@
 import type {
+  AtmStraddlePoint,
   CandleBar,
   DailyMapping,
   StorageInstrument,
   StorageStatsResponse,
   StoredKeyLevel,
+  StraddleTicker,
 } from '../../shared/types.ts';
 
 /**
@@ -173,4 +175,11 @@ export interface MarketStore {
     mode: 'merge' | 'replace',
   ): Promise<{ inserted: number; dateCount: number }>;
   deleteKeyLevels(symbol: string, tradeDate?: string): Promise<number>;
+
+  upsertStraddlePoints(points: readonly AtmStraddlePoint[]): Promise<number>;
+  getStraddleRange(
+    ticker: StraddleTicker,
+    fromSec: number,
+    toSec: number,
+  ): Promise<AtmStraddlePoint[]>;
 }

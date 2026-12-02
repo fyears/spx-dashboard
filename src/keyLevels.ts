@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
-import type { StoredKeyLevel, TrackedSymbol } from '../shared/types.ts';
+import type { ChartSymbol, StoredKeyLevel } from '../shared/types.ts';
+import { isStockSymbol } from '../shared/types.ts';
 import { parseGenericKeyLevels } from '../shared/keyLevelsParser.ts';
 import type { KeyLevel, KeyLevelExtension } from '../shared/levelExtension.ts';
 import type { RenderedLevelLine } from './levelsPrimitive.ts';
@@ -124,11 +125,15 @@ export function buildLevelPriceLines(
   levels: readonly KeyLevel[],
   basisOffset: number | null,
   ratio: number | null,
-  activeSymbol: TrackedSymbol = 'US..SPX',
+  activeSymbol: ChartSymbol = 'US..SPX',
   includeMultiAssetText = false,
   isHistorical = false,
 ): RenderedLevelLine[] {
   if (activeSymbol === 'US..NDX' || activeSymbol === 'US.NQmain' || activeSymbol === 'US.QQQ') {
+    return [];
+  }
+  // SPX-coordinate key levels never apply to single stocks.
+  if (isStockSymbol(activeSymbol)) {
     return [];
   }
   if (activeSymbol === 'US.ESmain' && basisOffset === null) {

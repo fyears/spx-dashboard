@@ -1,4 +1,5 @@
 import type {
+  AtmStraddlePoint,
   BackfillRequest,
   CandleBar,
   DailyHistoryResponse,
@@ -34,6 +35,11 @@ import type {
   StorageBarsResponse,
   StorageStatsResponse,
   StoredKeyLevel,
+  StraddleFillRequest,
+  StraddleFillResponse,
+  StraddleLiveResponse,
+  StraddleRangeResponse,
+  StraddleTicker,
   SymbolFamily,
   TickEvent,
   TrackedSymbol,
@@ -53,7 +59,8 @@ import {
 } from '../shared/wsBarAggregator.ts';
 import type { WsAggregatedBar } from '../shared/wsBarAggregator.ts';
 import type { DailySummary } from './futuRest.ts';
-import { FutuApiError, FutuCloudRestClient } from './futuRest.ts';
+import { FutuApiError, FutuCloudRestClient, normalizeFutuKlineTimeSec } from './futuRest.ts';
+import { StockFeed } from './stockFeed.ts';
 import type { FutuOAuthManager } from './oauth.ts';
 import type { BarsRangeOptions, MarketStore } from './store/types.ts';
 import { computeTradingDaysDte, isUsTradingDayStr } from './store/heatmapTypes.ts';
@@ -269,6 +276,8 @@ export class MarketEngine {
   readonly oauth: FutuOAuthManager;
   readonly rest: FutuCloudRestClient;
   readonly yehangshe = new YehangsheRestClient();
+  /** Generic single-stock feed (no family synthesis, no persistence). */
+  readonly stocks: StockFeed;
   private wsProvider: WsStatusProvider | null;
   private readonly parseCustomLevelsFn?: (
     rawText: string,
@@ -320,6 +329,11 @@ export class MarketEngine {
     this.heatmapStore = opts.heatmapStore ?? null;
     this.oauth = opts.oauth;
     this.rest = opts.rest;
+    this.stocks = new StockFeed(
+      opts.rest,
+      () => this.getTransportStatus(),
+      () => this.polling,
+    );
     this.wsProvider = opts.wsProvider ?? null;
     this.parseCustomLevelsFn = opts.parseCustomLevels;
     this.onEvent = opts.onEvent;
@@ -2300,19 +2314,26 @@ export class MarketEngine {
   async refreshYehangsheRecent(
     rawSymbol: TrackedSymbol,
     apiKey: string,
+    opts?: { scope?: 'full' | 'minute'; includeSpy?: boolean },
   ): Promise<DashboardSnapshot> {
     const symbol = coerceYehangsheSymbol(rawSymbol);
+    const scope = opts?.scope === 'minute' ? 'minute' : 'full';
     const toDate = formatEtDate(Date.now());
-    const fromDate = formatEtDate(Date.now() - 3 * 86_400_000);
-    const targets: TrackedSymbol[] = symbol === 'US..SPX' ? ['US..SPX', 'US.SPY'] : [symbol];
+    const fromDate = scope === 'minute' ? toDate : formatEtDate(Date.now() - 3 * 86_400_000);
+    const maxPages1m = scope === 'minute' ? 2 : 4;
+    const includeSpy = opts?.includeSpy !== false;
+    const targets: TrackedSymbol[] =
+      symbol === 'US..SPX' ? (includeSpy ? ['US..SPX', 'US.SPY'] : ['US..SPX']) : [symbol];
 
     for (const sym of targets) {
       const [res1m, res1d, ohlc1m] = await Promise.all([
-        this.yehangshe.fetchBarsRange(apiKey, sym, '1m', fromDate, toDate, 4),
-        this.yehangshe.fetchBarsRange(apiKey, sym, '1d', fromDate, toDate, 2).catch(() => ({
-          bars: [] as CandleBar[],
-          rangeTooDeep: false,
-        })),
+        this.yehangshe.fetchBarsRange(apiKey, sym, '1m', fromDate, toDate, maxPages1m),
+        scope === 'minute'
+          ? Promise.resolve({ bars: [] as CandleBar[], rangeTooDeep: false })
+          : this.yehangshe.fetchBarsRange(apiKey, sym, '1d', fromDate, toDate, 2).catch(() => ({
+              bars: [] as CandleBar[],
+              rangeTooDeep: false,
+            })),
         sym === 'US.SPY' || sym === 'US.QQQ'
           ? this.yehangshe.fetchLatestOhlc1m(apiKey, sym).catch(() => [] as CandleBar[])
           : Promise.resolve([] as CandleBar[]),
@@ -3029,100 +3050,20 @@ export class MarketEngine {
     if (!this.heatmapStore) {
       throw new Error('Heatmap store not initialized');
     }
-    const slot = req.slot === 'close' ? 'close' : 'open';
     const existing = await this.heatmapStore.getOpeningDealerGex(req.ticker, req.sessionDate);
 
-    if (!req.force) {
-      if (slot === 'open' && existing && existing.totalGexUsd !== null) {
-        return {
-          ok: true,
-          status: 'already-have',
-          ticker: req.ticker,
-          sessionDate: req.sessionDate,
-          record: existing,
-          creditsUsed: 0,
-        };
-      }
-      if (slot === 'close' && existing && existing.closeTotalGexUsd !== null) {
-        return {
-          ok: true,
-          status: 'already-have',
-          ticker: req.ticker,
-          sessionDate: req.sessionDate,
-          record: existing,
-          creditsUsed: 0,
-        };
-      }
-    }
-
-    if (slot === 'close') {
-      const liveRes = await this.yehangshe.fetchDealerGexLive(apiKey, req.ticker);
-      if (liveRes.status !== 'fetched' || !liveRes.snapshotTimeEt || !liveRes.snapshotAt || typeof liveRes.totalGexUsd !== 'number') {
-        return {
-          ok: true,
-          status: liveRes.status === 'not-found' ? 'not-found' : 'unavailable',
-          ticker: req.ticker,
-          sessionDate: req.sessionDate,
-          record: existing,
-          creditsUsed: liveRes.creditsUsed,
-          retryAfterSec: liveRes.retryAfterSec,
-        };
-      }
-
-      const nowMs = Date.now();
-      const todayEt = formatEtDate(nowMs);
-      const nowEtHms = formatEtTimeHms(nowMs);
-      const isTargetSession = liveRes.sessionDate === req.sessionDate;
-      const isNormalClose = liveRes.snapshotTimeEt >= '15:58:00';
-      const isHalfDayAfterClose =
-        req.sessionDate === todayEt && nowEtHms >= '16:00:00' && liveRes.snapshotTimeEt >= '12:58:00';
-
-      if (!isTargetSession || (!isNormalClose && !isHalfDayAfterClose)) {
-        return {
-          ok: true,
-          status: 'unavailable',
-          ticker: req.ticker,
-          sessionDate: req.sessionDate,
-          record: existing,
-          creditsUsed: liveRes.creditsUsed,
-          retryAfterSec: 15,
-          message: `尚未到达收盘前最后一分钟 (当前最新 ${liveRes.sessionDate ?? ''} ${liveRes.snapshotTimeEt} ET)`,
-        };
-      }
-
-      const closeRec: OpeningDealerGexRecord = {
-        ticker: req.ticker,
-        sessionDate: req.sessionDate,
-        snapshotAt: existing?.snapshotAt ?? null,
-        snapshotTimeEt: existing?.snapshotTimeEt ?? null,
-        totalGexUsd: existing?.totalGexUsd ?? null,
-        spotUsd: existing?.spotUsd ?? null,
-        gammaFlipUsd: existing?.gammaFlipUsd ?? null,
-        kingStrikeUsd: existing?.kingStrikeUsd ?? null,
-        callWallStrikeUsd: existing?.callWallStrikeUsd ?? null,
-        putWallStrikeUsd: existing?.putWallStrikeUsd ?? null,
-        regime: existing?.regime ?? 'UNKNOWN',
-        source: existing?.source ?? 'yehangshe-1m-live',
-        closeSnapshotAt: liveRes.snapshotAt,
-        closeSnapshotTimeEt: liveRes.snapshotTimeEt,
-        closeTotalGexUsd: liveRes.totalGexUsd,
-        closeSpotUsd: liveRes.spotUsd ?? null,
-        closeRegime: liveRes.regime ?? 'UNKNOWN',
-        closeSource: 'yehangshe-1m-live',
-      };
-      await this.heatmapStore.upsertOpeningDealerGex([closeRec]);
-      const merged = (await this.heatmapStore.getOpeningDealerGex(req.ticker, req.sessionDate)) ?? closeRec;
+    if (!req.force && existing && existing.totalGexUsd !== null) {
       return {
         ok: true,
-        status: 'fetched',
+        status: 'already-have',
         ticker: req.ticker,
         sessionDate: req.sessionDate,
-        record: merged,
-        creditsUsed: liveRes.creditsUsed,
+        record: existing,
+        creditsUsed: 0,
       };
     }
 
-    // slot === 'open': try /live (1 credit) only if within live 09:31:05..09:31:59 ET window; otherwise page 1 of /history-1m (10 credits)
+    // Try /live (1 credit) only if within live 09:31:05..09:31:59 ET window; otherwise page 1 of /history-1m (10 credits)
     const nowMs = Date.now();
     const todayEt = formatEtDate(nowMs);
     const nowEtHms = formatEtTimeHms(nowMs);
@@ -3202,4 +3143,295 @@ export class MarketEngine {
       creditsUsed: histRes.creditsUsed,
     };
   }
+
+  async getStraddleRange(
+    ticker: StraddleTicker,
+    fromSec: number,
+    toSec: number,
+  ): Promise<StraddleRangeResponse> {
+    const points = await this.store.getStraddleRange(ticker, fromSec, toSec);
+    return { ticker, fromSec, toSec, points };
+  }
+
+  async fillStraddlePoints(req: StraddleFillRequest): Promise<StraddleFillResponse> {
+    const ticker = req.ticker;
+    const maxStrikes = Math.max(1, Math.min(4, Math.floor(req.maxStrikes ?? 2)));
+
+    const deduped = new Map<number, { timeSec: number; sessionDate: string; spot: number }>();
+    for (const pt of req.points) {
+      if (
+        !pt ||
+        typeof pt.timeSec !== 'number' ||
+        !Number.isFinite(pt.timeSec) ||
+        typeof pt.spot !== 'number' ||
+        !Number.isFinite(pt.spot) ||
+        pt.spot <= 0 ||
+        typeof pt.sessionDate !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(pt.sessionDate)
+      ) {
+        continue;
+      }
+      const sec = Math.floor(pt.timeSec / 60) * 60;
+      deduped.set(sec, { timeSec: sec, sessionDate: pt.sessionDate, spot: pt.spot });
+      if (deduped.size >= 1200) break;
+    }
+
+    if (deduped.size === 0) {
+      return { ok: true, ticker, written: 0, remainingStrikes: 0, done: true, points: [] };
+    }
+
+    const sortedSecs = Array.from(deduped.keys()).sort((a, b) => a - b);
+    const existing = await this.store.getStraddleRange(
+      ticker,
+      sortedSecs[0]!,
+      sortedSecs[sortedSecs.length - 1]!,
+    );
+    const existingSet = new Set(existing.map((p) => p.timeSec));
+
+    interface StrikeGroup {
+      sessionDate: string;
+      strike: number;
+      items: Array<{ timeSec: number; spot: number }>;
+    }
+    const groupsMap = new Map<string, StrikeGroup>();
+    for (const item of deduped.values()) {
+      if (existingSet.has(item.timeSec)) continue;
+      const step = getStraddleStrikeStep(ticker, item.spot);
+      const strike = Math.round(item.spot / step) * step;
+      const key = `${item.sessionDate}|${strike}`;
+      let grp = groupsMap.get(key);
+      if (!grp) {
+        grp = { sessionDate: item.sessionDate, strike, items: [] };
+        groupsMap.set(key, grp);
+      }
+      grp.items.push({ timeSec: item.timeSec, spot: item.spot });
+    }
+
+    const allGroups = Array.from(groupsMap.values()).sort((a, b) => {
+      if (a.sessionDate !== b.sessionDate) return a.sessionDate > b.sessionDate ? -1 : 1;
+      return b.items.length - a.items.length;
+    });
+
+    if (allGroups.length === 0) {
+      return { ok: true, ticker, written: 0, remainingStrikes: 0, done: true, points: [] };
+    }
+
+    const batchGroups = allGroups.slice(0, maxStrikes);
+
+    const fetchLegMap = async (
+      optCode: string,
+      sessionDate: string,
+      endMs: number,
+    ): Promise<Map<number, { close: number; iv: number | null }>> => {
+      const { rows } = await this.rest.fetchHistoryKlines(optCode, 1, 400, endMs, 0);
+      const map = new Map<number, { close: number; iv: number | null }>();
+      for (const row of rows) {
+        if (typeof row.time_key !== 'number' || typeof row.close !== 'number' || row.close <= 0) {
+          continue;
+        }
+        const sec = normalizeFutuKlineTimeSec(row.time_key, 1);
+        if (formatEtDate(sec * 1000) !== sessionDate) continue;
+        const iv =
+          typeof row.implied_volatility === 'number' &&
+          Number.isFinite(row.implied_volatility) &&
+          row.implied_volatility > 0
+            ? row.implied_volatility
+            : null;
+        map.set(sec, { close: row.close, iv });
+      }
+      return map;
+    };
+
+    const lookupLeg = (
+      legMap: Map<number, { close: number; iv: number | null }>,
+      timeSec: number,
+    ): { close: number; iv: number | null } | null => {
+      const exact = legMap.get(timeSec);
+      if (exact) return exact;
+      for (let offset = 60; offset <= 300; offset += 60) {
+        const prior = legMap.get(timeSec - offset);
+        if (prior) return prior;
+      }
+      return null;
+    };
+
+    const computed: AtmStraddlePoint[] = [];
+    const completedGroups: StrikeGroup[] = [];
+    let rateLimited = false;
+
+    const fetchLegSafe = async (
+      optCode: string,
+      sessionDate: string,
+      endMs: number,
+    ): Promise<{ ok: true; map: Map<number, { close: number; iv: number | null }> } | { ok: false }> => {
+      try {
+        return { ok: true, map: await fetchLegMap(optCode, sessionDate, endMs) };
+      } catch (err) {
+        if (err instanceof FutuApiError) {
+          if (err.unauthorized || err.permissionDenied) {
+            throw err;
+          }
+          if (err.rateLimited) {
+            rateLimited = true;
+            return { ok: false };
+          }
+        }
+        return { ok: false };
+      }
+    };
+
+    // Process sequentially with gentle 350ms pacing to avoid Futu option rate limits (-12011 / -12009)
+    for (let i = 0; i < batchGroups.length; i++) {
+      const grp = batchGroups[i]!;
+      const endMs = sessionDateEndMs(grp.sessionDate);
+      const callCode = formatFutu0DteOptionCode(ticker, grp.sessionDate, 'C', grp.strike);
+      const putCode = formatFutu0DteOptionCode(ticker, grp.sessionDate, 'P', grp.strike);
+
+      const callRes = await fetchLegSafe(callCode, grp.sessionDate, endMs);
+      if (rateLimited) break;
+
+      await sleep(350);
+
+      const putRes = await fetchLegSafe(putCode, grp.sessionDate, endMs);
+      if (rateLimited) break;
+
+      completedGroups.push(grp);
+      if (callRes.ok && putRes.ok) {
+        const callMap = callRes.map;
+        const putMap = putRes.map;
+        for (const item of grp.items) {
+          const c = lookupLeg(callMap, item.timeSec);
+          const p = lookupLeg(putMap, item.timeSec);
+          if (!c || !p) continue;
+          computed.push({
+            ticker,
+            timeSec: item.timeSec,
+            sessionDate: grp.sessionDate,
+            strike: grp.strike,
+            spot: round2(item.spot),
+            callPrice: round2(c.close),
+            putPrice: round2(p.close),
+            straddle: round2(c.close + p.close),
+            callIv: c.iv !== null ? round2(c.iv) : null,
+            putIv: p.iv !== null ? round2(p.iv) : null,
+            source: 'futu-1m',
+          });
+        }
+      }
+
+      if (i + 1 < batchGroups.length) {
+        await sleep(350);
+      }
+    }
+
+    computed.sort((a, b) => a.timeSec - b.timeSec);
+    const written = await this.store.upsertStraddlePoints(computed);
+    const remainingStrikes = Math.max(0, allGroups.length - completedGroups.length);
+    const attemptedTimeSecs = completedGroups.flatMap((g) => g.items.map((x) => x.timeSec));
+    return {
+      ok: true,
+      ticker,
+      written,
+      remainingStrikes,
+      done: remainingStrikes === 0 && !rateLimited,
+      ...(rateLimited ? { rateLimited: true, retryAfterSec: 15 } : {}),
+      points: computed,
+      attemptedTimeSecs,
+    };
+  }
+
+  async fetchLiveStraddle(ticker: StraddleTicker, spot: number): Promise<StraddleLiveResponse> {
+    if (!Number.isFinite(spot) || spot <= 0) {
+      return { ok: false, ticker, point: null, error: 'Invalid spot price' };
+    }
+    const nowMs = Date.now();
+    const sessionDate = formatEtDate(nowMs);
+    const step = getStraddleStrikeStep(ticker, spot);
+    const strike = Math.round(spot / step) * step;
+    const callCode = formatFutu0DteOptionCode(ticker, sessionDate, 'C', strike);
+    const putCode = formatFutu0DteOptionCode(ticker, sessionDate, 'P', strike);
+
+    const quotes = await this.rest.fetchOptionQuotes([callCode, putCode]);
+    const c = quotes.get(callCode);
+    const p = quotes.get(putCode);
+    if (!c || !p) {
+      return { ok: true, ticker, point: null };
+    }
+
+    const timeSec = Math.floor(nowMs / 60_000) * 60;
+    const point: AtmStraddlePoint = {
+      ticker,
+      timeSec,
+      sessionDate,
+      strike,
+      spot: round2(spot),
+      callPrice: round2(c.lastPrice),
+      putPrice: round2(p.lastPrice),
+      straddle: round2(c.lastPrice + p.lastPrice),
+      callIv: c.impliedVolatility !== null ? round2(c.impliedVolatility) : null,
+      putIv: p.impliedVolatility !== null ? round2(p.impliedVolatility) : null,
+      source: 'futu-live',
+    };
+    await this.store.upsertStraddlePoints([point]);
+    return { ok: true, ticker, point };
+  }
+}
+
+const INDEX_ETF_STRADDLE_TICKERS: ReadonlySet<string> = new Set(['SPX', 'SPY', 'QQQ']);
+
+/** Strike spacing for the ATM leg. SPX/SPY/QQQ are fixed; single stocks use a price-tiered best-effort guess. */
+export function getStraddleStrikeStep(ticker: StraddleTicker, spot?: number): number {
+  if (ticker === 'SPX') return 5;
+  if (INDEX_ETF_STRADDLE_TICKERS.has(ticker)) return 1;
+  const px = typeof spot === 'number' && Number.isFinite(spot) ? spot : 100;
+  if (px < 25) return 0.5;
+  if (px < 100) return 1;
+  if (px < 200) return 2.5;
+  return 5;
+}
+
+/**
+ * SPX/SPY/QQQ list a 0DTE contract every session. Single stocks only have weekly expiries,
+ * so the ATM straddle uses the nearest Friday on/after the session date.
+ */
+export function resolveStraddleExpiry(ticker: StraddleTicker, sessionDate: string): string {
+  if (INDEX_ETF_STRADDLE_TICKERS.has(ticker)) return sessionDate;
+  const [y, m, d] = sessionDate.split('-').map(Number);
+  if (!y || !m || !d) return sessionDate;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const add = (5 - dt.getUTCDay() + 7) % 7;
+  dt.setUTCDate(dt.getUTCDate() + add);
+  return dt.toISOString().slice(0, 10);
+}
+
+export function formatFutu0DteOptionCode(
+  ticker: StraddleTicker,
+  sessionDate: string,
+  right: 'C' | 'P',
+  strike: number,
+): string {
+  const root = ticker === 'SPX' ? 'SPXW' : ticker;
+  const exp = resolveStraddleExpiry(ticker, sessionDate);
+  const yymmdd = `${exp.slice(2, 4)}${exp.slice(5, 7)}${exp.slice(8, 10)}`;
+  const strikeMill = Math.round(strike * 1000);
+  return `US.${root}${yymmdd}${right}${strikeMill}`;
+}
+const etHmCheckFmt = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/New_York',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function sessionDateEndMs(sessionDate: string): number {
+  const [y, m, d] = sessionDate.split('-').map(Number);
+  if (!y || !m || !d) return Date.now();
+  // Probe 20:05 UTC on sessionDate: in EDT (-04:00) it is 16:05 ET; in EST (-05:00) it is 15:05 ET.
+  const edtCandidate = Date.UTC(y, m - 1, d, 20, 5, 0);
+  let etHour = 16;
+  for (const p of etHmCheckFmt.formatToParts(new Date(edtCandidate))) {
+    if (p.type === 'hour') etHour = Number(p.value) % 24;
+  }
+  const endMs = etHour === 16 ? edtCandidate : Date.UTC(y, m - 1, d, 21, 5, 0);
+  return Math.min(Date.now(), endMs);
 }

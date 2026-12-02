@@ -208,6 +208,94 @@ textarea {
   font-weight: 700;
 }
 
+/* Arbitrary single-stock tickers (left toolbar) */
+.stock-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.sym-btn.stock-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.sym-btn.stock-chip .stock-chip-x {
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0;
+  padding: 0 1px;
+  border-radius: 3px;
+}
+
+.sym-btn.stock-chip:hover .stock-chip-x,
+.sym-btn.stock-chip.active .stock-chip-x {
+  opacity: 0.55;
+}
+
+.sym-btn.stock-chip .stock-chip-x:hover {
+  opacity: 1;
+  background: rgba(242, 54, 69, 0.15);
+  color: #f23645;
+}
+
+.stock-form {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 0 0 2px;
+}
+
+.stock-input {
+  width: 78px;
+  height: 22px;
+  box-sizing: border-box;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--text);
+  background: transparent;
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+  outline: none;
+}
+
+.stock-input::placeholder {
+  text-transform: none;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.stock-input:focus {
+  border-style: solid;
+  border-color: var(--accent);
+  background: #fff;
+}
+
+.stock-input.invalid {
+  border-color: #f23645;
+  animation: stock-input-shake 0.25s ease;
+}
+
+@keyframes stock-input-shake {
+  25% { transform: translateX(-2px); }
+  75% { transform: translateX(2px); }
+}
+
+.stock-form-mob {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+
+.stock-form-mob .stock-input {
+  flex: 1;
+  width: auto;
+  height: 34px;
+  font-size: 14px;
+}
+
 .tv-sep {
   width: 1px;
   height: 18px;
@@ -988,6 +1076,18 @@ textarea {
   background: #f3e8ff;
   color: #6b21a8;
   border: 1px solid #d8b4fe;
+}
+
+.straddle-leg-chip {
+  display: inline-block;
+  color: #7e22ce;
+  background: rgba(168, 85, 247, 0.12);
+  border: 1px solid rgba(168, 85, 247, 0.35);
+  border-radius: 3px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ============================================================================

@@ -5,10 +5,44 @@ export type TrackedSymbol =
   | 'US..NDX'
   | 'US.NQmain'
   | 'US.QQQ';
+/** Arbitrary US single stock / ETF code supported by the generic (non-family) chart path, e.g. US.AAPL. */
+export type StockSymbol = `US.${string}`;
+/** Any symbol the chart can display: the 6 family-tracked symbols or an arbitrary stock. */
+export type ChartSymbol = TrackedSymbol | StockSymbol;
 export type SymbolFamily = 'spx' | 'ndx';
+const FAMILY_SYMBOL_SET: ReadonlySet<string> = new Set([
+  'US..SPX',
+  'US.ESmain',
+  'US.SPY',
+  'US..NDX',
+  'US.NQmain',
+  'US.QQQ',
+]);
+const STOCK_TICKER_RE = /^[A-Z][A-Z0-9.\-]{0,9}$/;
+
+/** Normalizes user input (e.g. "aapl", "US.aapl", " Brk.b ") into a bare upper-case ticker, or null when invalid. */
+export function normalizeStockTicker(raw: string | null | undefined): string | null {
+  let up = (raw ?? '').trim().toUpperCase();
+  if (up.startsWith('US.')) up = up.slice(3);
+  return STOCK_TICKER_RE.test(up) ? up : null;
+}
+
+/** True for generic single-stock symbols (e.g. US.AAPL) that are NOT one of the 6 family-tracked symbols. */
+export function isStockSymbol(sym: string | null | undefined): boolean {
+  if (!sym || FAMILY_SYMBOL_SET.has(sym) || !sym.startsWith('US.')) return false;
+  return STOCK_TICKER_RE.test(sym.slice(3));
+}
+
+export function stockSymbolToTicker(sym: string): string {
+  return sym.startsWith('US.') ? sym.slice(3) : sym;
+}
+
 export type DataProvider = 'futu' | 'yehangshe';
 export type VolumeSourceMode = 'self' | 'future' | 'etf' | 'none';
 export const YEHANGSHE_SYMBOLS: readonly TrackedSymbol[] = ['US..SPX', 'US.SPY', 'US.QQQ'] as const;
+export function isYehangsheChartSymbol(sym: string): boolean {
+  return (YEHANGSHE_SYMBOLS as readonly string[]).includes(sym);
+}
 export type IntradayTimeframeKey = '1m' | '2m' | '5m' | '10m' | '15m' | '1h';
 export type HigherTimeframeKey = '1D' | '1W' | '1M' | '1Y';
 export type TimeframeKey = IntradayTimeframeKey | HigherTimeframeKey;
@@ -143,7 +177,7 @@ export interface DailyMapping {
 
 export interface LiveFeedSummary {
   /** Currently selected chart symbol & its family trio */
-  activeSymbol: TrackedSymbol;
+  activeSymbol: ChartSymbol;
   family: SymbolFamily;
   indexSymbol: 'US..SPX' | 'US..NDX';
   futureSymbol: 'US.ESmain' | 'US.NQmain';
@@ -200,7 +234,7 @@ export interface PollingConfig {
 }
 
 export interface DashboardSnapshot {
-  activeSymbol: TrackedSymbol;
+  activeSymbol: ChartSymbol;
   provider?: DataProvider;
   serverTimeMs: number;
   polling: PollingConfig;
@@ -213,7 +247,7 @@ export interface DashboardSnapshot {
 }
 
 export interface TickEvent {
-  activeSymbol: TrackedSymbol;
+  activeSymbol: ChartSymbol;
   provider?: DataProvider;
   serverTimeMs: number;
   polling: PollingConfig;
@@ -224,7 +258,7 @@ export interface TickEvent {
 }
 
 export interface HistoryPageResponse {
-  symbol: TrackedSymbol;
+  symbol: ChartSymbol;
   dataSource: 'sqlite' | 'futu-api' | 'yehangshe-api';
   bars: CandleBar[];
   dailyMappings: Record<string, DailyMapping>;
@@ -235,7 +269,7 @@ export interface HistoryPageResponse {
 }
 
 export interface DailyHistoryResponse {
-  symbol: TrackedSymbol;
+  symbol: ChartSymbol;
   dataSource: 'sqlite' | 'futu-api' | 'yehangshe-api';
   bars: CandleBar[];
   dailyMappings: Record<string, DailyMapping>;
@@ -310,7 +344,8 @@ export interface WsIngestResponse {
   partialCount: number;
 }
 
-export type HeatmapTicker = 'SPX' | 'SPY' | 'QQQ';
+/** SPX / SPY / QQQ plus any bare stock ticker (e.g. NVDA). */
+export type HeatmapTicker = string;
 export type HeatmapIntervalSec = 60 | 300;
 export type HeatmapDteFilter = 'all' | '0' | '1' | '2' | '012';
 
@@ -572,6 +607,62 @@ export interface VisitStatsResponse {
   byCountry: VisitCountryStat[];
   byAgent: VisitAgentStat[];
   byAction: VisitActionStat[];
+}
+
+/** SPX / SPY / QQQ plus any bare stock ticker (nearest-weekly ATM straddle). */
+export type StraddleTicker = string;
+
+export interface AtmStraddlePoint {
+  ticker: StraddleTicker;
+  timeSec: number;
+  sessionDate: string;
+  strike: number;
+  spot: number;
+  callPrice: number;
+  putPrice: number;
+  straddle: number;
+  callIv: number | null;
+  putIv: number | null;
+  source?: string;
+}
+
+export interface StraddleRangeResponse {
+  ticker: StraddleTicker;
+  fromSec: number;
+  toSec: number;
+  points: AtmStraddlePoint[];
+}
+
+export interface StraddleFillInputPoint {
+  timeSec: number;
+  sessionDate: string;
+  spot: number;
+}
+
+export interface StraddleFillRequest {
+  ticker: StraddleTicker;
+  points: StraddleFillInputPoint[];
+  maxStrikes?: number;
+}
+
+export interface StraddleFillResponse {
+  ok: boolean;
+  ticker: StraddleTicker;
+  written: number;
+  remainingStrikes: number;
+  done: boolean;
+  rateLimited?: boolean;
+  retryAfterSec?: number;
+  points: AtmStraddlePoint[];
+  attemptedTimeSecs?: number[];
+  error?: string;
+}
+
+export interface StraddleLiveResponse {
+  ok: boolean;
+  ticker: StraddleTicker;
+  point: AtmStraddlePoint | null;
+  error?: string;
 }
 
 
