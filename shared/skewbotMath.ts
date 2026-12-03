@@ -6,6 +6,7 @@ export type FdvKey = (typeof FDV_KEYS)[number];
 export type FdvMap = Record<FdvKey, number | null>;
 
 export interface EnrichedOptionContract extends SkewbotOptionContract {
+  tYears: number;
   dealerIv: number | null;
   bidIv: number | null;
   askIv: number | null;
@@ -124,8 +125,28 @@ function normCdf(x: number): number {
   return 0.5 * (1 + sign * y);
 }
 
+const etCloseHourFmt = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/New_York',
+  hour: '2-digit',
+  hour12: false,
+});
+
 export function dteToYears(dteDays: number): number {
-  return Math.max(dteDays > 0 ? dteDays : 0.35, 0.25) / 365;
+  return Math.max(dteDays > 0 ? dteDays : 0.25, 0.05) / 365;
+}
+
+export function expiryToYears(expiry: string, nowMs: number, fallbackDteDays: number): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiry);
+  if (!m) return dteToYears(fallbackDteDays);
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  // Probe 20:00 UTC (EDT 16:00) vs 21:00 UTC (EST 16:00)
+  const edt = Date.UTC(y, mo - 1, d, 20, 0, 0);
+  const est = Date.UTC(y, mo - 1, d, 21, 0, 0);
+  const closeMs = etCloseHourFmt.format(new Date(edt)) === '16' ? edt : est;
+  const remSec = Math.max(300, Math.floor((closeMs - nowMs) / 1000));
+  return remSec / (365 * 86_400);
 }
 
 export function bsPrice(
@@ -200,17 +221,20 @@ export function solveImpliedVol(
 export function enrichContracts(
   contracts: SkewbotOptionContract[],
   spot: number,
+  nowMs = Date.now(),
 ): EnrichedOptionContract[] {
   return contracts.map((c) => {
-    const tYears = dteToYears(c.dteDays);
+    const tYears = expiryToYears(c.expiry, nowMs, c.dteDays);
     const hasTwoSided = c.bidPrice > 0 && c.askPrice > 0 && c.askPrice >= c.bidPrice;
     const mid = hasTwoSided ? 0.5 * (c.bidPrice + c.askPrice) : 0;
-    const solvedMid = mid > 0 ? solveImpliedVol(mid, spot, c.strike, tYears, c.right) : null;
-    const dealerIv = solvedMid ?? (c.futuIv && c.futuIv > 0.01 && c.futuIv < 3 ? c.futuIv : null);
+    // Dealer IV strictly uses genuine two-sided mid quotes; zero-bid far OTM wings stay null to prevent IV cliffs
+    const dealerIv = mid > 0 ? solveImpliedVol(mid, spot, c.strike, tYears, c.right) : null;
     const bidIv = c.bidPrice > 0 ? solveImpliedVol(c.bidPrice, spot, c.strike, tYears, c.right) : null;
-    const askIv = c.askPrice > 0 ? solveImpliedVol(c.askPrice, spot, c.strike, tYears, c.right) : null;
+    const askIv = hasTwoSided ? solveImpliedVol(c.askPrice, spot, c.strike, tYears, c.right) : null;
     const paperIv =
-      c.lastPrice > 0 ? solveImpliedVol(c.lastPrice, spot, c.strike, tYears, c.right) : null;
+      c.lastPrice > 0 && (c.bidPrice > 0 || c.lastPrice > 0.1)
+        ? solveImpliedVol(c.lastPrice, spot, c.strike, tYears, c.right)
+        : null;
     const delta =
       c.futuDelta !== null && Number.isFinite(c.futuDelta)
         ? c.futuDelta
@@ -218,7 +242,7 @@ export function enrichContracts(
           ? bsDelta(spot, c.strike, tYears, dealerIv, c.right)
           : null;
     const isOtm = c.right === 'CALL' ? c.strike >= spot : c.strike <= spot;
-    return { ...c, dealerIv, bidIv, askIv, paperIv, delta, isOtm };
+    return { ...c, tYears, dealerIv, bidIv, askIv, paperIv, delta, isOtm };
   });
 }
 
@@ -324,8 +348,7 @@ function computeWingTilt(
     if (c.right !== right) continue;
     const iv = source === 'dealer' ? c.dealerIv : c.paperIv;
     if (iv === null || iv <= 0) continue;
-    const t = dteToYears(c.dteDays);
-    const z = Math.log(c.strike / spot) / (atmIv * Math.sqrt(t));
+    const z = Math.log(c.strike / spot) / (atmIv * Math.sqrt(c.tYears));
     if (right === 'CALL' && z >= -0.1 && z <= 2.5) {
       pts.push({ x: z, y: iv / atmIv });
     } else if (right === 'PUT' && z <= 0.1 && z >= -2.5) {
@@ -409,8 +432,7 @@ function collectNormalizedWingPoints(
   for (const c of contracts) {
     const iv = source === 'dealer' ? c.dealerIv : c.paperIv;
     if (iv === null || iv <= 0) continue;
-    const t = dteToYears(c.dteDays);
-    const z = Math.log(c.strike / spot) / (atmIv * Math.sqrt(t));
+    const z = Math.log(c.strike / spot) / (atmIv * Math.sqrt(c.tYears));
     if (side === 'CALL' && c.right === 'CALL' && z >= -0.25 && z <= 2.5) {
       pts.push({ x: z, y: iv / atmIv });
     } else if (side === 'PUT' && c.right === 'PUT' && z <= 0.25 && z >= -2.5) {
@@ -530,7 +552,7 @@ export function computeSkewbotFrame(
   const curvesByExpiry: Record<string, EnrichedOptionContract[]> = {};
   const termNodes: TermExpiryNode[] = [];
   for (const [exp, rawList] of Object.entries(snapshot.chains)) {
-    const enriched = enrichContracts(rawList, snapshot.spot);
+    const enriched = enrichContracts(rawList, snapshot.spot, snapshot.timestampMs);
     curvesByExpiry[exp] = enriched;
     const atm = computeAtmStraddleIv(enriched, snapshot.spot);
     const dteDays = enriched[0]?.dteDays ?? 0;

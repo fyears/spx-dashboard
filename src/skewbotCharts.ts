@@ -65,7 +65,39 @@ export const FDV_COLORS: Record<FdvKey, string> = {
   C10: '#10b981',
 };
 
-const PAD = { l: 42, r: 54, t: 22, b: 22 };
+export interface AxisRange {
+  min: number;
+  max: number;
+}
+
+export interface ChartZoomState {
+  xRange?: AxisRange | null;
+  yRange?: AxisRange | null;
+  spotRange?: AxisRange | null;
+}
+
+export interface BoxSelectOverlay {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface RenderedBounds {
+  w: number;
+  h: number;
+  pw: number;
+  ph: number;
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+  spotMin?: number;
+  spotMax?: number;
+}
+
+export const CHART_PAD = { l: 42, r: 54, t: 22, b: 22 };
+const PAD = CHART_PAD;
 
 function formatEtHm(ms: number): string {
   return new Intl.DateTimeFormat('en-GB', {
@@ -189,47 +221,67 @@ function drawRightTag(
   ctx.restore();
 }
 
+function drawBoxSelectOverlay(ctx: CanvasRenderingContext2D, box?: BoxSelectOverlay | null): void {
+  if (!box) return;
+  const x = Math.min(box.x0, box.x1);
+  const y = Math.min(box.y0, box.y1);
+  const bw = Math.abs(box.x1 - box.x0);
+  const bh = Math.abs(box.y1 - box.y0);
+  if (bw < 3 && bh < 3) return;
+  ctx.save();
+  ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+  ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)';
+  ctx.lineWidth = 1;
+  ctx.fillRect(x, y, bw, bh);
+  ctx.strokeRect(x, y, bw, bh);
+  ctx.restore();
+}
+
 function drawSpotRightAxis(
   ctx: CanvasRenderingContext2D,
   pts: SkewbotSeriesPoint[],
-  toX: (i: number) => number,
+  toX: (ms: number) => number,
   pw: number,
   ph: number,
   showSpot: boolean,
-): void {
-  if (!showSpot || pts.length === 0) return;
+  spotRange?: AxisRange | null,
+): AxisRange | null {
+  if (!showSpot || pts.length === 0) return null;
   const spots = pts.map((p) => p.spot).filter((v) => v > 0);
-  if (spots.length === 0) return;
-  let minS = Math.min(...spots);
-  let maxS = Math.max(...spots);
-  if (maxS - minS < 0.5) {
-    minS -= 1;
-    maxS += 1;
-  } else {
-    const pad = (maxS - minS) * 0.1;
-    minS -= pad;
-    maxS += pad;
+  if (spots.length === 0) return null;
+  let minS = spotRange ? spotRange.min : Math.min(...spots);
+  let maxS = spotRange ? spotRange.max : Math.max(...spots);
+  if (!spotRange) {
+    if (maxS - minS < 0.5) { minS -= 1; maxS += 1; }
+    else { const pad = (maxS - minS) * 0.1; minS -= pad; maxS += pad; }
   }
-  const toY = (s: number) => PAD.t + ph - ((s - minS) / (maxS - minS)) * ph;
+  const spanS = Math.max(0.1, maxS - minS);
+  const toY = (s: number) => PAD.t + ph - ((s - minS) / spanS) * ph;
   ctx.save();
+  ctx.beginPath();
+  ctx.rect(PAD.l, PAD.t, pw, ph);
+  ctx.clip();
   ctx.strokeStyle = 'rgba(248, 250, 252, 0.72)';
   ctx.lineWidth = 1.25;
   ctx.beginPath();
   pts.forEach((p, i) => {
-    const x = toX(i);
+    const x = toX(p.timeMs);
     const y = toY(p.spot);
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
   ctx.stroke();
+  ctx.restore();
+  ctx.save();
   ctx.fillStyle = '#60a5fa';
   ctx.font = '10px ui-monospace, monospace';
   ctx.textAlign = 'left';
   for (let i = 0; i <= 4; i++) {
-    const val = minS + ((maxS - minS) * i) / 4;
+    const val = minS + (spanS * i) / 4;
     ctx.fillText(val.toFixed(0), PAD.l + pw + 5, toY(val) + 3);
   }
   ctx.restore();
+  return { min: minS, max: maxS };
 }
 
 function drawFloatingTooltip(
@@ -281,17 +333,21 @@ function renderTimeChartCore(
     peakKind?: 'flex' | 'shear';
     regime?: string;
     scrubberIdx?: number;
+    timeRange?: AxisRange | null;
+    zoom?: ChartZoomState;
+    boxSelect?: BoxSelectOverlay | null;
+    sharedHoverMs?: number | null;
     hover?: ChartHoverState;
   },
-): void {
+): RenderedBounds | null {
   const geom = setupCanvas(canvas);
-  if (!geom) return;
+  if (!geom) return null;
   const { ctx, w, h, pw, ph } = geom;
   if (pts.length === 0) {
     ctx.fillStyle = '#64748b';
     ctx.font = '11px ui-monospace, sans-serif';
     ctx.fillText('等待 SPX 数据...', PAD.l + 12, PAD.t + 26);
-    return;
+    return null;
   }
 
   const legendItems = series.slice(0, 5).map((s) => ({ label: s.label, color: s.color }));
@@ -299,56 +355,60 @@ function renderTimeChartCore(
   if (opts.showSpot) legendItems.push({ label: 'Spot', color: '#f8fafc' });
   drawInlineLegend(ctx, legendItems);
 
+  const rawMinMs = pts[0]!.timeMs;
+  const rawMaxMs = pts[pts.length - 1]!.timeMs;
+  let xMin = opts.timeRange ? opts.timeRange.min : rawMinMs;
+  let xMax = opts.timeRange ? opts.timeRange.max : rawMaxMs;
+  if (xMax - xMin < 1000) { xMin -= 15_000; xMax += 15_000; }
+  const visiblePts = pts.filter((p) => p.timeMs >= xMin && p.timeMs <= xMax);
+  const scalePts = visiblePts.length > 0 ? visiblePts : pts;
+
   const vals: number[] = [];
-  if (opts.refLine !== undefined) vals.push(opts.refLine);
+  if (opts.refLine !== undefined && !opts.zoom?.yRange) vals.push(opts.refLine);
   for (const s of series) {
-    for (const p of pts) {
+    for (const p of scalePts) {
       const v = s.getValue(p);
       if (v !== null && Number.isFinite(v)) vals.push(v);
     }
   }
-  let minY = vals.length > 0 ? Math.min(...vals) : 0;
-  let maxY = vals.length > 0 ? Math.max(...vals) : 1;
-  if (maxY - minY < 1e-4) {
-    minY -= 0.1;
-    maxY += 0.1;
-  } else {
-    const pad = (maxY - minY) * 0.14;
-    minY -= pad;
-    maxY += pad;
+  let minY = opts.zoom?.yRange ? opts.zoom.yRange.min : vals.length > 0 ? Math.min(...vals) : 0;
+  let maxY = opts.zoom?.yRange ? opts.zoom.yRange.max : vals.length > 0 ? Math.max(...vals) : 1;
+  if (!opts.zoom?.yRange) {
+    if (maxY - minY < 1e-4) { minY -= 0.1; maxY += 0.1; }
+    else { const pad = (maxY - minY) * 0.14; minY -= pad; maxY += pad; }
   }
   const toY = drawYAxisGrid(ctx, pw, ph, minY, maxY, opts.fmtY, opts.refLine);
+  const toX = (ms: number) => PAD.l + ((ms - xMin) / Math.max(1, xMax - xMin)) * pw;
   const n = pts.length;
-  const toX = (i: number) => PAD.l + (n === 1 ? pw * 0.5 : (i / (n - 1)) * pw);
 
-  // Optional GEX background histogram
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(PAD.l, PAD.t, pw, ph);
+  ctx.clip();
+
   if (opts.showGex) {
-    const gexMax = Math.max(1, ...pts.map((p) => Math.abs(p.netGexUsd)));
+    const gexMax = Math.max(1, ...scalePts.map((p) => Math.abs(p.netGexUsd)));
     const midY = PAD.t + ph * 0.5;
-    const bw = Math.max(2, pw / Math.max(1, n));
-    for (let i = 0; i < n; i++) {
-      const g = pts[i]!.netGexUsd;
+    const bw = Math.max(2, pw / Math.max(1, scalePts.length));
+    for (const p of pts) {
+      const g = p.netGexUsd;
       const barH = (Math.abs(g) / gexMax) * (ph * 0.36);
       ctx.fillStyle = g >= 0 ? 'rgba(34, 197, 94, 0.2)' : 'rgba(168, 85, 247, 0.24)';
-      ctx.fillRect(toX(i) - bw * 0.5, g >= 0 ? midY - barH : midY, bw, barH);
+      ctx.fillRect(toX(p.timeMs) - bw * 0.5, g >= 0 ? midY - barH : midY, bw, barH);
     }
   }
 
-  // Impulse bars for Flex (green Call / purple Put rising from baseline 1.0)
   if (opts.impulseBars) {
     const baseY = toY(Math.max(minY, Math.min(maxY, 1.0)));
-    const bw = Math.max(1.8, Math.min(5, (pw / Math.max(1, n)) * 0.65));
-    for (let i = 0; i < n; i++) {
-      const p = pts[i]!;
-      const x = toX(i);
+    const bw = Math.max(1.8, Math.min(5, (pw / Math.max(1, scalePts.length)) * 0.65));
+    for (const p of pts) {
+      const x = toX(p.timeMs);
       const cVal = p.flex.callDealer ?? 1.0;
       const pVal = p.flex.putDealer ?? 1.0;
-      const cH = Math.abs(toY(cVal) - baseY);
-      const pH = Math.abs(toY(pVal) - baseY);
       ctx.fillStyle = 'rgba(34, 197, 94, 0.35)';
-      ctx.fillRect(x - bw * 0.6, Math.min(baseY, toY(cVal)), bw * 0.6, Math.max(1, cH));
+      ctx.fillRect(x - bw * 0.6, Math.min(baseY, toY(cVal)), bw * 0.6, Math.max(1, Math.abs(toY(cVal) - baseY)));
       ctx.fillStyle = 'rgba(168, 85, 247, 0.38)';
-      ctx.fillRect(x, Math.min(baseY, toY(pVal)), bw * 0.6, Math.max(1, pH));
+      ctx.fillRect(x, Math.min(baseY, toY(pVal)), bw * 0.6, Math.max(1, Math.abs(toY(pVal) - baseY)));
     }
   }
 
@@ -375,36 +435,23 @@ function renderTimeChartCore(
     if (s.dashed) ctx.setLineDash([4, 3]);
     ctx.beginPath();
     let open = false;
-    let lastVal: number | null = null;
-    pts.forEach((p, i) => {
+    pts.forEach((p) => {
       const v = s.getValue(p);
-      if (v === null || !Number.isFinite(v)) {
-        open = false;
-        return;
-      }
-      lastVal = v;
-      const x = toX(i);
+      if (v === null || !Number.isFinite(v)) { open = false; return; }
+      const x = toX(p.timeMs);
       const y = toY(v);
-      if (!open) {
-        ctx.moveTo(x, y);
-        open = true;
-      } else {
-        ctx.lineTo(x, y);
-      }
+      if (!open) { ctx.moveTo(x, y); open = true; }
+      else { ctx.lineTo(x, y); }
     });
     ctx.stroke();
     ctx.restore();
-    if (lastVal !== null && series.length <= 4) {
-      drawRightTag(ctx, PAD.l + pw, toY(lastVal), opts.fmtY(lastVal), s.color, s.color);
-    }
   }
 
   if (opts.peakKind) {
-    for (let i = 0; i < n; i++) {
-      const p = pts[i]!;
+    for (const p of pts) {
       const hit = opts.peakKind === 'flex' ? p.flexPeak : p.shearPeak;
       if (!hit) continue;
-      const x = toX(i);
+      const x = toX(p.timeMs);
       ctx.save();
       ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
       ctx.setLineDash([3, 3]);
@@ -421,21 +468,43 @@ function renderTimeChartCore(
       ctx.restore();
     }
   }
+  ctx.restore(); // end plot clip
 
-  drawSpotRightAxis(ctx, pts, toX, pw, ph, opts.showSpot);
+  if (series.length <= 4) {
+    const lastPt = scalePts[scalePts.length - 1];
+    if (lastPt) {
+      for (const s of series) {
+        const lv = s.getValue(lastPt);
+        if (lv !== null && Number.isFinite(lv)) {
+          drawRightTag(ctx, PAD.l + pw, toY(lv), opts.fmtY(lv), s.color, s.color);
+        }
+      }
+    }
+  }
+
+  const spotBounds = drawSpotRightAxis(
+    ctx,
+    pts,
+    toX,
+    pw,
+    ph,
+    opts.showSpot,
+    opts.zoom?.spotRange,
+  );
   ctx.fillStyle = '#64748b';
   ctx.font = '10px ui-monospace, monospace';
   ctx.textAlign = 'center';
-  const step = Math.max(1, Math.floor(n / 5));
-  for (let i = 0; i < n; i += step) ctx.fillText(formatEtHm(pts[i]!.timeMs), toX(i), h - 6);
-  if (n > 1) ctx.fillText(formatEtHm(pts[n - 1]!.timeMs), toX(n - 1), h - 6);
+  for (let i = 0; i <= 5; i++) {
+    const tMs = xMin + ((xMax - xMin) * i) / 5;
+    ctx.fillText(formatEtHm(tMs), toX(tMs), h - 6);
+  }
 
-  const scrubIdx =
+  const scrubPt =
     opts.scrubberIdx !== undefined && opts.scrubberIdx >= 0 && opts.scrubberIdx < n
-      ? opts.scrubberIdx
+      ? pts[opts.scrubberIdx]!
       : null;
-  if (scrubIdx !== null) {
-    const sx = toX(scrubIdx);
+  if (scrubPt && scrubPt.timeMs >= xMin && scrubPt.timeMs <= xMax) {
+    const sx = toX(scrubPt.timeMs);
     ctx.save();
     ctx.strokeStyle = 'rgba(34, 211, 238, 0.65)';
     ctx.lineWidth = 1.2;
@@ -445,10 +514,20 @@ function renderTimeChartCore(
     ctx.stroke();
     ctx.restore();
   }
-  if (opts.hover?.active) {
-    const rel = Math.max(0, Math.min(1, (opts.hover.normX * w - PAD.l) / Math.max(1, pw)));
-    const activeIdx = Math.max(0, Math.min(n - 1, Math.round(rel * (n - 1))));
-    const hx = toX(activeIdx);
+
+  const hoverMs =
+    opts.sharedHoverMs ??
+    (opts.hover?.active
+      ? xMin + Math.max(0, Math.min(1, (opts.hover.normX * w - PAD.l) / Math.max(1, pw))) * (xMax - xMin)
+      : null);
+  if (hoverMs !== null && hoverMs >= xMin && hoverMs <= xMax) {
+    let bestPt = scalePts[0]!;
+    let bestDist = Infinity;
+    for (const p of scalePts) {
+      const d = Math.abs(p.timeMs - hoverMs);
+      if (d < bestDist) { bestDist = d; bestPt = p; }
+    }
+    const hx = toX(bestPt.timeMs);
     ctx.save();
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.38)';
     ctx.setLineDash([3, 3]);
@@ -457,13 +536,31 @@ function renderTimeChartCore(
     ctx.lineTo(hx, PAD.t + ph);
     ctx.stroke();
     ctx.restore();
-    drawFloatingTooltip(ctx, w, ph, hx, pts[activeIdx]!, opts.regime ?? 'NEUTRAL');
+    drawFloatingTooltip(ctx, w, ph, hx, bestPt, opts.regime ?? 'NEUTRAL');
   }
+
+  drawBoxSelectOverlay(ctx, opts.boxSelect);
+  return {
+    w,
+    h,
+    pw,
+    ph,
+    xMin,
+    xMax,
+    yMin: minY,
+    yMax: maxY,
+    spotMin: spotBounds?.min,
+    spotMax: spotBounds?.max,
+  };
 }
 
 export interface TimeRenderOpts {
   regime?: string;
   scrubberIdx?: number;
+  timeRange?: AxisRange | null;
+  zoom?: ChartZoomState;
+  boxSelect?: BoxSelectOverlay | null;
+  sharedHoverMs?: number | null;
   hover?: ChartHoverState;
 }
 
@@ -472,7 +569,7 @@ export function renderTiltChart(
   pts: SkewbotSeriesPoint[],
   ctrl: ChartCtrlFlags,
   opts: TimeRenderOpts = {},
-): void {
+): RenderedBounds | null {
   const s: SeriesDef[] = [];
   const flip = ctrl.tiltFlip ? -1 : 1;
   if (ctrl.tiltQuote) {
@@ -498,7 +595,7 @@ export function renderTiltChart(
     s.push({ label: 'Rich C', color: '#60a5fa', dashed: true, getValue: (p) => p.tilt.callRichness });
     s.push({ label: 'Rich P', color: '#f59e0b', dashed: true, getValue: (p) => p.tilt.putRichness });
   }
-  renderTimeChartCore(canvas, pts, s, {
+  return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(3),
     refLine: 0,
     showSpot: ctrl.tiltSpot,
@@ -511,7 +608,7 @@ export function renderFlexChart(
   pts: SkewbotSeriesPoint[],
   ctrl: ChartCtrlFlags,
   opts: TimeRenderOpts = {},
-): void {
+): RenderedBounds | null {
   const s: SeriesDef[] = [];
   if (ctrl.flexFull) {
     if (ctrl.flexQuote) s.push({ label: 'Quote Full', color: '#a855f7', width: 1.8, getValue: (p) => p.flex.fullDealer });
@@ -526,7 +623,7 @@ export function renderFlexChart(
       s.push({ label: 'Txn P', color: '#ec4899', width: 1.2, getValue: (p) => p.flex.putPaper });
     }
   }
-  renderTimeChartCore(canvas, pts, s, {
+  return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(2),
     refLine: 1.0,
     alarmLine: ctrl.flexPeaks ? 1.25 : undefined,
@@ -543,7 +640,7 @@ export function renderShearChart(
   pts: SkewbotSeriesPoint[],
   ctrl: ChartCtrlFlags,
   opts: TimeRenderOpts = {},
-): void {
+): RenderedBounds | null {
   const s: SeriesDef[] = [];
   if (ctrl.shearFull) {
     if (ctrl.shearQuote) s.push({ label: 'Quote Full', color: '#a855f7', getValue: (p) => p.shear.fullDealer });
@@ -558,7 +655,7 @@ export function renderShearChart(
       s.push({ label: 'Txn Dn', color: '#ec4899', dashed: true, width: 1.2, getValue: (p) => p.shear.downsidePaper });
     }
   }
-  renderTimeChartCore(canvas, pts, s, {
+  return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(2),
     refLine: 0,
     showSpot: ctrl.shearSpot,
@@ -573,7 +670,7 @@ export function renderFdvChart(
   pts: SkewbotSeriesPoint[],
   ctrl: ChartCtrlFlags,
   opts: TimeRenderOpts = {},
-): void {
+): RenderedBounds | null {
   const keys: readonly FdvKey[] = ctrl.fdvWings ? FDV_KEYS : ['P30', 'ATM', 'C30'];
   const s: SeriesDef[] = keys.map((k) => ({
     label: k,
@@ -587,7 +684,7 @@ export function renderFdvChart(
       return atm && atm > 0 ? v / atm : null;
     },
   }));
-  renderTimeChartCore(canvas, pts, s, {
+  return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => (ctrl.fdvNorm ? v.toFixed(3) : `${v.toFixed(1)}%`),
     refLine: ctrl.fdvNorm ? 1.0 : undefined,
     showSpot: ctrl.fdvSpot,
@@ -600,7 +697,7 @@ export function renderLiquidityChart(
   pts: SkewbotSeriesPoint[],
   ctrl: ChartCtrlFlags,
   opts: TimeRenderOpts = {},
-): void {
+): RenderedBounds | null {
   const s: SeriesDef[] = [];
   if (ctrl.liqOtm && ctrl.liqCalls) {
     s.push({ label: 'OTM C', color: '#22c55e', getValue: (p) => p.liquidity.otmCalls });
@@ -614,7 +711,7 @@ export function renderLiquidityChart(
   if (ctrl.liqItm && ctrl.liqPuts) {
     s.push({ label: 'ITM P', color: '#ec4899', dashed: true, getValue: (p) => p.liquidity.itmPuts });
   }
-  renderTimeChartCore(canvas, pts, s, {
+  return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(2),
     refLine: 0,
     showSpot: ctrl.liqSpot,
@@ -628,9 +725,11 @@ export function renderCurveChart(
   errorStats: Record<string, CurveErrorStat>,
   ctrl: ChartCtrlFlags,
   hover?: ChartHoverState,
-): string {
+  zoom?: ChartZoomState,
+  boxSelect?: BoxSelectOverlay | null,
+): { readout: string; bounds: RenderedBounds | null } {
   const geom = setupCanvas(canvas);
-  if (!geom) return '';
+  if (!geom) return { readout: '--', bounds: null };
   const { ctx, w, h, pw, ph } = geom;
   const raw = frame ? frame.curvesByExpiry[frame.frontExpiry] ?? [] : [];
   const contracts = raw.filter(
@@ -640,7 +739,7 @@ export function renderCurveChart(
     ctx.fillStyle = '#64748b';
     ctx.font = '11px ui-monospace, sans-serif';
     ctx.fillText('历史回放模式或等待 Curve 实时链...', PAD.l + 12, PAD.t + 26);
-    return '--';
+    return { readout: '--', bounds: null };
   }
   drawInlineLegend(ctx, [
     { label: 'Dealer C', color: '#22c55e' },
@@ -649,20 +748,26 @@ export function renderCurveChart(
     { label: 'ATM Avg', color: '#eab308' },
   ]);
   const strikes = contracts.map((c) => c.strike);
-  const minK = Math.min(...strikes);
-  const maxK = Math.max(...strikes);
+  const minK = zoom?.xRange ? zoom.xRange.min : Math.min(...strikes);
+  const maxK = zoom?.xRange ? zoom.xRange.max : Math.max(...strikes);
   const spanK = Math.max(5, maxK - minK);
+  const visible = contracts.filter((c) => c.strike >= minK && c.strike <= maxK);
+  const scaleList = visible.length > 0 ? visible : contracts;
   const ivs: number[] = [];
-  for (const c of contracts) {
+  for (const c of scaleList) {
     if (ctrl.curveQuote && c.dealerIv !== null) ivs.push(c.dealerIv * 100);
     if (ctrl.curveTxn && c.paperIv !== null) ivs.push(c.paperIv * 100);
     if (ctrl.curveArrows && c.bidIv !== null) ivs.push(c.bidIv * 100);
     if (ctrl.curveArrows && c.askIv !== null) ivs.push(c.askIv * 100);
   }
-  const minIv = Math.max(0, (ivs.length ? Math.min(...ivs) : 5) - 2);
-  const maxIv = Math.min(200, (ivs.length ? Math.max(...ivs) : 35) + 2);
+  const minIv = zoom?.yRange ? zoom.yRange.min : Math.max(0, (ivs.length ? Math.min(...ivs) : 5) - 2);
+  const maxIv = zoom?.yRange ? zoom.yRange.max : Math.min(200, (ivs.length ? Math.max(...ivs) : 35) + 2);
   const toX = (k: number) => PAD.l + ((k - minK) / spanK) * pw;
   const toY = drawYAxisGrid(ctx, pw, ph, minIv, maxIv, (v) => `${v.toFixed(0)}%`);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(PAD.l, PAD.t, pw, ph);
+  ctx.clip();
 
   ctx.save();
   if (frame.spot >= minK && frame.spot <= maxK) {
@@ -741,6 +846,7 @@ export function renderCurveChart(
       ctx.fill();
     }
   }
+  ctx.restore(); // end Curve plot clip
 
   ctx.fillStyle = '#64748b';
   ctx.font = '10px ui-monospace, monospace';
@@ -752,14 +858,29 @@ export function renderCurveChart(
   const targetK = hover?.active
     ? minK + Math.max(0, Math.min(1, (hover.normX * w - PAD.l) / Math.max(1, pw))) * spanK
     : frame.spot;
-  let nearest = contracts[0]!;
-  for (const c of contracts) {
+  let nearest = scaleList[0]!;
+  for (const c of scaleList) {
     if (Math.abs(c.strike - targetK) < Math.abs(nearest.strike - targetK)) nearest = c;
   }
+  if (hover?.active) {
+    const hx = toX(nearest.strike);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.35)';
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(hx, PAD.t);
+    ctx.lineTo(hx, PAD.t + ph);
+    ctx.stroke();
+    ctx.restore();
+  }
+  drawBoxSelectOverlay(ctx, boxSelect);
   const f = (v: number | null | undefined) => (v !== null && v !== undefined ? `${(v * 100).toFixed(2)}%` : '--');
   const cAt = contracts.find((c) => c.strike === nearest.strike && c.right === 'CALL');
   const pAt = contracts.find((c) => c.strike === nearest.strike && c.right === 'PUT');
-  return `K=${nearest.strike} · C ${f(cAt?.dealerIv)}/${f(cAt?.paperIv)} · P ${f(pAt?.dealerIv)}/${f(pAt?.paperIv)}`;
+  return {
+    readout: `K=${nearest.strike} · C ${f(cAt?.dealerIv)}/${f(cAt?.paperIv)} · P ${f(pAt?.dealerIv)}/${f(pAt?.paperIv)}`,
+    bounds: { w, h, pw, ph, xMin: minK, xMax: maxK, yMin: minIv, yMax: maxIv },
+  };
 }
 
 export interface TermDotPosition {
@@ -776,16 +897,18 @@ export function renderTermChart(
   ctrl: ChartCtrlFlags,
   pins: TermPin[],
   hover?: ChartHoverState,
-): { readout: string; dots: TermDotPosition[] } {
+  zoom?: ChartZoomState,
+  boxSelect?: BoxSelectOverlay | null,
+): { readout: string; dots: TermDotPosition[]; bounds: RenderedBounds | null } {
   const geom = setupCanvas(canvas);
-  if (!geom) return { readout: '--', dots: [] };
+  if (!geom) return { readout: '--', dots: [], bounds: null };
   const { ctx, w, h, pw, ph } = geom;
   const nodes = frame?.termNodes ?? [];
   if (nodes.length === 0) {
     ctx.fillStyle = '#64748b';
     ctx.font = '11px ui-monospace, sans-serif';
     ctx.fillText('正在加载 Term 期限结构...', PAD.l + 12, PAD.t + 26);
-    return { readout: '--', dots: [] };
+    return { readout: '--', dots: [], bounds: null };
   }
   drawInlineLegend(ctx, [
     { label: '.30Δ Put', color: '#fb923c' },
@@ -800,10 +923,16 @@ export function renderTermChart(
       if (v !== null) vals.push(v * 100);
     }
   }
-  const minIv = Math.max(0, (vals.length ? Math.min(...vals) : 8) - 1.5);
-  const maxIv = Math.min(200, (vals.length ? Math.max(...vals) : 30) + 1.5);
+  const xMin = zoom?.xRange ? zoom.xRange.min : -0.5;
+  const xMax = zoom?.xRange ? zoom.xRange.max : Math.max(0.5, nodes.length - 0.5);
+  const minIv = zoom?.yRange ? zoom.yRange.min : Math.max(0, (vals.length ? Math.min(...vals) : 8) - 1.5);
+  const maxIv = zoom?.yRange ? zoom.yRange.max : Math.min(200, (vals.length ? Math.max(...vals) : 30) + 1.5);
   const toY = drawYAxisGrid(ctx, pw, ph, minIv, maxIv, (v) => `${v.toFixed(1)}%`);
-  const toX = (i: number) => PAD.l + (nodes.length === 1 ? pw * 0.5 : ((i + 0.5) / nodes.length) * pw);
+  const toX = (i: number) => PAD.l + ((i - xMin) / Math.max(0.2, xMax - xMin)) * pw;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(PAD.l, PAD.t, pw, ph);
+  ctx.clip();
 
   if (ctrl.termBracket) {
     const brackets: Array<{ key: FdvKey; color: string }> = [
@@ -845,10 +974,6 @@ export function renderTermChart(
       ctx.arc(x, y, k === 'ATM' ? 4 : 2.8, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = '#64748b';
-    ctx.font = '10px ui-monospace, monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(`${n.expiry.slice(5)} (${n.dteDays}d)`, x, h - 6);
   });
 
   for (const pin of pins) {
@@ -863,7 +988,19 @@ export function renderTermChart(
     ctx.stroke();
     ctx.restore();
   }
+  ctx.restore(); // end Term plot clip
 
+  ctx.fillStyle = '#64748b';
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.textAlign = 'center';
+  nodes.forEach((n, i) => {
+    const x = toX(i);
+    if (x >= PAD.l && x <= PAD.l + pw) {
+      ctx.fillText(`${n.expiry.slice(5)} (${n.dteDays}d)`, x, h - 6);
+    }
+  });
+
+  drawBoxSelectOverlay(ctx, boxSelect);
   let active = nodes[0]!;
   if (hover?.active) {
     const hx = hover.normX * w;
@@ -874,5 +1011,9 @@ export function renderTermChart(
     });
   }
   const f = (v: number | null) => (v !== null ? `${(v * 100).toFixed(2)}%` : '--');
-  return { readout: `${active.expiry} (${active.dteDays}d) · P30 ${f(active.deltas.P30)} · ATM ${f(active.deltas.ATM)} · C30 ${f(active.deltas.C30)}`, dots };
+  return {
+    readout: `${active.expiry} (${active.dteDays}d) · P30 ${f(active.deltas.P30)} · ATM ${f(active.deltas.ATM)} · C30 ${f(active.deltas.C30)}`,
+    dots,
+    bounds: { w, h, pw, ph, xMin, xMax, yMin: minIv, yMax: maxIv },
+  };
 }

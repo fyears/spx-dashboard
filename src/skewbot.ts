@@ -16,6 +16,7 @@ import type {
   SkewbotSpxSnapshotResponse,
 } from '../shared/types.ts';
 import {
+  CHART_PAD,
   renderCurveChart,
   renderFdvChart,
   renderFlexChart,
@@ -23,8 +24,12 @@ import {
   renderShearChart,
   renderTermChart,
   renderTiltChart,
+  type AxisRange,
+  type BoxSelectOverlay,
   type ChartCtrlFlags,
   type ChartHoverState,
+  type ChartZoomState,
+  type RenderedBounds,
   type TermDotPosition,
   type TermPin,
 } from './skewbotCharts.ts';
@@ -148,7 +153,13 @@ const canvases = {
   term: $<HTMLCanvasElement>('canvas-term'),
 };
 
+const TIME_VIEWS = new Set(['tilt', 'fdv', 'flex', 'shear', 'liquidity']);
 const hovers: Record<string, ChartHoverState> = {};
+const zooms: Record<string, ChartZoomState> = {};
+const boundsMap: Record<string, RenderedBounds | null> = {};
+const boxSelects: Record<string, BoxSelectOverlay | null> = {};
+let sharedTimeRange: AxisRange | null = null;
+let sharedHoverMs: number | null = null;
 let expirations: SkewbotExpirationInfo[] = [];
 let historyDates: SkewbotHistoryDateInfo[] = [];
 let reviewDate: string | null = null; // null = Live today
@@ -355,22 +366,42 @@ function renderAll(): void {
     scrubberCursor = Math.max(0, pts.length - 1);
   }
   const regime = latestFrame?.surfaceRegime ?? 'NEUTRAL';
-  const opts = (view: string) => ({ regime, scrubberIdx: scrubberCursor, hover: hovers[view] });
-  renderTiltChart(canvases.tilt, pts, ctrl, opts('tilt'));
-  renderFlexChart(canvases.flex, pts, ctrl, opts('flex'));
-  renderShearChart(canvases.shear, pts, ctrl, opts('shear'));
-  renderFdvChart(canvases.fdv, pts, ctrl, opts('fdv'));
-  renderLiquidityChart(canvases.liquidity, pts, ctrl, opts('liquidity'));
-  const curveReadout = renderCurveChart(
+  const opts = (view: string) => ({
+    regime,
+    scrubberIdx: scrubberCursor,
+    timeRange: sharedTimeRange,
+    zoom: zooms[view],
+    boxSelect: boxSelects[view],
+    sharedHoverMs,
+    hover: hovers[view],
+  });
+  boundsMap.tilt = renderTiltChart(canvases.tilt, pts, ctrl, opts('tilt'));
+  boundsMap.flex = renderFlexChart(canvases.flex, pts, ctrl, opts('flex'));
+  boundsMap.shear = renderShearChart(canvases.shear, pts, ctrl, opts('shear'));
+  boundsMap.fdv = renderFdvChart(canvases.fdv, pts, ctrl, opts('fdv'));
+  boundsMap.liquidity = renderLiquidityChart(canvases.liquidity, pts, ctrl, opts('liquidity'));
+  const curveRes = renderCurveChart(
     canvases.curve,
     latestFrame,
     session.errorStats,
     ctrl,
     hovers.curve,
+    zooms.curve,
+    boxSelects.curve,
   );
+  boundsMap.curve = curveRes.bounds;
   const curveTs = latestFrame ? `${etHmsFmt.format(new Date(latestFrame.timestampMs))} ET · ` : '';
-  $<HTMLElement>('sub-curve').textContent = `${curveTs}${curveReadout}`;
-  const termRes = renderTermChart(canvases.term, latestFrame, ctrl, termPins, hovers.term);
+  $<HTMLElement>('sub-curve').textContent = `${curveTs}${curveRes.readout}`;
+  const termRes = renderTermChart(
+    canvases.term,
+    latestFrame,
+    ctrl,
+    termPins,
+    hovers.term,
+    zooms.term,
+    boxSelects.term,
+  );
+  boundsMap.term = termRes.bounds;
   const termMs = lastTermFetchMs || latestFrame?.timestampMs || 0;
   const termTs = termMs > 0 ? `${etHmsFmt.format(new Date(termMs))} ET · ` : '';
   $<HTMLElement>('sub-term').textContent = `${termTs}${termRes.readout}`;
@@ -503,23 +534,154 @@ document.querySelectorAll<HTMLButtonElement>('.sb-expand-btn').forEach((btn) => 
   });
 });
 
+function clamp01(v: number): number { return Math.max(0, Math.min(1, v)); }
+
+function zoomRange(min: number, max: number, factor: number, anchorNorm: number): AxisRange {
+  const a = clamp01(anchorNorm);
+  const span = Math.max(1e-9, max - min);
+  const nextSpan = Math.max(1e-7, span * factor);
+  const anchor = min + span * a;
+  return { min: anchor - nextSpan * a, max: anchor + nextSpan * (1 - a) };
+}
+
+function panRange(min: number, max: number, deltaNorm: number): AxisRange {
+  const shift = (max - min) * deltaNorm;
+  return { min: min - shift, max: max - shift };
+}
+
+function resetViewZoom(view?: string): void {
+  if (!view) {
+    sharedTimeRange = null;
+    for (const k of Object.keys(zooms)) delete zooms[k];
+  } else {
+    if (TIME_VIEWS.has(view)) sharedTimeRange = null;
+    delete zooms[view];
+  }
+  renderAll();
+}
+
+type CanvasKey = keyof typeof canvases;
+type DragMode = 'box' | 'pan' | 'yscale' | 'spotscale' | 'xscale';
+let drag: { view: CanvasKey; mode: DragMode; sx: number; sy: number; b: RenderedBounds } | null = null;
+let lastDragEndAt = 0;
+
+function applyAxisDrag(d: NonNullable<typeof drag>, lx: number, ly: number): void {
+  const z = (zooms[d.view] ??= {});
+  if (d.mode === 'yscale') {
+    z.yRange = zoomRange(d.b.yMin, d.b.yMax, Math.exp((ly - d.sy) * 0.008), 0.5);
+  } else if (d.mode === 'spotscale' && d.b.spotMin != null && d.b.spotMax != null) {
+    z.spotRange = zoomRange(d.b.spotMin, d.b.spotMax, Math.exp((ly - d.sy) * 0.008), 0.5);
+  } else if (d.mode === 'xscale') {
+    const xr = zoomRange(d.b.xMin, d.b.xMax, Math.exp((d.sx - lx) * 0.006), 0.5);
+    if (TIME_VIEWS.has(d.view)) sharedTimeRange = xr; else z.xRange = xr;
+  } else if (d.mode === 'pan') {
+    const dx = (lx - d.sx) / Math.max(1, d.b.pw);
+    const dy = (d.sy - ly) / Math.max(1, d.b.ph);
+    const xr = panRange(d.b.xMin, d.b.xMax, dx);
+    if (TIME_VIEWS.has(d.view)) sharedTimeRange = xr; else z.xRange = xr;
+    z.yRange = panRange(d.b.yMin, d.b.yMax, dy);
+    if (d.b.spotMin != null && d.b.spotMax != null) z.spotRange = panRange(d.b.spotMin, d.b.spotMax, dy);
+  }
+}
+
 for (const [view, canvas] of Object.entries(canvases)) {
+  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  canvas.addEventListener('dblclick', () => resetViewZoom(view));
   canvas.addEventListener('mousemove', (ev) => {
     const r = canvas.getBoundingClientRect();
-    hovers[view] = {
-      normX: (ev.clientX - r.left) / Math.max(1, r.width),
-      normY: (ev.clientY - r.top) / Math.max(1, r.height),
-      active: true,
-    };
+    const lx = ev.clientX - r.left, ly = ev.clientY - r.top;
+    hovers[view] = { normX: lx / Math.max(1, r.width), normY: ly / Math.max(1, r.height), active: true };
+    const b = boundsMap[view];
+    if (TIME_VIEWS.has(view) && b) sharedHoverMs = b.xMin + clamp01((lx - CHART_PAD.l) / Math.max(1, b.pw)) * (b.xMax - b.xMin);
     renderAll();
   });
   canvas.addEventListener('mouseleave', () => {
     hovers[view] = { normX: 0, normY: 0, active: false };
+    if (TIME_VIEWS.has(view)) sharedHoverMs = null;
     renderAll();
   });
+  canvas.addEventListener('mousedown', (ev) => {
+    const b = boundsMap[view];
+    if (!b) return;
+    const r = canvas.getBoundingClientRect();
+    const lx = ev.clientX - r.left, ly = ev.clientY - r.top;
+    let mode: DragMode = 'box';
+    if (ev.button === 1 || ev.button === 2 || ev.altKey) mode = 'pan';
+    else if (ev.button !== 0) return;
+    else if (lx < CHART_PAD.l) mode = 'yscale';
+    else if (lx > b.w - CHART_PAD.r) mode = 'spotscale';
+    else if (ly > b.h - CHART_PAD.b) mode = 'xscale';
+    drag = { view: view as CanvasKey, mode, sx: lx, sy: ly, b };
+    if (mode === 'box') boxSelects[view] = { x0: lx, y0: ly, x1: lx, y1: ly };
+  });
+  canvas.addEventListener('wheel', (ev) => {
+    const b = boundsMap[view];
+    if (!b) return;
+    ev.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    const lx = ev.clientX - r.left;
+    const ly = ev.clientY - r.top;
+    const factor = ev.deltaY > 0 ? 1.15 : 1 / 1.15;
+    const z = (zooms[view] ??= {});
+    const plotNx = (lx - CHART_PAD.l) / Math.max(1, b.pw);
+    const plotNy = 1 - (ly - CHART_PAD.t) / Math.max(1, b.ph);
+    if (lx < CHART_PAD.l || ev.ctrlKey) {
+      z.yRange = zoomRange(b.yMin, b.yMax, factor, plotNy);
+    } else if (lx > b.w - CHART_PAD.r || ev.shiftKey) {
+      if (b.spotMin != null && b.spotMax != null) {
+        z.spotRange = zoomRange(b.spotMin, b.spotMax, factor, plotNy);
+      }
+    } else if (TIME_VIEWS.has(view)) {
+      sharedTimeRange = zoomRange(b.xMin, b.xMax, factor, plotNx);
+    } else {
+      z.xRange = zoomRange(b.xMin, b.xMax, factor, plotNx);
+    }
+    renderAll();
+  }, { passive: false });
 }
 
+window.addEventListener('mousemove', (ev) => {
+  if (!drag) return;
+  const r = canvases[drag.view].getBoundingClientRect();
+  const lx = ev.clientX - r.left, ly = ev.clientY - r.top;
+  if (drag.mode === 'box') {
+    boxSelects[drag.view] = { x0: drag.sx, y0: drag.sy, x1: lx, y1: ly };
+  } else {
+    applyAxisDrag(drag, lx, ly);
+  }
+  renderAll();
+});
+
+window.addEventListener('mouseup', (ev) => {
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  boxSelects[d.view] = null;
+  const r = canvases[d.view].getBoundingClientRect();
+  const lx = ev.clientX - r.left, ly = ev.clientY - r.top;
+  if (Math.hypot(lx - d.sx, ly - d.sy) >= 6) lastDragEndAt = Date.now();
+  if (d.mode === 'box' && Math.abs(lx - d.sx) >= 8 && Math.abs(ly - d.sy) >= 8) {
+    const nx0 = clamp01((Math.min(d.sx, lx) - CHART_PAD.l) / Math.max(1, d.b.pw));
+    const nx1 = clamp01((Math.max(d.sx, lx) - CHART_PAD.l) / Math.max(1, d.b.pw));
+    const ny0 = clamp01(1 - (Math.max(d.sy, ly) - CHART_PAD.t) / Math.max(1, d.b.ph));
+    const ny1 = clamp01(1 - (Math.min(d.sy, ly) - CHART_PAD.t) / Math.max(1, d.b.ph));
+    const z = (zooms[d.view] ??= {});
+    if (nx1 - nx0 > 0.01) {
+      const xr = { min: d.b.xMin + nx0 * (d.b.xMax - d.b.xMin), max: d.b.xMin + nx1 * (d.b.xMax - d.b.xMin) };
+      if (TIME_VIEWS.has(d.view)) sharedTimeRange = xr; else z.xRange = xr;
+    }
+    if (ny1 - ny0 > 0.01) {
+      z.yRange = { min: d.b.yMin + ny0 * (d.b.yMax - d.b.yMin), max: d.b.yMin + ny1 * (d.b.yMax - d.b.yMin) };
+      if (d.b.spotMin != null && d.b.spotMax != null) {
+        z.spotRange = { min: d.b.spotMin + ny0 * (d.b.spotMax - d.b.spotMin), max: d.b.spotMin + ny1 * (d.b.spotMax - d.b.spotMin) };
+      }
+    }
+  }
+  renderAll();
+});
+
 canvases.term.addEventListener('click', (ev) => {
+  if (Date.now() - lastDragEndAt < 180) return;
   const r = canvases.term.getBoundingClientRect();
   const x = ev.clientX - r.left, y = ev.clientY - r.top;
   let best: TermDotPosition | null = null, bestDist = 14;
@@ -600,9 +762,13 @@ dateSelect.addEventListener('change', () => {
 });
 
 $<HTMLButtonElement>('term-clear-pins-btn').addEventListener('click', () => { termPins = []; renderAll(); });
+$<HTMLButtonElement>('sb-reset-view-btn').addEventListener('click', () => resetViewZoom());
+$<HTMLButtonElement>('sb-mobile-menu-btn').addEventListener('click', () => {
+  document.querySelector('.sb-header')?.classList.toggle('mob-open');
+});
 frontSelect.addEventListener('change', () => { cachedTermChains = {}; void pollSnapshot(true); });
 pollSelect.addEventListener('change', restartTimer);
-timespanSelect.addEventListener('change', renderAll);
+timespanSelect.addEventListener('change', () => { sharedTimeRange = null; renderAll(); });
 refreshBtn.addEventListener('click', () => void pollSnapshot(true));
 clearBtn.addEventListener('click', () => {
   session = createEmptySessionState(getEtToday(), frontSelect.value || '');
