@@ -5,10 +5,12 @@ import type {
   AtmStraddlePoint,
   CandleBar,
   DailyMapping,
+  SkewbotHistoryDateInfo,
   StorageInstrument,
   StorageStatsResponse,
   StorageSymbolStat,
   StoredKeyLevel,
+  StoredSkewbotPoint,
   StraddleTicker,
 } from '../../shared/types.ts';
 import {
@@ -118,6 +120,19 @@ export class SqliteMarketStore implements MarketStore {
 
       CREATE INDEX IF NOT EXISTS idx_atm_straddle_lookup
         ON atm_straddle_1m(ticker, session_date, time_sec);
+
+      CREATE TABLE IF NOT EXISTS skewbot_points (
+        session_date TEXT NOT NULL,
+        front_expiry TEXT NOT NULL,
+        time_sec INTEGER NOT NULL,
+        spot REAL NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_date, front_expiry, time_sec)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_skewbot_points_date
+        ON skewbot_points(session_date, time_sec);
     `);
 
     const seedStmt = this.db.prepare(`
@@ -807,6 +822,93 @@ export class SqliteMarketStore implements MarketStore {
       callIv: r.call_iv !== null ? Number(r.call_iv) : null,
       putIv: r.put_iv !== null ? Number(r.put_iv) : null,
       source: r.source,
+    }));
+  }
+
+  async upsertSkewbotPoints(points: readonly StoredSkewbotPoint[]): Promise<number> {
+    if (points.length === 0) return 0;
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      INSERT INTO skewbot_points (session_date, front_expiry, time_sec, spot, payload_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_date, front_expiry, time_sec) DO UPDATE SET
+        spot = excluded.spot,
+        payload_json = excluded.payload_json,
+        updated_at = excluded.updated_at
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const p of points) {
+        stmt.run(p.sessionDate, p.frontExpiry, Math.floor(p.timeSec), p.spot, p.payloadJson, now);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return points.length;
+  }
+
+  async getSkewbotSession(
+    sessionDate: string,
+    frontExpiry?: string,
+  ): Promise<{ frontExpiry: string; points: StoredSkewbotPoint[] }> {
+    let targetFront = frontExpiry?.trim() ?? '';
+    if (!targetFront) {
+      const latest = this.db
+        .prepare(
+          `SELECT front_expiry FROM skewbot_points WHERE session_date = ? ORDER BY time_sec DESC LIMIT 1`,
+        )
+        .get(sessionDate) as { front_expiry?: string } | undefined;
+      targetFront = latest?.front_expiry ?? '';
+    }
+    if (!targetFront) return { frontExpiry: '', points: [] };
+    const rows = this.db
+      .prepare(
+        `SELECT session_date, front_expiry, time_sec, spot, payload_json
+         FROM skewbot_points
+         WHERE session_date = ? AND front_expiry = ?
+         ORDER BY time_sec ASC`,
+      )
+      .all(sessionDate, targetFront) as Array<{
+      session_date: string;
+      front_expiry: string;
+      time_sec: number;
+      spot: number;
+      payload_json: string;
+    }>;
+    return {
+      frontExpiry: targetFront,
+      points: rows.map((r) => ({
+        sessionDate: r.session_date,
+        frontExpiry: r.front_expiry,
+        timeSec: Number(r.time_sec),
+        spot: Number(r.spot),
+        payloadJson: r.payload_json,
+      })),
+    };
+  }
+
+  async listSkewbotDates(limit = 30): Promise<SkewbotHistoryDateInfo[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT session_date, MAX(front_expiry) AS front_expiry, COUNT(*) AS point_count, MAX(time_sec) AS last_time_sec
+         FROM skewbot_points
+         GROUP BY session_date
+         ORDER BY session_date DESC
+         LIMIT ?`,
+      )
+      .all(Math.max(1, Math.min(90, limit))) as Array<{
+      session_date: string;
+      front_expiry: string;
+      point_count: number;
+      last_time_sec: number;
+    }>;
+    return rows.map((r) => ({
+      sessionDate: r.session_date,
+      frontExpiry: r.front_expiry,
+      pointCount: Number(r.point_count),
+      lastTimeSec: Number(r.last_time_sec),
     }));
   }
 }

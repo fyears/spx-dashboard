@@ -12,7 +12,9 @@ import type {
   SaveLevelsRequest,
   SkewbotExpirationInfo,
   SkewbotOptionContract,
+  SkewbotSavePointsRequest,
   StockSymbol,
+  StoredSkewbotPoint,
   StraddleFillRequest,
   StraddleTicker,
   VisitAction,
@@ -1049,6 +1051,77 @@ async function routeApiRequest(
           error: err instanceof Error ? err.message : String(err),
         },
         502,
+      );
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/skewbot/spx/history') {
+    const reqDate = url.searchParams.get('date')?.trim() ?? '';
+    const sessionDate = /^\d{4}-\d{2}-\d{2}$/.test(reqDate) ? reqDate : formatEtDate(Date.now());
+    const front = url.searchParams.get('front')?.trim() || undefined;
+    try {
+      const [session, dates] = await Promise.all([
+        engine.store.getSkewbotSession(sessionDate, front),
+        engine.store.listSkewbotDates(30),
+      ]);
+      return jsonResponse({
+        ok: true,
+        sessionDate,
+        frontExpiry: session.frontExpiry,
+        points: session.points,
+        dates,
+      });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, sessionDate, frontExpiry: '', points: [], dates: [], error: err instanceof Error ? err.message : String(err) },
+        500,
+      );
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/skewbot/spx/points') {
+    const body = (await request.json().catch(() => null)) as Partial<SkewbotSavePointsRequest> | null;
+    const validDate = /^\d{4}-\d{2}-\d{2}$/;
+    if (
+      !body ||
+      typeof body.sessionDate !== 'string' ||
+      !validDate.test(body.sessionDate) ||
+      typeof body.frontExpiry !== 'string' ||
+      !validDate.test(body.frontExpiry) ||
+      !Array.isArray(body.points)
+    ) {
+      return jsonResponse({ ok: false, error: 'Invalid skewbot points payload' }, 400);
+    }
+    const clean: StoredSkewbotPoint[] = [];
+    for (const p of body.points.slice(0, 300)) {
+      if (
+        p &&
+        typeof p.timeSec === 'number' &&
+        Number.isFinite(p.timeSec) &&
+        p.timeSec > 0 &&
+        typeof p.spot === 'number' &&
+        Number.isFinite(p.spot) &&
+        p.spot > 0 &&
+        typeof p.payloadJson === 'string' &&
+        p.payloadJson.length > 2 &&
+        p.payloadJson.length <= 16_384
+      ) {
+        clean.push({
+          sessionDate: body.sessionDate,
+          frontExpiry: body.frontExpiry,
+          timeSec: Math.floor(p.timeSec),
+          spot: p.spot,
+          payloadJson: p.payloadJson,
+        });
+      }
+    }
+    try {
+      const written = await engine.store.upsertSkewbotPoints(clean);
+      return jsonResponse({ ok: true, written });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        500,
       );
     }
   }

@@ -2,9 +2,11 @@ import type {
   AtmStraddlePoint,
   CandleBar,
   DailyMapping,
+  SkewbotHistoryDateInfo,
   StorageInstrument,
   StorageStatsResponse,
   StoredKeyLevel,
+  StoredSkewbotPoint,
   StraddleTicker,
 } from '../../shared/types.ts';
 
@@ -182,4 +184,11 @@ export interface MarketStore {
     fromSec: number,
     toSec: number,
   ): Promise<AtmStraddlePoint[]>;
+
+  upsertSkewbotPoints(points: readonly StoredSkewbotPoint[]): Promise<number>;
+  getSkewbotSession(
+    sessionDate: string,
+    frontExpiry?: string,
+  ): Promise<{ frontExpiry: string; points: StoredSkewbotPoint[] }>;
+  listSkewbotDates(limit?: number): Promise<SkewbotHistoryDateInfo[]>;
 }

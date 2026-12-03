@@ -2,10 +2,12 @@ import type {
   AtmStraddlePoint,
   CandleBar,
   DailyMapping,
+  SkewbotHistoryDateInfo,
   StorageInstrument,
   StorageStatsResponse,
   StorageSymbolStat,
   StoredKeyLevel,
+  StoredSkewbotPoint,
   StraddleTicker,
 } from '../../shared/types.ts';
 import { DEFAULT_INSTRUMENTS, computeTradeDate } from './types.ts';
@@ -186,6 +188,16 @@ class BaseD1MarketStore implements MarketStore {
         PRIMARY KEY (ticker, time_sec)
       )`,
       `CREATE INDEX IF NOT EXISTS idx_atm_straddle_lookup ON atm_straddle_1m(ticker, session_date, time_sec)`,
+      `CREATE TABLE IF NOT EXISTS skewbot_points (
+        session_date TEXT NOT NULL,
+        front_expiry TEXT NOT NULL,
+        time_sec INTEGER NOT NULL,
+        spot REAL NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_date, front_expiry, time_sec)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_skewbot_points_date ON skewbot_points(session_date, time_sec)`,
     ];
     for (const sql of ddlStatements) {
       await this.exec.run(sql);
@@ -862,6 +874,89 @@ class BaseD1MarketStore implements MarketStore {
       callIv: r.call_iv !== null ? Number(r.call_iv) : null,
       putIv: r.put_iv !== null ? Number(r.put_iv) : null,
       source: r.source,
+    }));
+  }
+
+  async upsertSkewbotPoints(points: readonly StoredSkewbotPoint[]): Promise<number> {
+    if (points.length === 0) return 0;
+    const now = Date.now();
+    const rowsPerStmt = 15; // 15 * 6 params = 90 < 100 D1 bound
+    const stmts: Array<{ sql: string; params: unknown[] }> = [];
+    for (let i = 0; i < points.length; i += rowsPerStmt) {
+      const slice = points.slice(i, i + rowsPerStmt);
+      const placeholders = slice.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+      const params: unknown[] = [];
+      for (const p of slice) {
+        params.push(p.sessionDate, p.frontExpiry, Math.floor(p.timeSec), p.spot, p.payloadJson, now);
+      }
+      stmts.push({
+        sql: `INSERT OR REPLACE INTO skewbot_points
+                (session_date, front_expiry, time_sec, spot, payload_json, updated_at)
+              VALUES ${placeholders}`,
+        params,
+      });
+    }
+    if (stmts.length > 0) await this.exec.batch(stmts);
+    return points.length;
+  }
+
+  async getSkewbotSession(
+    sessionDate: string,
+    frontExpiry?: string,
+  ): Promise<{ frontExpiry: string; points: StoredSkewbotPoint[] }> {
+    let targetFront = frontExpiry?.trim() ?? '';
+    if (!targetFront) {
+      const latest = await this.exec.queryAll<{ front_expiry: string }>(
+        `SELECT front_expiry FROM skewbot_points WHERE session_date = ? ORDER BY time_sec DESC LIMIT 1`,
+        [sessionDate],
+      );
+      targetFront = latest[0]?.front_expiry ?? '';
+    }
+    if (!targetFront) return { frontExpiry: '', points: [] };
+    const rows = await this.exec.queryAll<{
+      session_date: string;
+      front_expiry: string;
+      time_sec: number;
+      spot: number;
+      payload_json: string;
+    }>(
+      `SELECT session_date, front_expiry, time_sec, spot, payload_json
+       FROM skewbot_points
+       WHERE session_date = ? AND front_expiry = ?
+       ORDER BY time_sec ASC`,
+      [sessionDate, targetFront],
+    );
+    return {
+      frontExpiry: targetFront,
+      points: rows.map((r) => ({
+        sessionDate: r.session_date,
+        frontExpiry: r.front_expiry,
+        timeSec: Number(r.time_sec),
+        spot: Number(r.spot),
+        payloadJson: r.payload_json,
+      })),
+    };
+  }
+
+  async listSkewbotDates(limit = 30): Promise<SkewbotHistoryDateInfo[]> {
+    const rows = await this.exec.queryAll<{
+      session_date: string;
+      front_expiry: string;
+      point_count: number;
+      last_time_sec: number;
+    }>(
+      `SELECT session_date, MAX(front_expiry) AS front_expiry, COUNT(*) AS point_count, MAX(time_sec) AS last_time_sec
+       FROM skewbot_points
+       GROUP BY session_date
+       ORDER BY session_date DESC
+       LIMIT ?`,
+      [Math.max(1, Math.min(90, limit))],
+    );
+    return rows.map((r) => ({
+      sessionDate: r.session_date,
+      frontExpiry: r.front_expiry,
+      pointCount: Number(r.point_count),
+      lastTimeSec: Number(r.last_time_sec),
     }));
   }
 }

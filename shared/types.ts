@@ -712,5 +712,40 @@ export interface SkewbotSpxSnapshotResponse {
   error?: string;
 }
 
+export interface StoredSkewbotPoint {
+  sessionDate: string;
+  frontExpiry: string;
+  timeSec: number;
+  spot: number;
+  payloadJson: string;
+}
+
+export interface SkewbotHistoryDateInfo {
+  sessionDate: string;
+  frontExpiry: string;
+  pointCount: number;
+  lastTimeSec: number;
+}
+
+export interface SkewbotHistoryResponse {
+  ok: boolean;
+  sessionDate: string;
+  frontExpiry: string;
+  points: StoredSkewbotPoint[];
+  dates: SkewbotHistoryDateInfo[];
+  error?: string;
+}
+
+export interface SkewbotSavePointsRequest {
+  sessionDate: string;
+  frontExpiry: string;
+  points: Array<{
+    timeSec: number;
+    spot: number;
+    payloadJson: string;
+  }>;
+}
+
+
 
 

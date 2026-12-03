@@ -83,3 +83,17 @@ CREATE TABLE IF NOT EXISTS atm_straddle_1m (
 
 CREATE INDEX IF NOT EXISTS idx_atm_straddle_lookup
   ON atm_straddle_1m(ticker, session_date, time_sec);
+
+-- Persisted SPX Skewbot series snapshots (pure Futu derived metrics)
+CREATE TABLE IF NOT EXISTS skewbot_points (
+  session_date TEXT NOT NULL,
+  front_expiry TEXT NOT NULL,
+  time_sec INTEGER NOT NULL,
+  spot REAL NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_date, front_expiry, time_sec)
+);
+
+CREATE INDEX IF NOT EXISTS idx_skewbot_points_date
+  ON skewbot_points(session_date, time_sec);

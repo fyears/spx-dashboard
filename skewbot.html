@@ -4,164 +4,213 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="robots" content="noindex, nofollow" />
-    <title>SPX Skewbot · Pure Futu Volatility Surface</title>
+    <title>SPX · 0DTE SKEW Terminal (Pure Futu)</title>
     <link rel="stylesheet" href="/src/skewbot.css" />
   </head>
   <body>
     <div class="sb-app">
-      <header class="sb-topbar">
-        <div class="sb-topbar-left">
-          <a href="/" class="sb-back-btn">← 返回主看板</a>
-          <div class="sb-brand">
-            <span class="sb-dot" id="sb-conn-dot"></span>
-            <strong>SPX SKEWBOT</strong>
-            <span class="sb-badge-futu">PURE FUTU · 0 QUOTA</span>
+      <header class="sb-header">
+        <div class="sb-header-row1">
+          <div class="sb-header-left">
+            <a href="/" class="sb-back-btn">← 主看板</a>
+            <div class="sb-brand">
+              <span class="sb-dot" id="sb-conn-dot"></span>
+              <strong>SPX · 0DTE SKEW</strong>
+              <span class="sb-pill sb-pill-cyan">PURE FUTU · 0 QUOTA</span>
+              <span class="sb-pill sb-pill-db" id="sb-db-badge">DB 0 pts</span>
+            </div>
+            <div class="sb-kpi-strip">
+              <span class="sb-kpi">SPX <strong id="kpi-spot">--</strong> <em id="kpi-chg">--</em></span>
+              <span class="sb-kpi">ATM IV <strong id="kpi-straddle">--</strong></span>
+              <span class="sb-kpi">Tilt C/P <strong id="kpi-tilt">--</strong></span>
+              <span class="sb-kpi">Flex <strong id="kpi-flex">--</strong></span>
+              <span class="sb-kpi">Shear <strong id="kpi-shear">--</strong></span>
+              <span class="sb-kpi">GEX <strong id="kpi-gex">--</strong></span>
+            </div>
           </div>
-          <div class="sb-kpi-strip">
-            <span class="sb-kpi">SPX <strong id="kpi-spot">--</strong> <em id="kpi-chg">--</em></span>
-            <span class="sb-kpi">ATM Straddle IV <strong id="kpi-straddle">--</strong></span>
-            <span class="sb-kpi">Front Net GEX <strong id="kpi-gex">--</strong></span>
-            <span class="sb-kpi">Term <strong id="kpi-term">--</strong></span>
-            <span class="sb-kpi">Regime <strong id="kpi-regime">--</strong></span>
+          <div class="sb-header-right">
+            <label class="sb-field">日期
+              <select id="session-date-select" class="sb-select"></select>
+            </label>
+            <label class="sb-field">Front
+              <select id="front-expiry-select" class="sb-select"></select>
+            </label>
+            <label class="sb-field">轮询
+              <select id="poll-interval-select" class="sb-select">
+                <option value="3000">3s</option>
+                <option value="5000" selected>5s</option>
+                <option value="10000">10s</option>
+                <option value="30000">30s</option>
+                <option value="0">暂停</option>
+              </select>
+            </label>
+            <label class="sb-field">窗口
+              <select id="timespan-select" class="sb-select">
+                <option value="900000">15m</option>
+                <option value="1800000">30m</option>
+                <option value="3600000">1h</option>
+                <option value="7200000">2h</option>
+                <option value="0" selected>Full</option>
+              </select>
+            </label>
+            <button type="button" id="sb-refresh-btn" class="sb-btn sb-btn-primary">↻ 刷新</button>
+            <button type="button" id="sb-clear-btn" class="sb-btn">清本地</button>
           </div>
         </div>
-        <div class="sb-topbar-right">
-          <label class="sb-field">Front
-            <select id="front-expiry-select" class="sb-select"></select>
-          </label>
-          <label class="sb-field">轮询
-            <select id="poll-interval-select" class="sb-select">
-              <option value="3000">3s</option>
-              <option value="5000" selected>5s</option>
-              <option value="10000">10s</option>
-              <option value="30000">30s</option>
-              <option value="0">暂停</option>
-            </select>
-          </label>
-          <label class="sb-field">窗口
-            <select id="timespan-select" class="sb-select">
-              <option value="900000">15m</option>
-              <option value="1800000">30m</option>
-              <option value="3600000">1h</option>
-              <option value="7200000">2h</option>
-              <option value="0" selected>Full Day</option>
-            </select>
-          </label>
-          <button type="button" id="sb-refresh-btn" class="sb-btn sb-btn-primary">↻ 刷新</button>
-          <button type="button" id="sb-clear-btn" class="sb-btn">清空今日缓存</button>
+        <div class="sb-header-row2" id="sb-status-bar">
+          <span class="sb-regime-pill" id="kpi-regime-pill">REGIME: --</span>
+          <span class="sb-subinfo" id="kpi-term-pill">Term: --</span>
+          <span class="sb-subinfo" id="kpi-liq-pill">Liq(压力): --</span>
+          <span class="sb-subinfo" id="sb-mode-note">实时录制中 · 自动落库至 SQLite/D1</span>
         </div>
       </header>
-
       <div id="sb-auth-banner" class="sb-banner hidden">
-        <span id="sb-auth-msg">尚未检测到富途 OAuth 授权，请先前往主看板点击「连接 WS」完成授权后刷新本页。</span>
+        <span id="sb-auth-msg">尚未检测到富途 OAuth 授权，请先前往主看板完成授权后刷新本页。</span>
         <a href="/" class="sb-btn sb-btn-primary">去主看板授权</a>
       </div>
+      <div class="sb-workspace">
+        <div class="sb-main-col">
+          <div class="sb-grid" id="sb-grid">
+            <section class="sb-card" data-view="tilt">
+              <div class="sb-card-head">
+                <div class="sb-card-title"><strong>SPX · 买/卖波动率斜率 (0d Tilt)</strong><span id="sub-tilt">--</span></div>
+                <div class="sb-card-ctrls">
+                  <button type="button" class="sb-seg active" data-mode="tilt:both">Both</button>
+                  <button type="button" class="sb-seg" data-mode="tilt:quote">Quote</button>
+                  <button type="button" class="sb-seg" data-mode="tilt:txn">Txn</button>
+                  <button type="button" class="sb-tog" data-ctrl="tilt-richness">rich</button>
+                  <button type="button" class="sb-tog" data-ctrl="tilt-flip">flipP</button>
+                  <button type="button" class="sb-tog active" data-ctrl="tilt-spot">spot</button>
+                  <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="sb-canvas-wrap"><canvas id="canvas-tilt"></canvas></div>
+            </section>
 
-      <main class="sb-grid" id="sb-grid">
-        <section class="sb-card" data-view="tilt">
-          <div class="sb-card-head">
-            <div class="sb-card-title"><strong>1. Tilt</strong><span>Curve Steepness (Quote vs Txn)</span></div>
-            <div class="sb-card-ctrls">
-              <button type="button" class="sb-tog active" data-ctrl="tilt-quote">quote C/P</button>
-              <button type="button" class="sb-tog active" data-ctrl="tilt-txn">txn C/P</button>
-              <button type="button" class="sb-tog" data-ctrl="tilt-richness">richness</button>
-              <button type="button" class="sb-tog" data-ctrl="tilt-flip">flip puts</button>
-              <button type="button" class="sb-tog active" data-ctrl="tilt-spot">spot</button>
-              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+            <section class="sb-card" data-view="flex">
+              <div class="sb-card-head">
+                <div class="sb-card-title"><strong>SPX · 重定价脉冲与主动流 (0d Flex)</strong><span id="sub-flex">--</span></div>
+                <div class="sb-card-ctrls">
+                  <span class="sb-mini-badge" id="badge-shear">Shear --</span>
+                  <button type="button" class="sb-tog" data-ctrl="flex-full">full</button>
+                  <button type="button" class="sb-seg active" data-mode="flex:both">Both</button>
+                  <button type="button" class="sb-seg" data-mode="flex:quote">Quote</button>
+                  <button type="button" class="sb-seg" data-mode="flex:txn">Txn</button>
+                  <button type="button" class="sb-tog active" data-ctrl="flex-peaks">alarm</button>
+                  <button type="button" class="sb-tog" data-ctrl="flex-gex">GEX</button>
+                  <button type="button" class="sb-tog active" data-ctrl="flex-spot">spot</button>
+                  <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="sb-canvas-wrap"><canvas id="canvas-flex"></canvas></div>
+            </section>
+
+            <section class="sb-card" data-view="shear">
+              <div class="sb-card-head">
+                <div class="sb-card-title"><strong>SPX · 局部曲率错价 (0d Shear)</strong><span id="sub-shear">--</span></div>
+                <div class="sb-card-ctrls">
+                  <button type="button" class="sb-tog" data-ctrl="shear-full">full</button>
+                  <button type="button" class="sb-seg active" data-mode="shear:both">Both</button>
+                  <button type="button" class="sb-seg" data-mode="shear:quote">Quote</button>
+                  <button type="button" class="sb-seg" data-mode="shear:txn">Txn</button>
+                  <button type="button" class="sb-tog active" data-ctrl="shear-peaks">peaks</button>
+                  <button type="button" class="sb-tog" data-ctrl="shear-gex">GEX</button>
+                  <button type="button" class="sb-tog active" data-ctrl="shear-spot">spot</button>
+                  <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="sb-canvas-wrap"><canvas id="canvas-shear"></canvas></div>
+            </section>
+
+            <section class="sb-card" data-view="fdv">
+              <div class="sb-card-head">
+                <div class="sb-card-title"><strong>SPX · 固定 Delta 波动率 (FDV · 30s)</strong><span id="sub-fdv">--</span></div>
+                <div class="sb-card-ctrls">
+                  <button type="button" class="sb-tog" data-ctrl="fdv-norm">ATM norm</button>
+                  <button type="button" class="sb-tog active" data-ctrl="fdv-wings">wings</button>
+                  <button type="button" class="sb-tog active" data-ctrl="fdv-spot">spot</button>
+                  <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="sb-canvas-wrap"><canvas id="canvas-fdv"></canvas></div>
+            </section>
+            <section class="sb-card" data-view="liquidity">
+              <div class="sb-card-head">
+                <div class="sb-card-title"><strong>SPX · 盘口流动性压力 (Liquidity)</strong><span id="sub-liq">--</span></div>
+                <div class="sb-card-ctrls">
+                  <button type="button" class="sb-tog active" data-ctrl="liq-otm">OTM</button>
+                  <button type="button" class="sb-tog active" data-ctrl="liq-itm">ITM</button>
+                  <button type="button" class="sb-tog active" data-ctrl="liq-calls">calls</button>
+                  <button type="button" class="sb-tog active" data-ctrl="liq-puts">puts</button>
+                  <button type="button" class="sb-tog active" data-ctrl="liq-spot">spot</button>
+                  <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="sb-canvas-wrap"><canvas id="canvas-liquidity"></canvas></div>
+            </section>
+
+            <section class="sb-card" data-view="curve">
+              <div class="sb-card-head">
+                <div class="sb-card-title"><strong>SPX · 波动率微笑曲线 (Curve)</strong><span id="sub-curve">--</span></div>
+                <div class="sb-card-ctrls">
+                  <button type="button" class="sb-tog active" data-ctrl="curve-quote">quote</button>
+                  <button type="button" class="sb-tog active" data-ctrl="curve-txn">txn</button>
+                  <button type="button" class="sb-tog active" data-ctrl="curve-arrows">▲▼</button>
+                  <button type="button" class="sb-tog active" data-ctrl="curve-err">err</button>
+                  <button type="button" class="sb-tog active" data-ctrl="curve-otm">OTM</button>
+                  <button type="button" class="sb-tog" data-ctrl="curve-itm">ITM</button>
+                  <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="sb-canvas-wrap"><canvas id="canvas-curve"></canvas></div>
+            </section>
+
+            <section class="sb-card sb-card-wide" data-view="term">
+              <div class="sb-card-head">
+                <div class="sb-card-title"><strong>SPX · 期限结构 (Term · .30Δ / ATM / .70Δ)</strong><span id="sub-term">--</span></div>
+                <div class="sb-card-ctrls">
+                  <button type="button" class="sb-tog active" data-ctrl="term-wings">wings</button>
+                  <button type="button" class="sb-tog active" data-ctrl="term-bracket">bracket</button>
+                  <button type="button" id="term-clear-pins-btn" class="sb-btn-sm">clear pins</button>
+                  <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="sb-canvas-wrap"><canvas id="canvas-term"></canvas></div>
+            </section>
+          </div>
+        </div>
+
+        <aside class="sb-sidebar" id="sb-sidebar">
+          <div class="sb-side-card">
+            <div class="sb-side-head"><strong>实时结构诊断</strong><span id="side-time">--</span></div>
+            <div class="sb-side-regime" id="side-regime-box">--</div>
+            <div class="sb-side-kv">
+              <div><span>Call Tilt</span><strong id="side-call-tilt">--</strong></div>
+              <div><span>Put Tilt</span><strong id="side-put-tilt">--</strong></div>
+              <div><span>Call Rich</span><strong id="side-call-rich">--</strong></div>
+              <div><span>Put Rich</span><strong id="side-put-rich">--</strong></div>
+              <div><span>Quote Flex C/P</span><strong id="side-flex">--</strong></div>
+              <div><span>Front Shear</span><strong id="side-shear">--</strong></div>
+              <div><span>OTM Liq C/P</span><strong id="side-liq">--</strong></div>
+              <div><span>Front Net GEX</span><strong id="side-gex">--</strong></div>
             </div>
           </div>
-          <div class="sb-canvas-wrap"><canvas id="canvas-tilt"></canvas><div class="sb-readout" id="readout-tilt"></div></div>
-        </section>
-
-        <section class="sb-card" data-view="flex">
-          <div class="sb-card-head">
-            <div class="sb-card-title"><strong>2. Flex</strong><span>Smile Curvature (Front DTE · Base 1.0)</span></div>
-            <div class="sb-card-ctrls">
-              <button type="button" class="sb-tog" data-ctrl="flex-full">full</button>
-              <button type="button" class="sb-tog active" data-ctrl="flex-quote">quote C/P</button>
-              <button type="button" class="sb-tog active" data-ctrl="flex-txn">txn C/P</button>
-              <button type="button" class="sb-tog active" data-ctrl="flex-peaks">peaks</button>
-              <button type="button" class="sb-tog" data-ctrl="flex-gex">GEX</button>
-              <button type="button" class="sb-tog active" data-ctrl="flex-spot">spot</button>
-              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
-            </div>
+          <div class="sb-side-card">
+            <div class="sb-side-head"><strong>到期日期限表 (Term)</strong><span id="side-term-state">--</span></div>
+            <div class="sb-term-table" id="side-term-table">等待期限数据...</div>
           </div>
-          <div class="sb-canvas-wrap"><canvas id="canvas-flex"></canvas><div class="sb-readout" id="readout-flex"></div></div>
-        </section>
+        </aside>
+      </div>
 
-        <section class="sb-card" data-view="shear">
-          <div class="sb-card-head">
-            <div class="sb-card-title"><strong>3. Shear</strong><span>Localized Dislocations (Front DTE)</span></div>
-            <div class="sb-card-ctrls">
-              <button type="button" class="sb-tog" data-ctrl="shear-full">full</button>
-              <button type="button" class="sb-tog active" data-ctrl="shear-quote">quote C/P</button>
-              <button type="button" class="sb-tog active" data-ctrl="shear-txn">txn C/P</button>
-              <button type="button" class="sb-tog active" data-ctrl="shear-peaks">peaks</button>
-              <button type="button" class="sb-tog" data-ctrl="shear-gex">GEX</button>
-              <button type="button" class="sb-tog active" data-ctrl="shear-spot">spot</button>
-              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
-            </div>
-          </div>
-          <div class="sb-canvas-wrap"><canvas id="canvas-shear"></canvas><div class="sb-readout" id="readout-shear"></div></div>
-        </section>
-
-        <section class="sb-card" data-view="fdv">
-          <div class="sb-card-head">
-            <div class="sb-card-title"><strong>4. Fixed Delta Vols (FDV)</strong><span>9 Fixed Deltas · 30s Mean</span></div>
-            <div class="sb-card-ctrls">
-              <button type="button" class="sb-tog" data-ctrl="fdv-norm">ATM norm</button>
-              <button type="button" class="sb-tog active" data-ctrl="fdv-wings">wings</button>
-              <button type="button" class="sb-tog active" data-ctrl="fdv-spot">spot</button>
-              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
-            </div>
-          </div>
-          <div class="sb-canvas-wrap"><canvas id="canvas-fdv"></canvas><div class="sb-readout" id="readout-fdv"></div></div>
-        </section>
-
-        <section class="sb-card" data-view="liquidity">
-          <div class="sb-card-head">
-            <div class="sb-card-title"><strong>5. Liquidity</strong><span>Spread / √Size Score (4 Buckets)</span></div>
-            <div class="sb-card-ctrls">
-              <button type="button" class="sb-tog active" data-ctrl="liq-otm">OTM</button>
-              <button type="button" class="sb-tog active" data-ctrl="liq-itm">ITM</button>
-              <button type="button" class="sb-tog active" data-ctrl="liq-calls">calls</button>
-              <button type="button" class="sb-tog active" data-ctrl="liq-puts">puts</button>
-              <button type="button" class="sb-tog active" data-ctrl="liq-spot">spot</button>
-              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
-            </div>
-          </div>
-          <div class="sb-canvas-wrap"><canvas id="canvas-liquidity"></canvas><div class="sb-readout" id="readout-liquidity"></div></div>
-        </section>
-
-        <section class="sb-card" data-view="curve">
-          <div class="sb-card-head">
-            <div class="sb-card-title"><strong>6. Curve</strong><span>Strike vs IV (Dealer · Paper · ▲▼ Spread)</span></div>
-            <div class="sb-card-ctrls">
-              <button type="button" class="sb-tog active" data-ctrl="curve-quote">quote</button>
-              <button type="button" class="sb-tog active" data-ctrl="curve-txn">txn</button>
-              <button type="button" class="sb-tog active" data-ctrl="curve-arrows">▲▼ spread</button>
-              <button type="button" class="sb-tog active" data-ctrl="curve-err">error bars</button>
-              <button type="button" class="sb-tog active" data-ctrl="curve-otm">OTM</button>
-              <button type="button" class="sb-tog" data-ctrl="curve-itm">ITM</button>
-              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
-            </div>
-          </div>
-          <div class="sb-canvas-wrap"><canvas id="canvas-curve"></canvas><div class="sb-readout" id="readout-curve"></div></div>
-        </section>
-
-        <section class="sb-card sb-card-wide" data-view="term">
-          <div class="sb-card-head">
-            <div class="sb-card-title"><strong>7. Term</strong><span>Fixed-Delta IV Across Expiries (.30Δ / ATM / .70Δ Bracket)</span></div>
-            <div class="sb-card-ctrls">
-              <button type="button" class="sb-tog active" data-ctrl="term-wings">wings</button>
-              <button type="button" class="sb-tog active" data-ctrl="term-bracket">bracket</button>
-              <button type="button" id="term-clear-pins-btn" class="sb-btn-sm">clear pins</button>
-              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
-            </div>
-          </div>
-          <div class="sb-canvas-wrap"><canvas id="canvas-term"></canvas><div class="sb-readout" id="readout-term"></div></div>
-        </section>
-      </main>
+      <footer class="sb-scrubber">
+        <button type="button" id="scrub-prev-btn" class="sb-btn-sm">◀</button>
+        <button type="button" id="scrub-play-btn" class="sb-btn-sm sb-btn-primary">▶ Play</button>
+        <button type="button" id="scrub-next-btn" class="sb-btn-sm">▶</button>
+        <span class="sb-scrub-time" id="scrub-time">--:-- ET</span>
+        <input type="range" id="scrub-range" class="sb-scrub-range" min="0" max="0" value="0" />
+        <button type="button" id="scrub-live-btn" class="sb-btn-sm sb-btn-cyan">● Live</button>
+        <span class="sb-scrub-count" id="scrub-count">0 pts</span>
+      </footer>
     </div>
     <script type="module" src="/src/skewbot.ts"></script>
   </body>
