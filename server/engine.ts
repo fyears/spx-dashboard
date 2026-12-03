@@ -39,6 +39,8 @@ import type {
   StraddleFillResponse,
   StraddleLiveResponse,
   StraddleRangeResponse,
+  StraddleRecordLiveRequest,
+  StraddleRecordLiveResponse,
   StraddleTicker,
   SymbolFamily,
   TickEvent,
@@ -316,6 +318,7 @@ export class MarketEngine {
   private readonly familyLastBroadcastAt = new Map<SymbolFamily, number>();
   private wsPersistChain: Promise<void> = Promise.resolve();
   private lastWsMappingPersistAt = 0;
+  private lastLiveStraddleMinuteByTicker = new Map<StraddleTicker, number>();
 
   readonly polling: PollingConfig = {
     activeIntervalMs: 15_000,
@@ -3375,6 +3378,147 @@ export class MarketEngine {
     await this.store.upsertStraddlePoints([point]);
     return { ok: true, ticker, point };
   }
+
+  /**
+   * Batch-records the current minute's 0DTE ATM straddle points during US regular trading hours (RTH)
+   * using `POST /api/v1.0/quote/stock-quote` (0 `history-kline` symbol quota consumed).
+   */
+  async recordLiveStraddleBatch(req?: StraddleRecordLiveRequest): Promise<StraddleRecordLiveResponse> {
+    const nowMs = Date.now();
+    const timeSec = Math.floor(nowMs / 60_000) * 60;
+    const sessionDate = formatEtDate(nowMs);
+
+    const hasSyncedMarketState = this.tracks['US..SPX'].marketState !== 'UNKNOWN';
+    const isCashSession = hasSyncedMarketState
+      ? this.families.spx.marketPhase === 'CASH' || this.families.ndx.marketPhase === 'CASH'
+      : inferUsMarketPhaseFromClock(nowMs) === 'CASH';
+    if (!isCashSession) {
+      return { ok: true, timeSec, written: 0, points: [], skipped: 'non-rth' };
+    }
+
+    const rawTickers =
+      req?.tickers && req.tickers.length > 0 ? req.tickers : CORE_STRADDLE_TICKERS;
+    const targetTickers: StraddleTicker[] = [];
+    for (const raw of rawTickers) {
+      const t = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+      if (!t) continue;
+      if (!targetTickers.includes(t)) targetTickers.push(t);
+    }
+    if (targetTickers.length === 0) {
+      return { ok: true, timeSec, written: 0, points: [], skipped: 'non-rth' };
+    }
+
+    let pendingTickers = targetTickers;
+    if (req?.force !== true) {
+      const notCached = pendingTickers.filter(
+        (t) => this.lastLiveStraddleMinuteByTicker.get(t) !== timeSec,
+      );
+      const storeChecks = await Promise.all(
+        notCached.map(async (t) => {
+          const existing = await this.store.getStraddleRange(t, timeSec, timeSec);
+          if (existing.length > 0) {
+            this.lastLiveStraddleMinuteByTicker.set(t, timeSec);
+            return false;
+          }
+          return true;
+        }),
+      );
+      pendingTickers = notCached.filter((_, idx) => storeChecks[idx]);
+      if (pendingTickers.length === 0) {
+        return { ok: true, timeSec, written: 0, points: [], skipped: 'already-recorded' };
+      }
+    }
+
+    const spotByTicker = new Map<StraddleTicker, number>();
+    const missingUnderlyingByTicker = new Map<StraddleTicker, string>();
+    for (const ticker of pendingTickers) {
+      const provided = req?.spots?.[ticker];
+      if (typeof provided === 'number' && Number.isFinite(provided) && provided > 0) {
+        spotByTicker.set(ticker, provided);
+        continue;
+      }
+      const underlying = straddleTickerToFutuUnderlying(ticker);
+      const tracked = (this.tracks as Record<string, InternalTrack | undefined>)[underlying]?.quote?.lastPrice;
+      if (typeof tracked === 'number' && Number.isFinite(tracked) && tracked > 0) {
+        spotByTicker.set(ticker, tracked);
+        continue;
+      }
+      missingUnderlyingByTicker.set(ticker, underlying);
+    }
+
+    if (missingUnderlyingByTicker.size > 0) {
+      const uniqueUnderlyings = Array.from(new Set(missingUnderlyingByTicker.values()));
+      const underlyingQuotes = await this.rest.fetchOptionQuotes(uniqueUnderlyings);
+      for (const [ticker, underlying] of missingUnderlyingByTicker.entries()) {
+        const q = underlyingQuotes.get(underlying);
+        if (q && Number.isFinite(q.lastPrice) && q.lastPrice > 0) {
+          spotByTicker.set(ticker, q.lastPrice);
+        }
+      }
+    }
+
+    const legSpecs: Array<{
+      ticker: StraddleTicker;
+      spot: number;
+      strike: number;
+      callCode: string;
+      putCode: string;
+    }> = [];
+    const allOptionCodes: string[] = [];
+    for (const ticker of pendingTickers) {
+      const spot = spotByTicker.get(ticker);
+      if (typeof spot !== 'number' || !Number.isFinite(spot) || spot <= 0) continue;
+      const step = getStraddleStrikeStep(ticker, spot);
+      const strike = Math.round(spot / step) * step;
+      const callCode = formatFutu0DteOptionCode(ticker, sessionDate, 'C', strike);
+      const putCode = formatFutu0DteOptionCode(ticker, sessionDate, 'P', strike);
+      legSpecs.push({ ticker, spot, strike, callCode, putCode });
+      allOptionCodes.push(callCode, putCode);
+    }
+
+    if (legSpecs.length === 0) {
+      return { ok: true, timeSec, written: 0, points: [], skipped: 'no-spots' };
+    }
+
+    const quotes = await this.rest.fetchOptionQuotes(allOptionCodes);
+    const points: AtmStraddlePoint[] = [];
+    for (const spec of legSpecs) {
+      const c = quotes.get(spec.callCode);
+      const p = quotes.get(spec.putCode);
+      if (!c || !p) continue;
+      points.push({
+        ticker: spec.ticker,
+        timeSec,
+        sessionDate,
+        strike: spec.strike,
+        spot: round2(spec.spot),
+        callPrice: round2(c.lastPrice),
+        putPrice: round2(p.lastPrice),
+        straddle: round2(c.lastPrice + p.lastPrice),
+        callIv: c.impliedVolatility !== null ? round2(c.impliedVolatility) : null,
+        putIv: p.impliedVolatility !== null ? round2(p.impliedVolatility) : null,
+        source: 'futu-live',
+      });
+    }
+
+    const written = points.length > 0 ? await this.store.upsertStraddlePoints(points) : 0;
+    for (const pt of points) {
+      this.lastLiveStraddleMinuteByTicker.set(pt.ticker, timeSec);
+    }
+    return { ok: true, timeSec, written, points };
+  }
+}
+
+const CORE_STRADDLE_TICKERS: readonly StraddleTicker[] = ['SPX', 'SPY', 'QQQ'];
+
+const STRADDLE_UNDERLYING_MAP: Record<string, string> = {
+  SPX: 'US..SPX',
+  SPY: 'US.SPY',
+  QQQ: 'US.QQQ',
+};
+
+function straddleTickerToFutuUnderlying(ticker: StraddleTicker): string {
+  return STRADDLE_UNDERLYING_MAP[ticker] ?? `US.${ticker}`;
 }
 
 const INDEX_ETF_STRADDLE_TICKERS: ReadonlySet<string> = new Set(['SPX', 'SPY', 'QQQ']);

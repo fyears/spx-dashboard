@@ -7,7 +7,7 @@ import type { KeyLevelExtension } from '../shared/levelExtension.ts';
 import type { SymbolFamily, TrackedSymbol } from '../shared/types.ts';
 import { handleApiRequest } from './apiCore.ts';
 import { MarketEngine, WS_SYMBOLS, getFamilySpec, parseTrackedSymbol } from './engine.ts';
-import { FutuCloudRestClient } from './futuRest.ts';
+import { FutuApiError, FutuCloudRestClient } from './futuRest.ts';
 import { FutuQuoteWsClient } from './futuWs.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
@@ -31,6 +31,7 @@ const EXTENSIONS_DIR = resolve(process.cwd(), 'extensions');
 const AUTH_STORE_PATH = resolve(process.cwd(), '.futu-dashboard-auth.json');
 
 const MARKET_STATE_SYNC_MS = 30_000;
+const STRADDLE_LIVE_RECORD_MS = 30_000;
 
 /**
  * Selects storage backend automatically for VPS / local Node deployment:
@@ -330,6 +331,35 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  let straddleRecordInFlight = false;
+  let straddleRecordCooldownUntilMs = 0;
+
+  const runStraddleLiveRecord = async () => {
+    if (
+      disableFutuAutoSync ||
+      !oauth.getState().authorized ||
+      straddleRecordInFlight ||
+      Date.now() < straddleRecordCooldownUntilMs
+    ) {
+      return;
+    }
+    straddleRecordInFlight = true;
+    try {
+      await engine.recordLiveStraddleBatch();
+    } catch (err) {
+      if (err instanceof FutuApiError) {
+        if (err.rateLimited) {
+          straddleRecordCooldownUntilMs = Date.now() + 60_000;
+        } else if (err.permissionDenied || err.unauthorized) {
+          straddleRecordCooldownUntilMs = Date.now() + 5 * 60_000;
+        }
+      }
+      console.warn('[straddle:live-record]', err instanceof Error ? err.message : err);
+    } finally {
+      straddleRecordInFlight = false;
+    }
+  };
+
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
 
@@ -393,7 +423,10 @@ async function bootstrap(): Promise<void> {
           onOAuthAuthorized: () => {
             console.log('[futu-oauth] Authorized (quote:read). Starting pure cloud WS + REST.');
             void wsClient.start();
-            void engine.syncMarketStates().then(() => runSyncCycle(true));
+            void engine.syncMarketStates().then(() => {
+              void runSyncCycle(true);
+              void runStraddleLiveRecord();
+            });
           },
           onOAuthLogout: () => {
             wsClient.stop();
@@ -450,16 +483,21 @@ async function bootstrap(): Promise<void> {
     await engine.syncMarketStates();
     await runSyncCycle(true);
     await engine.repairZeroVolumeIndexBarsFromFutu(false);
+    void runStraddleLiveRecord();
   } else if (disableFutuAutoSync) {
     console.log('[futu-cloud] DISABLE_FUTU_AUTO_SYNC=1 active (skipping Futu startup auto-sync).');
   } else {
     console.log('[futu-cloud] Not authorized yet. Click "连接 WS" in UI to authorize quote:read.');
   }
 
+  let straddleRecordTimer: ReturnType<typeof setInterval> | null = null;
   if (!disableFutuAutoSync) {
     setInterval(() => {
       void engine.syncMarketStates();
     }, MARKET_STATE_SYNC_MS);
+    straddleRecordTimer = setInterval(() => {
+      void runStraddleLiveRecord();
+    }, STRADDLE_LIVE_RECORD_MS);
   }
 
   let wsFlushCount = 0;
@@ -478,6 +516,7 @@ async function bootstrap(): Promise<void> {
     shuttingDown = true;
     console.log(`[spx-dashboard] Received ${signal}, flushing WS bars before exit...`);
     clearInterval(wsFlushTimer);
+    if (straddleRecordTimer) clearInterval(straddleRecordTimer);
     if (syncTimer) clearTimeout(syncTimer);
     wsClient.stop();
     try {

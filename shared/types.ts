@@ -665,6 +665,22 @@ export interface StraddleLiveResponse {
   error?: string;
 }
 
+export interface StraddleRecordLiveRequest {
+  tickers?: StraddleTicker[];
+  spots?: Partial<Record<StraddleTicker, number>>;
+  force?: boolean;
+}
+
+export interface StraddleRecordLiveResponse {
+  ok: boolean;
+  timeSec: number;
+  written: number;
+  points: AtmStraddlePoint[];
+  skipped?: 'non-rth' | 'already-recorded' | 'no-spots';
+  rateLimited?: boolean;
+  error?: string;
+}
+
 export interface SkewbotExpirationInfo {
   strikeTime: string;
   cycle: string;

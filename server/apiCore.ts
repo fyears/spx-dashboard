@@ -16,6 +16,7 @@ import type {
   StockSymbol,
   StoredSkewbotPoint,
   StraddleFillRequest,
+  StraddleRecordLiveRequest,
   StraddleTicker,
   VisitAction,
   WsIngestRequest,
@@ -885,6 +886,63 @@ async function routeApiRequest(
       }
       return jsonResponse(
         { ok: false, ticker, error: err instanceof Error ? err.message : String(err) },
+        502,
+      );
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/straddle/record-live') {
+    const body = (await request.json().catch(() => null)) as Partial<StraddleRecordLiveRequest> | null;
+    let tickers: StraddleTicker[] | undefined;
+    if (Array.isArray(body?.tickers) && body.tickers.length > 0) {
+      const parsed: StraddleTicker[] = [];
+      for (const raw of body.tickers) {
+        const t = parseStraddleTicker(typeof raw === 'string' ? raw : null);
+        if (t && !parsed.includes(t)) parsed.push(t);
+      }
+      if (parsed.length > 0) tickers = parsed.slice(0, 6);
+    }
+    let spots: Partial<Record<StraddleTicker, number>> | undefined;
+    if (body?.spots && typeof body.spots === 'object') {
+      const sanitized: Partial<Record<StraddleTicker, number>> = {};
+      for (const [rawKey, rawVal] of Object.entries(body.spots)) {
+        const t = parseStraddleTicker(rawKey);
+        if (t && typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal > 0) {
+          sanitized[t] = rawVal;
+        }
+      }
+      if (Object.keys(sanitized).length > 0) spots = sanitized;
+    }
+    try {
+      const res = await engine.recordLiveStraddleBatch({
+        tickers,
+        spots,
+        force: body?.force === true,
+      });
+      return jsonResponse(res);
+    } catch (err) {
+      if (err instanceof FutuApiError) {
+        const status = err.unauthorized ? 401 : err.rateLimited ? 429 : err.permissionDenied ? 403 : 502;
+        return jsonResponse(
+          {
+            ok: false,
+            timeSec: Math.floor(Date.now() / 60_000) * 60,
+            written: 0,
+            points: [],
+            ...(err.rateLimited ? { rateLimited: true } : {}),
+            error: err.message,
+          },
+          status,
+        );
+      }
+      return jsonResponse(
+        {
+          ok: false,
+          timeSec: Math.floor(Date.now() / 60_000) * 60,
+          written: 0,
+          points: [],
+          error: err instanceof Error ? err.message : String(err),
+        },
         502,
       );
     }

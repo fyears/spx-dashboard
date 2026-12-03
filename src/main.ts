@@ -14,6 +14,8 @@ import type {
   StraddleFillInputPoint,
   StraddleFillResponse,
   StraddleLiveResponse,
+  StraddleRecordLiveResponse,
+  StraddleTicker,
   TickEvent,
   TimeframeKey,
   ChartSymbol,
@@ -298,6 +300,32 @@ let straddleConsecutiveRateLimits = 0;
 let straddleRetryTimer: number | null = null;
 const attemptedAutoStraddleKeys = new Set<string>();
 let straddleLiveTimer: number | null = null;
+let straddleBgRecordLastMinSec = 0;
+let straddleBgRecordInFlight = false;
+let straddleBgRecordDisabledForSession = false;
+
+const etRthClockFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function isUsRegularTradingHoursNow(nowMs = Date.now()): boolean {
+  const parts = etRthClockFmt.formatToParts(new Date(nowMs));
+  let weekday = '';
+  let hour = 0;
+  let minute = 0;
+  for (const p of parts) {
+    if (p.type === 'weekday') weekday = p.value;
+    if (p.type === 'hour') hour = Number(p.value) % 24;
+    if (p.type === 'minute') minute = Number(p.value);
+  }
+  if (weekday === 'Sat' || weekday === 'Sun') return false;
+  const mins = hour * 60 + minute;
+  return mins >= 9 * 60 + 30 && mins < 16 * 60;
+}
 let yehangsheWsState: YehangsheWsState = 'disconnected';
 let yehangsheWsDetail = '尚未连接';
 let yehangsheQuotaTimer: number | null = null;
@@ -2617,6 +2645,7 @@ oauthFastBtn.addEventListener('click', async () => {
 let oauthSyncInFlight = false;
 async function completeFutuOAuthSync(): Promise<void> {
   if (oauthSyncInFlight || !getStoredFutuOAuth()) return;
+  straddleBgRecordDisabledForSession = false;
   oauthSyncInFlight = true;
   try {
     if (isWorkerRuntime && activeProvider === 'futu') {
@@ -3355,17 +3384,66 @@ function initStraddleControls(): void {
   if (straddleLiveTimer !== null) {
     window.clearInterval(straddleLiveTimer);
   }
+  const BG_STRADDLE_TICKERS: readonly StraddleTicker[] = ['SPX', 'SPY', 'QQQ'];
   straddleLiveTimer = window.setInterval(() => {
-    if (
-      !panel.isStraddleVisible() ||
-      !getStoredFutuOAuth() ||
-      autoStraddleFillRunning ||
-      Date.now() < straddleCooldownUntilMs
-    ) {
+    const nowMs = Date.now();
+    if (!getStoredFutuOAuth() || autoStraddleFillRunning || nowMs < straddleCooldownUntilMs) {
       return;
     }
     const target = panel.getLiveStraddleTarget();
-    if (!target) return;
+    const currentMinSec = Math.floor(nowMs / 60_000) * 60;
+    const shouldBgRecord =
+      !straddleBgRecordDisabledForSession &&
+      !straddleBgRecordInFlight &&
+      currentMinSec > straddleBgRecordLastMinSec &&
+      isUsRegularTradingHoursNow(nowMs);
+
+    if (shouldBgRecord) {
+      straddleBgRecordLastMinSec = currentMinSec;
+      straddleBgRecordInFlight = true;
+      const spots: Partial<Record<StraddleTicker, number>> | undefined = target
+        ? { [target.ticker]: target.spot }
+        : undefined;
+      void fetch('/api/straddle/record-live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tickers: BG_STRADDLE_TICKERS,
+          ...(spots ? { spots } : {}),
+        }),
+      })
+        .then(async (res) => {
+          if (res.status === 403) {
+            straddleBgRecordDisabledForSession = true;
+            return;
+          }
+          if (res.status === 429) {
+            straddleCooldownUntilMs = Date.now() + 60_000;
+            return;
+          }
+          if (!res.ok) {
+            if (res.status >= 500) straddleBgRecordLastMinSec = 0;
+            return;
+          }
+          const data = (await res.json().catch(() => null)) as StraddleRecordLiveResponse | null;
+          if (data?.ok && Array.isArray(data.points) && data.points.length > 0) {
+            for (const pt of data.points) {
+              panel.mergeStraddlePoints(pt.ticker, [pt]);
+            }
+          }
+        })
+        .catch(() => {
+          straddleBgRecordLastMinSec = 0;
+        })
+        .finally(() => {
+          straddleBgRecordInFlight = false;
+        });
+    }
+
+    const coveredByBgBatch =
+      shouldBgRecord && target !== null && BG_STRADDLE_TICKERS.includes(target.ticker);
+    if (!panel.isStraddleVisible() || !target || coveredByBgBatch) return;
+
     void fetch(
       `/api/straddle/live?ticker=${encodeURIComponent(target.ticker)}&spot=${encodeURIComponent(String(target.spot))}`,
     )
