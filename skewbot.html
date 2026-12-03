@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>SPX Skewbot · Pure Futu Volatility Surface</title>
+    <link rel="stylesheet" href="/src/skewbot.css" />
+  </head>
+  <body>
+    <div class="sb-app">
+      <header class="sb-topbar">
+        <div class="sb-topbar-left">
+          <a href="/" class="sb-back-btn">← 返回主看板</a>
+          <div class="sb-brand">
+            <span class="sb-dot" id="sb-conn-dot"></span>
+            <strong>SPX SKEWBOT</strong>
+            <span class="sb-badge-futu">PURE FUTU · 0 QUOTA</span>
+          </div>
+          <div class="sb-kpi-strip">
+            <span class="sb-kpi">SPX <strong id="kpi-spot">--</strong> <em id="kpi-chg">--</em></span>
+            <span class="sb-kpi">ATM Straddle IV <strong id="kpi-straddle">--</strong></span>
+            <span class="sb-kpi">Front Net GEX <strong id="kpi-gex">--</strong></span>
+            <span class="sb-kpi">Term <strong id="kpi-term">--</strong></span>
+            <span class="sb-kpi">Regime <strong id="kpi-regime">--</strong></span>
+          </div>
+        </div>
+        <div class="sb-topbar-right">
+          <label class="sb-field">Front
+            <select id="front-expiry-select" class="sb-select"></select>
+          </label>
+          <label class="sb-field">轮询
+            <select id="poll-interval-select" class="sb-select">
+              <option value="3000">3s</option>
+              <option value="5000" selected>5s</option>
+              <option value="10000">10s</option>
+              <option value="30000">30s</option>
+              <option value="0">暂停</option>
+            </select>
+          </label>
+          <label class="sb-field">窗口
+            <select id="timespan-select" class="sb-select">
+              <option value="900000">15m</option>
+              <option value="1800000">30m</option>
+              <option value="3600000">1h</option>
+              <option value="7200000">2h</option>
+              <option value="0" selected>Full Day</option>
+            </select>
+          </label>
+          <button type="button" id="sb-refresh-btn" class="sb-btn sb-btn-primary">↻ 刷新</button>
+          <button type="button" id="sb-clear-btn" class="sb-btn">清空今日缓存</button>
+        </div>
+      </header>
+
+      <div id="sb-auth-banner" class="sb-banner hidden">
+        <span id="sb-auth-msg">尚未检测到富途 OAuth 授权，请先前往主看板点击「连接 WS」完成授权后刷新本页。</span>
+        <a href="/" class="sb-btn sb-btn-primary">去主看板授权</a>
+      </div>
+
+      <main class="sb-grid" id="sb-grid">
+        <section class="sb-card" data-view="tilt">
+          <div class="sb-card-head">
+            <div class="sb-card-title"><strong>1. Tilt</strong><span>Curve Steepness (Quote vs Txn)</span></div>
+            <div class="sb-card-ctrls">
+              <button type="button" class="sb-tog active" data-ctrl="tilt-quote">quote C/P</button>
+              <button type="button" class="sb-tog active" data-ctrl="tilt-txn">txn C/P</button>
+              <button type="button" class="sb-tog" data-ctrl="tilt-richness">richness</button>
+              <button type="button" class="sb-tog" data-ctrl="tilt-flip">flip puts</button>
+              <button type="button" class="sb-tog active" data-ctrl="tilt-spot">spot</button>
+              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+            </div>
+          </div>
+          <div class="sb-canvas-wrap"><canvas id="canvas-tilt"></canvas><div class="sb-readout" id="readout-tilt"></div></div>
+        </section>
+
+        <section class="sb-card" data-view="flex">
+          <div class="sb-card-head">
+            <div class="sb-card-title"><strong>2. Flex</strong><span>Smile Curvature (Front DTE · Base 1.0)</span></div>
+            <div class="sb-card-ctrls">
+              <button type="button" class="sb-tog" data-ctrl="flex-full">full</button>
+              <button type="button" class="sb-tog active" data-ctrl="flex-quote">quote C/P</button>
+              <button type="button" class="sb-tog active" data-ctrl="flex-txn">txn C/P</button>
+              <button type="button" class="sb-tog active" data-ctrl="flex-peaks">peaks</button>
+              <button type="button" class="sb-tog" data-ctrl="flex-gex">GEX</button>
+              <button type="button" class="sb-tog active" data-ctrl="flex-spot">spot</button>
+              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+            </div>
+          </div>
+          <div class="sb-canvas-wrap"><canvas id="canvas-flex"></canvas><div class="sb-readout" id="readout-flex"></div></div>
+        </section>
+
+        <section class="sb-card" data-view="shear">
+          <div class="sb-card-head">
+            <div class="sb-card-title"><strong>3. Shear</strong><span>Localized Dislocations (Front DTE)</span></div>
+            <div class="sb-card-ctrls">
+              <button type="button" class="sb-tog" data-ctrl="shear-full">full</button>
+              <button type="button" class="sb-tog active" data-ctrl="shear-quote">quote C/P</button>
+              <button type="button" class="sb-tog active" data-ctrl="shear-txn">txn C/P</button>
+              <button type="button" class="sb-tog active" data-ctrl="shear-peaks">peaks</button>
+              <button type="button" class="sb-tog" data-ctrl="shear-gex">GEX</button>
+              <button type="button" class="sb-tog active" data-ctrl="shear-spot">spot</button>
+              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+            </div>
+          </div>
+          <div class="sb-canvas-wrap"><canvas id="canvas-shear"></canvas><div class="sb-readout" id="readout-shear"></div></div>
+        </section>
+
+        <section class="sb-card" data-view="fdv">
+          <div class="sb-card-head">
+            <div class="sb-card-title"><strong>4. Fixed Delta Vols (FDV)</strong><span>9 Fixed Deltas · 30s Mean</span></div>
+            <div class="sb-card-ctrls">
+              <button type="button" class="sb-tog" data-ctrl="fdv-norm">ATM norm</button>
+              <button type="button" class="sb-tog active" data-ctrl="fdv-wings">wings</button>
+              <button type="button" class="sb-tog active" data-ctrl="fdv-spot">spot</button>
+              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+            </div>
+          </div>
+          <div class="sb-canvas-wrap"><canvas id="canvas-fdv"></canvas><div class="sb-readout" id="readout-fdv"></div></div>
+        </section>
+
+        <section class="sb-card" data-view="liquidity">
+          <div class="sb-card-head">
+            <div class="sb-card-title"><strong>5. Liquidity</strong><span>Spread / √Size Score (4 Buckets)</span></div>
+            <div class="sb-card-ctrls">
+              <button type="button" class="sb-tog active" data-ctrl="liq-otm">OTM</button>
+              <button type="button" class="sb-tog active" data-ctrl="liq-itm">ITM</button>
+              <button type="button" class="sb-tog active" data-ctrl="liq-calls">calls</button>
+              <button type="button" class="sb-tog active" data-ctrl="liq-puts">puts</button>
+              <button type="button" class="sb-tog active" data-ctrl="liq-spot">spot</button>
+              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+            </div>
+          </div>
+          <div class="sb-canvas-wrap"><canvas id="canvas-liquidity"></canvas><div class="sb-readout" id="readout-liquidity"></div></div>
+        </section>
+
+        <section class="sb-card" data-view="curve">
+          <div class="sb-card-head">
+            <div class="sb-card-title"><strong>6. Curve</strong><span>Strike vs IV (Dealer · Paper · ▲▼ Spread)</span></div>
+            <div class="sb-card-ctrls">
+              <button type="button" class="sb-tog active" data-ctrl="curve-quote">quote</button>
+              <button type="button" class="sb-tog active" data-ctrl="curve-txn">txn</button>
+              <button type="button" class="sb-tog active" data-ctrl="curve-arrows">▲▼ spread</button>
+              <button type="button" class="sb-tog active" data-ctrl="curve-err">error bars</button>
+              <button type="button" class="sb-tog active" data-ctrl="curve-otm">OTM</button>
+              <button type="button" class="sb-tog" data-ctrl="curve-itm">ITM</button>
+              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+            </div>
+          </div>
+          <div class="sb-canvas-wrap"><canvas id="canvas-curve"></canvas><div class="sb-readout" id="readout-curve"></div></div>
+        </section>
+
+        <section class="sb-card sb-card-wide" data-view="term">
+          <div class="sb-card-head">
+            <div class="sb-card-title"><strong>7. Term</strong><span>Fixed-Delta IV Across Expiries (.30Δ / ATM / .70Δ Bracket)</span></div>
+            <div class="sb-card-ctrls">
+              <button type="button" class="sb-tog active" data-ctrl="term-wings">wings</button>
+              <button type="button" class="sb-tog active" data-ctrl="term-bracket">bracket</button>
+              <button type="button" id="term-clear-pins-btn" class="sb-btn-sm">clear pins</button>
+              <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
+            </div>
+          </div>
+          <div class="sb-canvas-wrap"><canvas id="canvas-term"></canvas><div class="sb-readout" id="readout-term"></div></div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/src/skewbot.ts"></script>
+  </body>
+</html>

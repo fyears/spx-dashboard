@@ -127,7 +127,9 @@ function serveStatic(reqPath: string, res: ServerResponse): void {
       ? '/index.html'
       : rawPath === '/visits' || rawPath === '/visits/'
         ? '/visits.html'
-        : rawPath;
+        : rawPath === '/skewbot' || rawPath === '/skewbot/'
+          ? '/skewbot.html'
+          : rawPath;
   const filePath = resolve(DIST_DIR, '.' + safePath);
   if (!filePath.startsWith(DIST_DIR) || !existsSync(filePath) || !statSync(filePath).isFile()) {
     const fallback = join(DIST_DIR, 'index.html');

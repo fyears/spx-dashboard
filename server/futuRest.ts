@@ -1,4 +1,9 @@
-import type { CandleBar, ExtendedSessionPrice, QuoteData } from '../shared/types.ts';
+import type {
+  CandleBar,
+  ExtendedSessionPrice,
+  QuoteData,
+  SkewbotExpirationInfo,
+} from '../shared/types.ts';
 
 const API_BASE = 'https://webapi.futunn.com';
 
@@ -465,6 +470,237 @@ export class FutuCloudRestClient {
         impliedVolatility,
         dataTimeMs,
       });
+    }
+    return out;
+  }
+
+  async fetchOptionExpirations(symbol: string): Promise<SkewbotExpirationInfo[]> {
+    interface RawExpirationRow {
+      strike_time?: string;
+      expiration_cycle?: string;
+      option_expiry_date_distance?: number;
+    }
+    const { data } = await this.call<{ expiration_list?: RawExpirationRow[] }>(
+      'GET',
+      `/api/v1.0/quote/${encodeURIComponent(symbol)}/option-expiration`,
+    );
+    const cyclePriority = (cycle: string): number => {
+      const c = cycle.toUpperCase();
+      if (c === 'QUARTERLY') return 3;
+      if (c === 'MONTH') return 2;
+      if (c === 'END_OF_MONTH') return 1;
+      return 0;
+    };
+    const byDate = new Map<string, SkewbotExpirationInfo>();
+    for (const row of data.expiration_list ?? []) {
+      const strikeTime = typeof row.strike_time === 'string' ? row.strike_time.trim() : '';
+      if (!strikeTime) continue;
+      const cycle = typeof row.expiration_cycle === 'string' ? row.expiration_cycle : 'WEEK';
+      const dteDays =
+        typeof row.option_expiry_date_distance === 'number' &&
+        Number.isFinite(row.option_expiry_date_distance)
+          ? Math.max(0, Math.round(row.option_expiry_date_distance))
+          : 0;
+      const existing = byDate.get(strikeTime);
+      if (!existing || cyclePriority(cycle) > cyclePriority(existing.cycle)) {
+        byDate.set(strikeTime, { strikeTime, cycle, dteDays });
+      }
+    }
+    return Array.from(byDate.values()).sort((a, b) => a.strikeTime.localeCompare(b.strikeTime));
+  }
+
+  async fetchOptionChain(
+    symbol: string,
+    startDate: string,
+    endDate: string,
+  ): Promise<
+    Array<{
+      code: string;
+      strikePrice: number;
+      strikeTime: string;
+      optionType: 'CALL' | 'PUT';
+      expirationCycle: string;
+    }>
+  > {
+    interface RawChainRow {
+      code?: string;
+      strike_price?: number;
+      strike_time?: string;
+      option_type?: string;
+      expiration_cycle?: string;
+    }
+    const callChain = async (query: Record<string, string>) => {
+      const { data } = await this.call<{
+        option_chain?: RawChainRow[];
+        option_chain_list?: RawChainRow[];
+      }>('GET', `/api/v1.0/quote/${encodeURIComponent(symbol)}/option-chain`, { query });
+      return data.option_chain ?? data.option_chain_list ?? [];
+    };
+
+    let rows = await callChain({ start: startDate, end: endDate });
+    if (rows.length === 0) {
+      rows = await callChain({ begin_time: startDate, end_time: endDate });
+    }
+
+    const out: Array<{
+      code: string;
+      strikePrice: number;
+      strikeTime: string;
+      optionType: 'CALL' | 'PUT';
+      expirationCycle: string;
+    }> = [];
+    for (const row of rows) {
+      if (
+        typeof row.code !== 'string' ||
+        typeof row.strike_price !== 'number' ||
+        !Number.isFinite(row.strike_price) ||
+        typeof row.strike_time !== 'string'
+      ) {
+        continue;
+      }
+      const right =
+        row.option_type === 'CALL' || row.option_type === 'PUT'
+          ? row.option_type
+          : row.code.includes('C')
+            ? 'CALL'
+            : 'PUT';
+      out.push({
+        code: row.code,
+        strikePrice: row.strike_price,
+        strikeTime: row.strike_time,
+        optionType: right,
+        expirationCycle: row.expiration_cycle ?? 'WEEK',
+      });
+    }
+    return out;
+  }
+
+  async fetchSnapshots(codeList: string[]): Promise<
+    Map<
+      string,
+      {
+        code: string;
+        lastPrice: number;
+        prevClosePrice: number;
+        bidPrice: number;
+        askPrice: number;
+        bidVol: number;
+        askVol: number;
+        volume: number;
+        openInterest: number;
+        impliedVolatility: number | null;
+        delta: number | null;
+        gamma: number | null;
+        vega: number | null;
+        theta: number | null;
+        strikePrice: number | null;
+        optionType: 'CALL' | 'PUT' | null;
+        dteDays: number | null;
+        updateTimeMs: number;
+      }
+    >
+  > {
+    interface RawSnapshotRow {
+      code?: string;
+      last_price?: number;
+      prev_close_price?: number;
+      bid_price?: number;
+      ask_price?: number;
+      bid_vol?: number;
+      ask_vol?: number;
+      volume?: number;
+      option_open_interest?: number;
+      option_implied_volatility?: number;
+      delta?: number;
+      gamma?: number;
+      vega?: number;
+      theta?: number;
+      option_strike_price?: number;
+      option_type?: string;
+      option_expiry_date_distance?: number;
+      update_time?: number;
+    }
+
+    const out = new Map<
+      string,
+      {
+        code: string;
+        lastPrice: number;
+        prevClosePrice: number;
+        bidPrice: number;
+        askPrice: number;
+        bidVol: number;
+        askVol: number;
+        volume: number;
+        openInterest: number;
+        impliedVolatility: number | null;
+        delta: number | null;
+        gamma: number | null;
+        vega: number | null;
+        theta: number | null;
+        strikePrice: number | null;
+        optionType: 'CALL' | 'PUT' | null;
+        dteDays: number | null;
+        updateTimeMs: number;
+      }
+    >();
+    const uniqueCodes = Array.from(new Set(codeList.filter((c) => typeof c === 'string' && c.length > 0)));
+    const BATCH_SIZE = 180;
+    for (let i = 0; i < uniqueCodes.length; i += BATCH_SIZE) {
+      if (i > 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const chunk = uniqueCodes.slice(i, i + BATCH_SIZE);
+      const { data } = await this.call<{ snapshot_list?: RawSnapshotRow[] }>(
+        'POST',
+        '/api/v1.0/quote/snapshot',
+        { body: { code_list: chunk } },
+      );
+      for (const item of data.snapshot_list ?? []) {
+        if (!item.code) continue;
+        const ivRaw = item.option_implied_volatility;
+        const impliedVolatility =
+          typeof ivRaw === 'number' && Number.isFinite(ivRaw) && ivRaw > 0
+            ? ivRaw / 100
+            : null;
+        const rawTs = Number(item.update_time ?? 0);
+        const updateTimeMs =
+          Number.isFinite(rawTs) && rawTs > 0 ? (rawTs > 1e11 ? rawTs : rawTs * 1000) : Date.now();
+        out.set(item.code, {
+          code: item.code,
+          lastPrice: typeof item.last_price === 'number' && Number.isFinite(item.last_price) ? item.last_price : 0,
+          prevClosePrice:
+            typeof item.prev_close_price === 'number' && Number.isFinite(item.prev_close_price)
+              ? item.prev_close_price
+              : 0,
+          bidPrice: typeof item.bid_price === 'number' && Number.isFinite(item.bid_price) ? item.bid_price : 0,
+          askPrice: typeof item.ask_price === 'number' && Number.isFinite(item.ask_price) ? item.ask_price : 0,
+          bidVol: typeof item.bid_vol === 'number' && Number.isFinite(item.bid_vol) ? item.bid_vol : 0,
+          askVol: typeof item.ask_vol === 'number' && Number.isFinite(item.ask_vol) ? item.ask_vol : 0,
+          volume: typeof item.volume === 'number' && Number.isFinite(item.volume) ? item.volume : 0,
+          openInterest:
+            typeof item.option_open_interest === 'number' && Number.isFinite(item.option_open_interest)
+              ? item.option_open_interest
+              : 0,
+          impliedVolatility,
+          delta: typeof item.delta === 'number' && Number.isFinite(item.delta) ? item.delta : null,
+          gamma: typeof item.gamma === 'number' && Number.isFinite(item.gamma) ? item.gamma : null,
+          vega: typeof item.vega === 'number' && Number.isFinite(item.vega) ? item.vega : null,
+          theta: typeof item.theta === 'number' && Number.isFinite(item.theta) ? item.theta : null,
+          strikePrice:
+            typeof item.option_strike_price === 'number' && Number.isFinite(item.option_strike_price)
+              ? item.option_strike_price
+              : null,
+          optionType:
+            item.option_type === 'CALL' || item.option_type === 'PUT' ? item.option_type : null,
+          dteDays:
+            typeof item.option_expiry_date_distance === 'number' &&
+            Number.isFinite(item.option_expiry_date_distance)
+              ? item.option_expiry_date_distance
+              : null,
+          updateTimeMs,
+        });
+      }
     }
     return out;
   }

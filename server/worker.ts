@@ -212,6 +212,14 @@ async function handleWorkerRequest(
     return new Response('Visits page assets unavailable.', { status: 404 });
   }
 
+  if (request.method === 'GET' && (url.pathname === '/skewbot' || url.pathname === '/skewbot/')) {
+    if (env.ASSETS) {
+      const assetUrl = new URL('/skewbot', url.origin);
+      return env.ASSETS.fetch(new Request(assetUrl, request));
+    }
+    return new Response('Skewbot page assets unavailable.', { status: 404 });
+  }
+
   // Lightweight SSE compatibility on CF Workers: pushes fresh snapshot from D1 + caller's own header token
   if (request.method === 'GET' && url.pathname === '/api/stream') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
@@ -241,15 +249,16 @@ async function handleWorkerRequest(
   if (url.pathname.startsWith('/api/')) {
     const isLease = url.pathname === '/api/yehangshe/ws-lease';
     const isStraddle = url.pathname.startsWith('/api/straddle/');
+    const isSkewbot = url.pathname.startsWith('/api/skewbot/');
     // Generic single-stock chart requests are served straight from Futu REST (no D1 hydrate / family sync).
     const isStockReq =
       isStockSymbol(url.searchParams.get('symbol')) &&
       ['/api/snapshot', '/api/history', '/api/daily', '/api/refresh'].includes(url.pathname);
     const skipMarketHydrate =
-      isLease || isStraddle || isStockReq || url.pathname.startsWith('/api/heatmap/');
+      isLease || isStraddle || isSkewbot || isStockReq || url.pathname.startsWith('/api/heatmap/');
     const engine = await createWorkerEngine(env, request, {
       skipMarketHydrate,
-      skipHeatmapInit: isLease || isStraddle || isStockReq,
+      skipHeatmapInit: isLease || isStraddle || isSkewbot || isStockReq,
     });
     if (url.pathname === '/api/snapshot' && !isStockReq && url.searchParams.get('provider') !== 'yehangshe') {
       const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));

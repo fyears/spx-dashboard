@@ -10,6 +10,8 @@ import type {
   HeatmapTicker,
   OpeningDealerGexFetchRequest,
   SaveLevelsRequest,
+  SkewbotExpirationInfo,
+  SkewbotOptionContract,
   StockSymbol,
   StraddleFillRequest,
   StraddleTicker,
@@ -17,11 +19,96 @@ import type {
   WsIngestRequest,
 } from '../shared/types.ts';
 import { isStockSymbol, normalizeStockTicker } from '../shared/types.ts';
-import type { PendingOAuthFlow } from './oauth.ts';
+import type { PendingOAuthFlow, StoredOAuthData } from './oauth.ts';
+import { FutuOAuthManager } from './oauth.ts';
 import { getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import type { MarketEngine } from './engine.ts';
-import { FutuApiError } from './futuRest.ts';
-import { YehangsheApiError } from './yehangsheRest.ts';
+import { FutuApiError, FutuCloudRestClient } from './futuRest.ts';
+import { YehangsheApiError, formatEtDate } from './yehangsheRest.ts';
+
+const SKEWBOT_EXPIRATIONS_TTL_MS = 15 * 60 * 1000;
+const SKEWBOT_CHAIN_TTL_MS = 10 * 60 * 1000;
+
+interface SpxChainItem {
+  code: string;
+  strikePrice: number;
+  strikeTime: string;
+  optionType: 'CALL' | 'PUT';
+  expirationCycle: string;
+}
+
+let spxExpirationsCache: { cachedAt: number; expirations: SkewbotExpirationInfo[] } | null = null;
+const spxChainCache = new Map<string, { cachedAt: number; items: SpxChainItem[] }>();
+
+async function resolveSkewbotRest(
+  request: Request,
+  engine: MarketEngine,
+): Promise<FutuCloudRestClient> {
+  const existing = await engine.oauth.getValidAccessToken();
+  if (existing) return engine.rest;
+  const parsed = FutuOAuthManager.parseHeaderToken(request.headers.get('x-futu-oauth'));
+  if (!parsed) return engine.rest;
+  let mem: StoredOAuthData | null = parsed;
+  const reqOauth = new FutuOAuthManager({
+    async load() { return mem; },
+    async save(d) { mem = d; },
+    async clear() { mem = null; },
+  });
+  return new FutuCloudRestClient(() => reqOauth.getValidAccessToken());
+}
+
+async function getCachedSpxExpirations(
+  rest: FutuCloudRestClient,
+  forceRefresh = false,
+): Promise<SkewbotExpirationInfo[]> {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    spxExpirationsCache &&
+    now - spxExpirationsCache.cachedAt < SKEWBOT_EXPIRATIONS_TTL_MS
+  ) {
+    return spxExpirationsCache.expirations;
+  }
+  const expirations = await rest.fetchOptionExpirations('US..SPX');
+  spxExpirationsCache = { cachedAt: now, expirations };
+  return expirations;
+}
+
+async function getCachedSpxChainForExpiry(
+  rest: FutuCloudRestClient,
+  expiry: string,
+): Promise<SpxChainItem[]> {
+  const now = Date.now();
+  const cached = spxChainCache.get(expiry);
+  if (cached && now - cached.cachedAt < SKEWBOT_CHAIN_TTL_MS) {
+    return cached.items;
+  }
+  const raw = await rest.fetchOptionChain('US..SPX', expiry, expiry);
+  // On 3rd-Friday monthly expirations both SPX (AM) and SPXW (PM) exist; prefer SPXW per (strike, right)
+  const dedup = new Map<string, SpxChainItem>();
+  for (const item of raw) {
+    if (item.strikeTime !== expiry) continue;
+    const key = `${item.strikePrice}|${item.optionType}`;
+    const existing = dedup.get(key);
+    if (!existing || (item.code.startsWith('US.SPXW') && !existing.code.startsWith('US.SPXW'))) {
+      dedup.set(key, item);
+    }
+  }
+  const items = Array.from(dedup.values()).sort((a, b) => a.strikePrice - b.strikePrice);
+  spxChainCache.set(expiry, { cachedAt: now, items });
+  return items;
+}
+
+function selectContractsAroundSpot(
+  items: SpxChainItem[],
+  spot: number,
+  maxStrikes: number,
+): SpxChainItem[] {
+  const strikes = Array.from(new Set(items.map((x) => x.strikePrice)));
+  strikes.sort((a, b) => Math.abs(a - spot) - Math.abs(b - spot));
+  const allowed = new Set(strikes.slice(0, maxStrikes));
+  return items.filter((x) => allowed.has(x.strikePrice));
+}
 
 /** SPX (default) / SPY / QQQ / any valid bare stock ticker. */
 function parseHeatmapTicker(raw: string | null | undefined): HeatmapTicker {
@@ -796,6 +883,171 @@ async function routeApiRequest(
       }
       return jsonResponse(
         { ok: false, ticker, error: err instanceof Error ? err.message : String(err) },
+        502,
+      );
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/skewbot/spx/expirations') {
+    const force = url.searchParams.get('refresh') === '1';
+    try {
+      const rest = await resolveSkewbotRest(request, engine);
+      const expirations = await getCachedSpxExpirations(rest, force);
+      return jsonResponse({
+        ok: true,
+        provider: 'futu',
+        quotaUsed: 0,
+        expirations,
+      });
+    } catch (err) {
+      if (err instanceof FutuApiError) {
+        const status = err.unauthorized ? 401 : err.rateLimited ? 429 : err.permissionDenied ? 403 : 502;
+        return jsonResponse(
+          { ok: false, provider: 'futu', quotaUsed: 0, expirations: [], error: err.message },
+          status,
+        );
+      }
+      return jsonResponse(
+        {
+          ok: false,
+          provider: 'futu',
+          quotaUsed: 0,
+          expirations: [],
+          error: err instanceof Error ? err.message : String(err),
+        },
+        502,
+      );
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/skewbot/spx/snapshot') {
+    try {
+      const rest = await resolveSkewbotRest(request, engine);
+      const expirations = await getCachedSpxExpirations(rest);
+      if (expirations.length === 0) {
+        return jsonResponse(
+          { ok: false, provider: 'futu', quotaUsed: 0, error: '未获取到 US..SPX 期权到期日' },
+          502,
+        );
+      }
+
+      const etToday = formatEtDate(Date.now());
+      const reqFront = url.searchParams.get('front')?.trim() ?? '';
+      const validDateRe = /^\d{4}-\d{2}-\d{2}$/;
+      const defaultFront =
+        expirations.find((e) => e.strikeTime >= etToday)?.strikeTime ??
+        expirations[0]!.strikeTime;
+      const frontExpiry = validDateRe.test(reqFront) ? reqFront : defaultFront;
+
+      const rawTerm = url.searchParams.get('termExpiries')?.trim() ?? '';
+      const termExpiries = rawTerm
+        ? Array.from(
+            new Set(
+              rawTerm
+                .split(',')
+                .map((s) => s.trim())
+                .filter((s) => validDateRe.test(s) && s !== frontExpiry),
+            ),
+          ).slice(0, 6)
+        : [];
+
+      // Obtain initial spot reference to center strike window
+      const cachedSpxLive = engine.getSnapshot('US..SPX', 'futu').live;
+      let refSpot = cachedSpxLive.spxPrice ?? 0;
+      let refPrevClose = cachedSpxLive.spxPrevClose ?? 0;
+      if (!(refSpot > 0)) {
+        const idxMap = await rest.fetchSnapshots(['US..SPX']);
+        const spxSnap = idxMap.get('US..SPX');
+        refSpot = spxSnap?.lastPrice ?? 0;
+        refPrevClose = spxSnap?.prevClosePrice ?? 0;
+      }
+      if (!(refSpot > 0)) {
+        return jsonResponse(
+          { ok: false, provider: 'futu', quotaUsed: 0, error: '无法获取 US..SPX 现价' },
+          502,
+        );
+      }
+
+      const targetExpiries = [frontExpiry, ...termExpiries];
+      const chainEntries = await Promise.all(
+        targetExpiries.map(async (exp) => {
+          const items = await getCachedSpxChainForExpiry(rest, exp);
+          const maxStrikes = exp === frontExpiry ? 85 : 22;
+          return [exp, selectContractsAroundSpot(items, refSpot, maxStrikes)] as const;
+        }),
+      );
+
+      const allCodes: string[] = ['US..SPX'];
+      for (const [, list] of chainEntries) {
+        for (const item of list) {
+          allCodes.push(item.code);
+        }
+      }
+
+      const snapMap = await rest.fetchSnapshots(allCodes);
+      const spxSnap = snapMap.get('US..SPX');
+      const spot = spxSnap && spxSnap.lastPrice > 0 ? spxSnap.lastPrice : refSpot;
+      const prevClose =
+        spxSnap && spxSnap.prevClosePrice > 0 ? spxSnap.prevClosePrice : refPrevClose;
+
+      const expInfoByDate = new Map(expirations.map((e) => [e.strikeTime, e]));
+      const chains: Record<string, SkewbotOptionContract[]> = {};
+      for (const [exp, list] of chainEntries) {
+        const expDte = expInfoByDate.get(exp)?.dteDays ?? 0;
+        const contracts: SkewbotOptionContract[] = [];
+        for (const item of list) {
+          const s = snapMap.get(item.code);
+          if (!s) continue;
+          contracts.push({
+            code: item.code,
+            expiry: exp,
+            strike: s.strikePrice ?? item.strikePrice,
+            right: s.optionType ?? item.optionType,
+            dteDays: s.dteDays ?? expDte,
+            lastPrice: s.lastPrice,
+            bidPrice: s.bidPrice,
+            askPrice: s.askPrice,
+            bidVol: s.bidVol,
+            askVol: s.askVol,
+            volume: s.volume,
+            openInterest: s.openInterest,
+            futuIv: s.impliedVolatility,
+            futuDelta: s.delta,
+            futuGamma: s.gamma,
+            futuVega: s.vega,
+            futuTheta: s.theta,
+            updateTimeMs: s.updateTimeMs,
+          });
+        }
+        contracts.sort((a, b) => a.strike - b.strike || (a.right === 'CALL' ? -1 : 1));
+        chains[exp] = contracts;
+      }
+
+      return jsonResponse({
+        ok: true,
+        provider: 'futu',
+        quotaUsed: 0,
+        timestampMs: Date.now(),
+        spot,
+        prevClose,
+        frontExpiry,
+        chains,
+      });
+    } catch (err) {
+      if (err instanceof FutuApiError) {
+        const status = err.unauthorized ? 401 : err.rateLimited ? 429 : err.permissionDenied ? 403 : 502;
+        return jsonResponse(
+          { ok: false, provider: 'futu', quotaUsed: 0, error: err.message },
+          status,
+        );
+      }
+      return jsonResponse(
+        {
+          ok: false,
+          provider: 'futu',
+          quotaUsed: 0,
+          error: err instanceof Error ? err.message : String(err),
+        },
         502,
       );
     }

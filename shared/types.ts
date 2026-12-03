@@ -665,4 +665,52 @@ export interface StraddleLiveResponse {
   error?: string;
 }
 
+export interface SkewbotExpirationInfo {
+  strikeTime: string;
+  cycle: string;
+  dteDays: number;
+}
+
+export interface SkewbotOptionContract {
+  code: string;
+  expiry: string;
+  strike: number;
+  right: 'CALL' | 'PUT';
+  dteDays: number;
+  lastPrice: number;
+  bidPrice: number;
+  askPrice: number;
+  bidVol: number;
+  askVol: number;
+  volume: number;
+  openInterest: number;
+  futuIv: number | null;
+  futuDelta: number | null;
+  futuGamma: number | null;
+  futuVega: number | null;
+  futuTheta: number | null;
+  updateTimeMs: number;
+}
+
+export interface SkewbotSpxExpirationsResponse {
+  ok: boolean;
+  provider: 'futu';
+  quotaUsed: 0;
+  expirations: SkewbotExpirationInfo[];
+  error?: string;
+}
+
+export interface SkewbotSpxSnapshotResponse {
+  ok: boolean;
+  provider: 'futu';
+  quotaUsed: 0;
+  timestampMs: number;
+  spot: number;
+  prevClose: number;
+  frontExpiry: string;
+  chains: Record<string, SkewbotOptionContract[]>;
+  error?: string;
+}
+
+
 

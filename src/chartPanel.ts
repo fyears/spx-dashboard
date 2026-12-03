@@ -67,6 +67,12 @@ import { SmcPrimitive, computeSmc, DEFAULT_SMC_OPTIONS } from './smc/index.ts';
 import type { SmcOptions, SmcResult } from './smc/index.ts';
 import { VrvpPrimitive, computeVrvp, DEFAULT_VRVP_OPTIONS } from './vrvp/index.ts';
 import type { VrvpOptions } from './vrvp/index.ts';
+import {
+  FlowPulsePrimitive,
+  DEFAULT_FLOW_PULSE_OPTIONS,
+  type FlowPulseEvent,
+  type FlowPulseUiOptions,
+} from './flowPulse/index.ts';
 import { addUsTradingDays, getEtBucketInfo, symbolToHeatmapTicker } from './heatmapPoller.ts';
 import { buildLevelPriceLines, roundEsTick } from './keyLevels.ts';
 import type { KeyLevel } from './keyLevels.ts';
@@ -532,6 +538,7 @@ export class UnifiedSpxChartPanel {
   private readonly heatmapPrimitive: GexHeatmapPrimitive;
   private readonly vrvpPrimitive: VrvpPrimitive;
   private readonly smcPrimitive: SmcPrimitive;
+  private readonly flowPulsePrimitive: FlowPulsePrimitive;
   private readonly levelsPrimitive: LevelsPrimitive;
 
   private readonly elLegTitle: HTMLElement;
@@ -607,6 +614,8 @@ export class UnifiedSpxChartPanel {
   private smcResult: SmcResult | null = null;
   private vrvpOptions: VrvpOptions = { ...DEFAULT_VRVP_OPTIONS };
   private vrvpRangeKey = '';
+  private flowPulseOptions: FlowPulseUiOptions = { ...DEFAULT_FLOW_PULSE_OPTIONS };
+  private flowPulseMarkers: FlowPulseEvent[] = [];
 
   private levelsByDate = new Map<string, KeyLevel[]>();
   private levelSegmentsSignature = '';
@@ -794,6 +803,7 @@ export class UnifiedSpxChartPanel {
     this.heatmapPrimitive = new GexHeatmapPrimitive();
     this.vrvpPrimitive = new VrvpPrimitive();
     this.smcPrimitive = new SmcPrimitive();
+    this.flowPulsePrimitive = new FlowPulsePrimitive();
     this.levelsPrimitive = new LevelsPrimitive();
 
     this.candleSeries.attachPrimitive(this.nonCashPrimitive);
@@ -801,6 +811,7 @@ export class UnifiedSpxChartPanel {
     this.candleSeries.attachPrimitive(this.heatmapPrimitive);
     this.candleSeries.attachPrimitive(this.vrvpPrimitive);
     this.candleSeries.attachPrimitive(this.smcPrimitive);
+    this.candleSeries.attachPrimitive(this.flowPulsePrimitive);
     this.candleSeries.attachPrimitive(this.levelsPrimitive);
 
     this.elResetBtn.addEventListener('click', () => {
@@ -1842,6 +1853,48 @@ export class UnifiedSpxChartPanel {
   setVrvpOptions(opts: VrvpOptions): void {
     this.vrvpOptions = { ...opts };
     this.recomputeVrvp(undefined, true);
+  }
+
+  setFlowPulseOptions(opts: FlowPulseUiOptions): void {
+    this.flowPulseOptions = { ...opts };
+    this.refreshFlowPulse();
+  }
+
+  setFlowPulseMarkers(markers: readonly FlowPulseEvent[]): void {
+    this.flowPulseMarkers = [...markers];
+    this.refreshFlowPulse();
+  }
+
+  getDisplayBars(): readonly CandleBar[] {
+    return this.displayBars;
+  }
+
+  focusTimestamp(timeSec: number): void {
+    if (this.displayBars.length === 0) return;
+    const idx = findClosestBarIndex(this.displayBars, timeSec);
+    if (idx < 0) return;
+    const ts = this.chart.timeScale();
+    const cur = ts.getVisibleLogicalRange();
+    const span = cur ? Math.max(24, cur.to - cur.from) : 80;
+    const half = span * 0.5;
+    this.isAtRightEdge = idx + half >= this.displayBars.length - 1;
+    this.runProgrammaticScroll(() => {
+      ts.setVisibleLogicalRange({
+        from: Math.max(-5, idx - half),
+        to: idx + half,
+      });
+    });
+    this.syncFloatingResetButtons();
+    this.updateActiveVisibleDate();
+    this.scheduleAuxAxisRender();
+  }
+
+  private refreshFlowPulse(): void {
+    if (!this.flowPulseOptions.enabled || this.displayBars.length === 0) {
+      this.flowPulsePrimitive.clear();
+      return;
+    }
+    this.flowPulsePrimitive.setData(this.flowPulseMarkers, this.displayBars, this.flowPulseOptions);
   }
 
   private recomputeVrvp(logicalRange?: LogicalRange | null, force = false): void {
@@ -3020,6 +3073,7 @@ export class UnifiedSpxChartPanel {
     const volMode = this.getEffectiveVolumeMode();
     this.syncSeriesVisibilityForVolumeMode();
     this.recomputeSmc(false);
+    this.refreshFlowPulse();
     const candles: CandlestickData<UTCTimestamp>[] = [];
     const areas: AreaData<UTCTimestamp>[] = [];
     const volumes: HistogramData<UTCTimestamp>[] = [];

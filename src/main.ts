@@ -43,6 +43,18 @@ import { SmcSettingsPopover, loadSmcOptions, saveSmcOptions } from './smc/index.
 import type { SmcOptions } from './smc/index.ts';
 import { VrvpSettingsPopover, loadVrvpOptions, saveVrvpOptions } from './vrvp/index.ts';
 import type { VrvpOptions } from './vrvp/index.ts';
+import {
+  FlowEventTracker,
+  FlowPulsePanelController,
+  calculate_flow_pulse,
+  loadFlowPulseOptions,
+  playFlowPulseChime,
+  runFlowPulseDemoReplay,
+  saveFlowPulseOptions,
+  type FlowGeneration,
+  type FlowPulseAnalytics,
+  type FlowPulseUiOptions,
+} from './flowPulse/index.ts';
 import { HeatmapLivePoller, symbolToHeatmapTicker } from './heatmapPoller.ts';
 import type { HeatmapPollSelection, HeatmapPollerStatus } from './heatmapPoller.ts';
 import {
@@ -104,6 +116,7 @@ const toggleStraddleAutofillBtn = document.getElementById(
 ) as HTMLButtonElement;
 const toggleVrvpBtn = document.getElementById('toggle-vrvp-btn') as HTMLButtonElement;
 const toggleSmcBtn = document.getElementById('toggle-smc-btn') as HTMLButtonElement;
+const toggleFlowPulseBtn = document.getElementById('toggle-flow-pulse-btn') as HTMLButtonElement;
 const toggleChartModeBtn = document.getElementById('toggle-chart-mode-btn') as HTMLButtonElement;
 const toggleSessionFilterBtn = document.getElementById(
   'toggle-session-filter-btn',
@@ -117,6 +130,7 @@ const storagePopoverBtn = document.getElementById('storage-popover-btn') as HTML
 const heatmapPopoverBtn = document.getElementById('heatmap-popover-btn') as HTMLButtonElement;
 const vrvpPopoverBtn = document.getElementById('vrvp-popover-btn') as HTMLButtonElement;
 const smcPopoverBtn = document.getElementById('smc-popover-btn') as HTMLButtonElement;
+const flowPulsePopoverBtn = document.getElementById('flow-pulse-popover-btn') as HTMLButtonElement;
 const yehangsheCreditBtn = document.getElementById('yehangshe-credit-btn') as HTMLButtonElement;
 const oauthFastBtn = document.getElementById('oauth-fast-btn') as HTMLButtonElement;
 const refreshBtn = document.getElementById('refresh-btn') as HTMLButtonElement;
@@ -150,6 +164,7 @@ const mobToggleStraddleAutofill = document.getElementById(
 ) as HTMLButtonElement;
 const mobToggleVrvp = document.getElementById('mob-toggle-vrvp') as HTMLButtonElement;
 const mobToggleSmc = document.getElementById('mob-toggle-smc') as HTMLButtonElement;
+const mobToggleFlowPulse = document.getElementById('mob-toggle-flow-pulse') as HTMLButtonElement;
 const mobToggleChartMode = document.getElementById('mob-toggle-chart-mode') as HTMLButtonElement;
 const mobChartModeVal = document.getElementById('mob-chart-mode-val')!;
 const mobToggleAux = document.getElementById('mob-toggle-aux') as HTMLButtonElement;
@@ -166,6 +181,8 @@ const mobVrvpSettingsBtn = document.getElementById('mob-vrvp-settings-btn') as H
 const mobVrvpVal = document.getElementById('mob-vrvp-val')!;
 const mobSmcSettingsBtn = document.getElementById('mob-smc-settings-btn') as HTMLButtonElement;
 const mobSmcVal = document.getElementById('mob-smc-val')!;
+const mobFlowPulseSettingsBtn = document.getElementById('mob-flow-pulse-settings-btn') as HTMLButtonElement;
+const mobFlowPulseVal = document.getElementById('mob-flow-pulse-val')!;
 const mobYhsKeysBtn = document.getElementById('mob-yhs-keys-btn') as HTMLButtonElement;
 const mobYhsKeysVal = document.getElementById('mob-yhs-keys-val')!;
 const mobWsBtn = document.getElementById('mob-ws-btn') as HTMLButtonElement;
@@ -193,6 +210,8 @@ const yhsHmStatusLine = document.getElementById('yhs-hm-status-line')!;
 const heatmapPopover = document.getElementById('heatmap-popover')!;
 const vrvpPopover = document.getElementById('vrvp-popover')!;
 const smcPopover = document.getElementById('smc-popover')!;
+const flowPulsePopover = document.getElementById('flow-pulse-popover')!;
+const flowPulseChip = document.getElementById('flow-pulse-chip')!;
 const stockPopover = document.getElementById('stock-popover')!;
 const stockPopoverClose = document.getElementById('stock-popover-close') as HTMLButtonElement;
 const heatmapPopoverClose = document.getElementById('heatmap-popover-close') as HTMLButtonElement;
@@ -1819,6 +1838,7 @@ function initToolbarControls(): void {
     tzToggleBtn.textContent = label;
     mobTzVal.textContent = label;
     panel.setTimezone(tz);
+    flowPulseController?.setTimeZone(tz);
     try {
       localStorage.setItem(STORAGE_KEY_TZ, tz);
     } catch {
@@ -1973,6 +1993,7 @@ function initToolbarControls(): void {
     heatmapPopover,
     vrvpPopover,
     smcPopover,
+    flowPulsePopover,
     stockPopover,
     ...mobileSheets,
   ];
@@ -1990,6 +2011,7 @@ function initToolbarControls(): void {
     heatmapPopoverBtn.classList.toggle('active', !heatmapPopover.classList.contains('hidden'));
     vrvpPopoverBtn.classList.toggle('active', !vrvpPopover.classList.contains('hidden'));
     smcPopoverBtn.classList.toggle('active', !smcPopover.classList.contains('hidden'));
+    flowPulsePopoverBtn.classList.toggle('active', !flowPulsePopover.classList.contains('hidden'));
     yehangsheCreditBtn.classList.toggle('active', !yehangshePopover.classList.contains('hidden'));
     mobNavLayers.classList.toggle('active', !mobileLayersSheet.classList.contains('hidden'));
     mobNavLevels.classList.toggle('active', !levelsPopover.classList.contains('hidden'));
@@ -2000,7 +2022,8 @@ function initToolbarControls(): void {
       !mobileMoreSheet.classList.contains('hidden') ||
         !yehangshePopover.classList.contains('hidden') ||
         !vrvpPopover.classList.contains('hidden') ||
-        !smcPopover.classList.contains('hidden'),
+        !smcPopover.classList.contains('hidden') ||
+        !flowPulsePopover.classList.contains('hidden'),
     );
   };
 
@@ -2035,6 +2058,7 @@ function initToolbarControls(): void {
   mobToggleStraddleAutofill.addEventListener('click', () => toggleStraddleAutofillBtn.click());
   mobToggleVrvp.addEventListener('click', () => toggleVrvpBtn.click());
   mobToggleSmc.addEventListener('click', () => toggleSmcBtn.click());
+  mobToggleFlowPulse.addEventListener('click', () => toggleFlowPulseBtn.click());
   mobVrvpSettingsBtn.addEventListener('click', () => {
     closeAllPopovers();
     vrvpPopover.classList.remove('hidden');
@@ -2042,6 +2066,10 @@ function initToolbarControls(): void {
   mobSmcSettingsBtn.addEventListener('click', () => {
     closeAllPopovers();
     smcPopover.classList.remove('hidden');
+  });
+  mobFlowPulseSettingsBtn.addEventListener('click', () => {
+    closeAllPopovers();
+    flowPulsePopover.classList.remove('hidden');
   });
   mobYhsKeysBtn.addEventListener('click', () => {
     closeAllPopovers();
@@ -2103,6 +2131,11 @@ function initToolbarControls(): void {
     const wasHidden = smcPopover.classList.contains('hidden');
     closeAllPopovers();
     if (wasHidden) smcPopover.classList.remove('hidden');
+  });
+  flowPulsePopoverBtn.addEventListener('click', () => {
+    const wasHidden = flowPulsePopover.classList.contains('hidden');
+    closeAllPopovers();
+    if (wasHidden) flowPulsePopover.classList.remove('hidden');
   });
   stockPickerBtn.addEventListener('click', () => {
     const wasHidden = stockPopover.classList.contains('hidden');
@@ -3140,6 +3173,79 @@ function initSmcControls(): void {
   });
 }
 
+let flowPulseController: FlowPulsePanelController | null = null;
+
+function initFlowPulseControls(): void {
+  let fpOpts: FlowPulseUiOptions = loadFlowPulseOptions();
+  const tracker = new FlowEventTracker();
+
+  const syncFpUi = (next: FlowPulseUiOptions) => {
+    fpOpts = next;
+    saveFlowPulseOptions(fpOpts);
+    toggleFlowPulseBtn.classList.toggle('active', fpOpts.enabled);
+    mobToggleFlowPulse.classList.toggle('active', fpOpts.enabled);
+    const pill = mobToggleFlowPulse.querySelector('.tv-sheet-pill');
+    if (pill) pill.textContent = fpOpts.enabled ? '开' : '关';
+    mobFlowPulseVal.textContent = fpOpts.enabled ? '开' : '关';
+    flowPulseController?.setOptions(fpOpts);
+    panel.setFlowPulseOptions(fpOpts);
+  };
+
+  const ingestResult = (res: ReturnType<typeof calculate_flow_pulse>) => {
+    const ev = tracker.ingest(res);
+    panel.setFlowPulseMarkers(tracker.getMarkers());
+    flowPulseController?.updateState(tracker.getLatest(), tracker.getLogs());
+    if (ev && fpOpts.enabled && fpOpts.soundEnabled) {
+      playFlowPulseChime(ev.resonanceTier);
+    }
+    return { result: res, event: ev };
+  };
+
+  flowPulseController = new FlowPulsePanelController(flowPulseChip, flowPulsePopover, fpOpts, {
+    onOptionsChange: (next) => syncFpUi(next),
+    onRunDemoReplay: () => {
+      if (!fpOpts.enabled) syncFpUi({ ...fpOpts, enabled: true });
+      tracker.reset();
+      const steps = runFlowPulseDemoReplay(panel.getDisplayBars());
+      for (const s of steps) {
+        ingestResult(s.result);
+      }
+    },
+    onClearHistory: () => {
+      tracker.reset();
+      panel.setFlowPulseMarkers([]);
+      flowPulseController?.updateState(null, []);
+    },
+    onJumpToEvent: (ev) => {
+      panel.focusTimestamp(ev.timeSec);
+    },
+    onClose: () => {
+      flowPulsePopover.classList.add('hidden');
+    },
+  });
+
+  syncFpUi(fpOpts);
+
+  toggleFlowPulseBtn.addEventListener('click', () => {
+    syncFpUi({ ...fpOpts, enabled: !fpOpts.enabled });
+  });
+
+  (window as unknown as { __flowPulse?: unknown }).__flowPulse = {
+    ingest: (generations: readonly FlowGeneration[], analytics?: FlowPulseAnalytics) =>
+      ingestResult(calculate_flow_pulse(generations, analytics)),
+    reset: () => {
+      tracker.reset();
+      panel.setFlowPulseMarkers([]);
+      flowPulseController?.updateState(null, []);
+    },
+    getState: () => ({
+      latest: tracker.getLatest(),
+      logs: tracker.getLogs(),
+      markers: tracker.getMarkers(),
+    }),
+  };
+}
+
 function initVrvpControls(): void {
   let vrvpOpts: VrvpOptions = loadVrvpOptions();
   let vrvpUi: VrvpSettingsPopover | null = null;
@@ -3358,6 +3464,7 @@ initHeatmapControls();
 initStraddleControls();
 initSmcControls();
 initVrvpControls();
+initFlowPulseControls();
 enforceStockExtrasPolicy();
 const applyInitProvider = (window as unknown as { __applyInitialProvider?: () => void })
   .__applyInitialProvider;

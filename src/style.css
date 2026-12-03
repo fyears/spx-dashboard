@@ -1872,3 +1872,153 @@ textarea {
     opacity: 1;
   }
 }
+
+
+/* ── Flow Pulse (四门脉冲) ── */
+.fp-status-chip {
+  position: fixed;
+  top: 76px;
+  right: 76px;
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--border);
+  box-shadow: 0 2px 8px rgba(19, 23, 34, 0.08);
+  backdrop-filter: blur(6px);
+  font-size: 11px;
+  color: var(--text);
+  pointer-events: auto;
+}
+
+.fp-chip-state {
+  font-weight: 700;
+}
+
+.fp-chip-state.is-call {
+  color: #059669;
+}
+
+.fp-chip-state.is-put {
+  color: #dc2626;
+}
+
+.fp-chip-gates {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-res-star {
+  color: #d97706;
+  font-weight: 800;
+}
+
+.fp-res-warn {
+  color: #ea580c;
+  font-weight: 800;
+}
+
+.fp-popover {
+  width: 380px;
+  max-width: calc(100vw - 24px);
+}
+
+.fp-pop-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fp-note {
+  font-size: 11px;
+  color: var(--muted);
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.fp-controls-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.fp-select-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fp-gates-summary {
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.fp-gates-detail {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-history-header {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.fp-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.fp-history-empty {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 8px 0;
+}
+
+.fp-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #ffffff;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.fp-history-row:hover {
+  background: #f1f5f9;
+}
+
+.fp-history-row.is-call .fp-hist-main {
+  color: #059669;
+  font-weight: 700;
+}
+
+.fp-history-row.is-put .fp-hist-main {
+  color: #dc2626;
+  font-weight: 700;
+}
+
+.fp-hist-spot,
+.fp-hist-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}

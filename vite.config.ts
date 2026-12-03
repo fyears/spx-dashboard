@@ -33,6 +33,7 @@ export default defineConfig({
       input: {
         main: resolve(rootDir, 'index.html'),
         visits: resolve(rootDir, 'visits.html'),
+        skewbot: resolve(rootDir, 'skewbot.html'),
       },
     },
   },

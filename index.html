@@ -57,6 +57,8 @@
             <button type="button" class="tv-tool-btn desktop-only" id="heatmap-popover-btn">热力图</button>
             <button type="button" class="tv-tool-btn desktop-only" id="vrvp-popover-btn">VRVP设置</button>
             <button type="button" class="tv-tool-btn desktop-only" id="smc-popover-btn">SMC设置</button>
+            <button type="button" class="tv-tool-btn desktop-only" id="flow-pulse-popover-btn">脉冲面板</button>
+            <a href="/skewbot.html" class="tv-tool-btn desktop-only" style="text-decoration:none" title="SPX Skewbot 波动率曲面分析（纯富途 · 零额度）">Skewbot</a>
             <span class="tv-sep desktop-only"></span>
             <button
               type="button"
@@ -118,6 +120,9 @@
           </button>
           <button type="button" class="tv-toggle-btn" id="toggle-smc-btn" title="叠加/关闭 Smart Money Concepts [LuxAlgo]">
             SMC
+          </button>
+          <button type="button" class="tv-toggle-btn" id="toggle-flow-pulse-btn" title="叠加/关闭全天因果四门「反转 / 点火」脉冲提示模块 (Flow Pulse)">
+            Flow Pulse
           </button>
           <button type="button" class="tv-toggle-btn" id="toggle-chart-mode-btn" title="切换 K线 / 分时面积图">
             K线
@@ -393,6 +398,8 @@
 
       <!-- Floating Smart Money Concepts [LuxAlgo] Settings Popover -->
       <div class="tv-popover smc-popover hidden" id="smc-popover"></div>
+      <div class="tv-popover fp-popover hidden" id="flow-pulse-popover"></div>
+      <div class="fp-status-chip hidden" id="flow-pulse-chip" title="Flow Pulse 当前四门脉冲状态"></div>
 
       <!-- Floating Single-Stock Picker Popover -->
       <div class="tv-popover stock-popover hidden" id="stock-popover" role="dialog" aria-label="个股切换">
@@ -608,6 +615,10 @@
                 <span>SMC [LuxAlgo]</span>
                 <span class="tv-sheet-pill">关</span>
               </button>
+              <button type="button" class="tv-sheet-toggle" id="mob-toggle-flow-pulse">
+                <span>Flow Pulse 脉冲</span>
+                <span class="tv-sheet-pill">关</span>
+              </button>
             </div>
           </div>
 
@@ -656,6 +667,10 @@
             <button type="button" class="tv-sheet-row-btn" id="mob-smc-settings-btn">
               <span class="tv-sheet-row-title">SMC [LuxAlgo] 参数设置</span>
               <span class="tv-meta-pill" id="mob-smc-val">关</span>
+            </button>
+            <button type="button" class="tv-sheet-row-btn" id="mob-flow-pulse-settings-btn">
+              <span class="tv-sheet-row-title">Flow Pulse 脉冲面板与回放</span>
+              <span class="tv-meta-pill" id="mob-flow-pulse-val">关</span>
             </button>
             <button type="button" class="tv-sheet-row-btn" id="mob-tz-toggle-btn">
               <span class="tv-sheet-row-title">图表时区</span>
