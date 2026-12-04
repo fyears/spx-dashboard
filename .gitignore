@@ -6,7 +6,8 @@ reports/
 report/
 .futu-dashboard-auth.json
 *.log
-extensions/
+extensions/*
+!extensions/.gitkeep
 __pycache__/
 *.pyc
 .env
