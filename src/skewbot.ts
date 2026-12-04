@@ -57,8 +57,30 @@ const etHmsFmt = new Intl.DateTimeFormat('en-GB', {
   hour12: false,
 });
 
+const etPartsFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
 function getEtToday(): string {
   return etDateFmt.format(Date.now());
+}
+
+function isRthEt(ms = Date.now()): boolean {
+  let wd = '', h = 0, m = 0, s = 0;
+  for (const p of etPartsFmt.formatToParts(ms)) {
+    if (p.type === 'weekday') wd = p.value;
+    else if (p.type === 'hour') h = Number(p.value) === 24 ? 0 : Number(p.value);
+    else if (p.type === 'minute') m = Number(p.value);
+    else if (p.type === 'second') s = Number(p.value);
+  }
+  if (wd === 'Sat' || wd === 'Sun') return false;
+  const sec = h * 3600 + m * 60 + s;
+  return sec >= 34200 && sec <= 57600;
 }
 
 const ctrl: ChartCtrlFlags = {
@@ -163,6 +185,7 @@ let sharedHoverMs: number | null = null;
 let expirations: SkewbotExpirationInfo[] = [];
 let historyDates: SkewbotHistoryDateInfo[] = [];
 let reviewDate: string | null = null; // null = Live today
+let offHoursDisplayDate: string | null = null;
 let session = loadLocalSession(getEtToday(), '');
 let latestFrame: SkewbotComputedFrame | null = null;
 let cachedTermChains: Record<string, SkewbotOptionContract[]> = {};
@@ -196,8 +219,8 @@ function saveLocalSession(s: SkewbotSessionState): void {
 
 function mergeSeriesPoints(a: SkewbotSeriesPoint[], b: SkewbotSeriesPoint[]): SkewbotSeriesPoint[] {
   const bySec = new Map<number, SkewbotSeriesPoint>();
-  for (const p of a) bySec.set(Math.floor(p.timeMs / 1000), p);
-  for (const p of b) bySec.set(Math.floor(p.timeMs / 1000), p);
+  for (const p of a) if (isRthEt(p.timeMs)) bySec.set(Math.floor(p.timeMs / 1000), p);
+  for (const p of b) if (isRthEt(p.timeMs)) bySec.set(Math.floor(p.timeMs / 1000), p);
   return Array.from(bySec.values()).sort((x, y) => x.timeMs - y.timeMs).slice(-2400);
 }
 
@@ -240,7 +263,7 @@ async function fetchBackendHistory(targetDate: string): Promise<void> {
     for (const sp of data.points) {
       try {
         const parsed = JSON.parse(sp.payloadJson) as SkewbotSeriesPoint;
-        if (parsed && typeof parsed.timeMs === 'number') {
+        if (parsed && typeof parsed.timeMs === 'number' && isRthEt(parsed.timeMs)) {
           loaded.push(parsed);
           savedTimeSecs.add(sp.timeSec);
         }
@@ -252,6 +275,11 @@ async function fetchBackendHistory(targetDate: string): Promise<void> {
       scrubberFollowLive = false;
       scrubberCursor = Math.max(0, loaded.length - 1);
       latestFrame = null;
+    } else if (!reviewDate && offHoursDisplayDate === targetDate) {
+      session = createEmptySessionState(targetDate, data.frontExpiry || '');
+      session.series = loaded;
+      scrubberFollowLive = true;
+      scrubberCursor = Math.max(0, loaded.length - 1);
     } else if (!reviewDate && loaded.length > 0) {
       if (!session.frontExpiry && data.frontExpiry) session.frontExpiry = data.frontExpiry;
       session.series = mergeSeriesPoints(session.series, loaded);
@@ -263,10 +291,10 @@ async function fetchBackendHistory(targetDate: string): Promise<void> {
 }
 
 async function flushPointsToBackend(force = false): Promise<void> {
-  if (reviewDate || !session.frontExpiry || session.series.length === 0) return;
+  if (reviewDate || offHoursDisplayDate !== null || !isRthEt(Date.now()) || !session.frontExpiry || session.series.length === 0) return;
   const now = Date.now();
   if (!force && now - lastDbFlushMs < 10_000) return;
-  const unsaved = session.series.filter((p) => !savedTimeSecs.has(Math.floor(p.timeMs / 1000)));
+  const unsaved = session.series.filter((p) => isRthEt(p.timeMs) && !savedTimeSecs.has(Math.floor(p.timeMs / 1000)));
   if (unsaved.length === 0) return;
   lastDbFlushMs = now;
   const batch = unsaved.slice(-80);
@@ -293,10 +321,11 @@ async function flushPointsToBackend(force = false): Promise<void> {
 }
 
 function getFilteredSeries(): SkewbotSeriesPoint[] {
+  const rth = session.series.filter((p) => isRthEt(p.timeMs));
   const spanMs = Number(timespanSelect.value || 0);
-  if (!(spanMs > 0) || session.series.length === 0) return session.series;
-  const cutoff = session.series[session.series.length - 1]!.timeMs - spanMs;
-  return session.series.filter((p) => p.timeMs >= cutoff);
+  if (!(spanMs > 0) || rth.length === 0) return rth;
+  const cutoff = rth[rth.length - 1]!.timeMs - spanMs;
+  return rth.filter((p) => p.timeMs >= cutoff);
 }
 
 function updateDiagnostics(pts: SkewbotSeriesPoint[], activeIdx: number): void {
@@ -325,7 +354,9 @@ function updateDiagnostics(pts: SkewbotSeriesPoint[], activeIdx: number): void {
   $<HTMLElement>('kpi-liq-pill').textContent = `Liq(压力): C ${f2(p.liquidity.otmCalls)} · P ${f2(p.liquidity.otmPuts)}`;
   $<HTMLElement>('sb-mode-note').textContent = reviewDate
     ? `历史回放 (${reviewDate}) · 当前帧 ${tStr} ET`
-    : `实时录制中 · 最近刷新 ${tStr} ET · 自动落库 SQLite/D1`;
+    : offHoursDisplayDate
+      ? `非 RTH 时段 · 显示最近交易日 ${offHoursDisplayDate} (09:30–16:00 ET)`
+      : `实时录制中 · 最近刷新 ${tStr} ET · 自动落库 SQLite/D1`;
 
   $<HTMLElement>('sub-tilt').textContent = `${tStr} ET · QC ${f3(p.tilt.callDealer)} / QP ${f3(p.tilt.putDealer)}`;
   $<HTMLElement>('sub-flex').textContent = `${tStr} ET · quote ${f2(p.flex.fullDealer)} · txn C ${f2(p.flex.callPaper)} / P ${f2(p.flex.putPaper)}`;
@@ -335,7 +366,9 @@ function updateDiagnostics(pts: SkewbotSeriesPoint[], activeIdx: number): void {
   $<HTMLElement>('sub-liq').textContent = `${tStr} ET · OTM C ${f2(p.liquidity.otmCalls)} / P ${f2(p.liquidity.otmPuts)}`;
 
   $<HTMLElement>('side-time').textContent = `${tStr} ET`;
-  $<HTMLElement>('side-regime-box').textContent = `${regime} · ${reviewDate ? `历史回放 (${reviewDate})` : '实时模式'}`;
+  $<HTMLElement>('side-regime-box').textContent = `${regime} · ${
+    reviewDate ? `历史回放 (${reviewDate})` : offHoursDisplayDate ? `非 RTH · 最近交易日 ${offHoursDisplayDate}` : '实时模式'
+  }`;
   $<HTMLElement>('side-call-tilt').textContent = `${f3(p.tilt.callDealer)} (T ${f3(p.tilt.callPaper)})`;
   $<HTMLElement>('side-put-tilt').textContent = `${f3(p.tilt.putDealer)} (T ${f3(p.tilt.putPaper)})`;
   $<HTMLElement>('side-call-rich').textContent = f3(p.tilt.callRichness);
@@ -443,6 +476,8 @@ async function fetchExpirations(): Promise<void> {
 
 async function pollSnapshot(forceTerm = false): Promise<void> {
   if (inFlight || reviewDate !== null) return;
+  const rthNow = isRthEt(Date.now());
+  if (!rthNow && !forceTerm) return;
   inFlight = true;
   try {
     if (expirations.length === 0) await fetchExpirations();
@@ -468,7 +503,17 @@ async function pollSnapshot(forceTerm = false): Promise<void> {
       data.chains = { ...cachedTermChains, [data.frontExpiry]: data.chains[data.frontExpiry] ?? [] };
     }
     const today = getEtToday();
-    if (session.sessionDate !== today || (session.frontExpiry && session.frontExpiry !== data.frontExpiry)) {
+    if (!rthNow) {
+      latestFrame = computeSkewbotFrame(data, createEmptySessionState(today, data.frontExpiry));
+      renderAll();
+      connDot.className = 'sb-dot';
+      authBanner.classList.add('hidden');
+      return;
+    }
+    if (offHoursDisplayDate !== null) {
+      offHoursDisplayDate = null;
+      session = loadLocalSession(today, data.frontExpiry);
+    } else if (session.sessionDate !== today || (session.frontExpiry && session.frontExpiry !== data.frontExpiry)) {
       session = createEmptySessionState(today, data.frontExpiry);
     } else if (!session.frontExpiry) {
       session.frontExpiry = data.frontExpiry;
@@ -737,9 +782,8 @@ $<HTMLButtonElement>('scrub-live-btn').addEventListener('click', () => {
   if (reviewDate !== null) {
     reviewDate = null;
     dateSelect.value = '__LIVE__';
-    session = loadLocalSession(getEtToday(), '');
     restartTimer();
-    void fetchBackendHistory(getEtToday()).then(() => pollSnapshot(true));
+    void initLiveSession();
   } else {
     renderAll();
   }
@@ -751,11 +795,11 @@ dateSelect.addEventListener('change', () => {
   if (val === '__LIVE__') {
     reviewDate = null;
     scrubberFollowLive = true;
-    session = loadLocalSession(getEtToday(), '');
     restartTimer();
-    void fetchBackendHistory(getEtToday()).then(() => pollSnapshot(true));
+    void initLiveSession();
   } else {
     reviewDate = val;
+    offHoursDisplayDate = null;
     restartTimer();
     void fetchBackendHistory(val);
   }
@@ -779,7 +823,27 @@ clearBtn.addEventListener('click', () => {
 });
 window.addEventListener('resize', renderAll);
 
+async function initLiveSession(): Promise<void> {
+  offHoursDisplayDate = null;
+  const today = getEtToday();
+  session = loadLocalSession(today, '');
+  renderAll();
+  await fetchBackendHistory(today);
+  if (!isRthEt(Date.now())) {
+    const latest = historyDates[0]?.sessionDate;
+    if (latest) {
+      offHoursDisplayDate = latest;
+      if (latest !== today || session.series.length === 0) {
+        await fetchBackendHistory(latest);
+      } else {
+        renderAll();
+      }
+    }
+  }
+  void pollSnapshot(true);
+}
+
 renderDateSelect();
 renderAll();
 restartTimer();
-void fetchBackendHistory(getEtToday()).then(() => pollSnapshot(true));
+void initLiveSession();
