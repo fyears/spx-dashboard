@@ -168,12 +168,20 @@ function drawYAxisGrid(
   if (refLine !== undefined && refLine >= minY && refLine <= maxY) {
     const ry = toY(refLine);
     ctx.save();
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.55)';
+    ctx.lineWidth = 1.15;
+    ctx.setLineDash([5, 4]);
     ctx.beginPath();
     ctx.moveTo(PAD.l, ry);
     ctx.lineTo(PAD.l + pw, ry);
     ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(2, ry - 6, PAD.l - 5, 12);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = 'bold 10px ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(fmt(refLine), PAD.l - 5, ry + 3);
     ctx.restore();
   }
   ctx.strokeStyle = '#182235';

@@ -613,7 +613,17 @@ function panRange(min: number, max: number, deltaNorm: number): AxisRange {
   return { min: min - shift, max: max - shift };
 }
 
+function clearAllHover(): void {
+  sharedHoverMs = null;
+  for (const k of Object.keys(canvases)) hovers[k] = { normX: 0, normY: 0, active: false };
+}
+
+function inPlotArea(lx: number, ly: number, b: RenderedBounds): boolean {
+  return lx >= CHART_PAD.l && lx <= b.w - CHART_PAD.r && ly >= CHART_PAD.t && ly <= b.h - CHART_PAD.b;
+}
+
 function resetViewZoom(view?: string): void {
+  clearAllHover();
   if (!view) {
     sharedTimeRange = null;
     for (const k of Object.keys(zooms)) delete zooms[k];
@@ -680,8 +690,13 @@ for (const [view, canvas] of Object.entries(canvases)) {
   canvas.addEventListener('mousemove', (ev) => {
     const r = canvas.getBoundingClientRect();
     const lx = ev.clientX - r.left, ly = ev.clientY - r.top;
-    hovers[view] = { normX: lx / Math.max(1, r.width), normY: ly / Math.max(1, r.height), active: true };
     const b = boundsMap[view];
+    if (b && !inPlotArea(lx, ly, b)) {
+      clearAllHover();
+      renderAll();
+      return;
+    }
+    hovers[view] = { normX: lx / Math.max(1, r.width), normY: ly / Math.max(1, r.height), active: true };
     if (TIME_VIEWS.has(view) && b) sharedHoverMs = b.xMin + clamp01((lx - CHART_PAD.l) / Math.max(1, b.pw)) * (b.xMax - b.xMin);
     renderAll();
   });
@@ -783,8 +798,12 @@ for (const [view, canvas] of Object.entries(canvases)) {
         else {
           lastTap = { view, at: Date.now() };
           const r = canvas.getBoundingClientRect(), b = touchDrag.b;
-          hovers[view] = { normX: touchDrag.sx / Math.max(1, r.width), normY: touchDrag.sy / Math.max(1, r.height), active: true };
-          if (TIME_VIEWS.has(view)) sharedHoverMs = b.xMin + clamp01((touchDrag.sx - CHART_PAD.l) / Math.max(1, b.pw)) * (b.xMax - b.xMin);
+          if (!inPlotArea(touchDrag.sx, touchDrag.sy, b)) {
+            clearAllHover();
+          } else {
+            hovers[view] = { normX: touchDrag.sx / Math.max(1, r.width), normY: touchDrag.sy / Math.max(1, r.height), active: true };
+            if (TIME_VIEWS.has(view)) sharedHoverMs = b.xMin + clamp01((touchDrag.sx - CHART_PAD.l) / Math.max(1, b.pw)) * (b.xMax - b.xMin);
+          }
           renderAll();
         }
       }
@@ -794,6 +813,14 @@ for (const [view, canvas] of Object.entries(canvases)) {
   canvas.addEventListener('touchend', endTouch);
   canvas.addEventListener('touchcancel', endTouch);
 }
+
+document.addEventListener('pointerdown', (ev) => {
+  if (ev.target instanceof HTMLCanvasElement) return;
+  if (sharedHoverMs !== null || Object.values(hovers).some((h) => h.active)) {
+    clearAllHover();
+    renderAll();
+  }
+});
 
 window.addEventListener('mousemove', (ev) => {
   if (!drag) return;
