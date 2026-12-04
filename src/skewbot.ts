@@ -629,6 +629,32 @@ function applyAxisDrag(d: NonNullable<typeof drag>, lx: number, ly: number): voi
   }
 }
 
+let pinch: { view: CanvasKey; b: RenderedBounds; dx0: number; dy0: number; dist0: number; mx0: number; my0: number } | null = null;
+let touchDrag: { view: CanvasKey; mode: DragMode | 'pending' | 'hpan'; sx: number; sy: number; moved: boolean; b: RenderedBounds } | null = null;
+let lastTap: { view: string; at: number } | null = null;
+
+function applyTouchPinch(p: NonNullable<typeof pinch>, dx: number, dy: number, dist: number, mx: number, my: number): void {
+  const z = (zooms[p.view] ??= {});
+  if (dy > dx * 1.45 && p.dy0 >= 24) {
+    const f = p.dy0 / Math.max(16, dy);
+    const ny = 1 - (p.my0 - CHART_PAD.t) / Math.max(1, p.b.ph);
+    const dny = (p.my0 - my) / Math.max(1, p.b.ph);
+    const yr = zoomRange(p.b.yMin, p.b.yMax, f, ny);
+    z.yRange = panRange(yr.min, yr.max, dny);
+    if (p.b.spotMin != null && p.b.spotMax != null) {
+      const sr = zoomRange(p.b.spotMin, p.b.spotMax, f, ny);
+      z.spotRange = panRange(sr.min, sr.max, dny);
+    }
+  } else {
+    const f = p.dist0 / Math.max(16, dist);
+    const nx = (p.mx0 - CHART_PAD.l) / Math.max(1, p.b.pw);
+    const dnx = (mx - p.mx0) / Math.max(1, p.b.pw);
+    const xr = zoomRange(p.b.xMin, p.b.xMax, f, nx);
+    const shifted = panRange(xr.min, xr.max, dnx);
+    if (TIME_VIEWS.has(p.view)) sharedTimeRange = shifted; else z.xRange = shifted;
+  }
+}
+
 for (const [view, canvas] of Object.entries(canvases)) {
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
   canvas.addEventListener('dblclick', () => resetViewZoom(view));
@@ -683,6 +709,71 @@ for (const [view, canvas] of Object.entries(canvases)) {
     }
     renderAll();
   }, { passive: false });
+  canvas.addEventListener('touchstart', (ev) => {
+    const b = boundsMap[view];
+    if (!b) return;
+    const r = canvas.getBoundingClientRect();
+    if (ev.touches.length === 2) {
+      ev.preventDefault();
+      const t0 = ev.touches[0]!, t1 = ev.touches[1]!;
+      const dx = Math.abs(t1.clientX - t0.clientX), dy = Math.abs(t1.clientY - t0.clientY);
+      pinch = {
+        view: view as CanvasKey, b, dx0: dx, dy0: dy, dist0: Math.max(16, Math.hypot(dx, dy)),
+        mx0: (t0.clientX + t1.clientX) * 0.5 - r.left, my0: (t0.clientY + t1.clientY) * 0.5 - r.top,
+      };
+      touchDrag = null;
+    } else if (ev.touches.length === 1) {
+      const lx = ev.touches[0]!.clientX - r.left, ly = ev.touches[0]!.clientY - r.top;
+      const mode: DragMode | 'pending' = lx < CHART_PAD.l ? 'yscale' : lx > b.w - CHART_PAD.r ? 'spotscale' : ly > b.h - CHART_PAD.b ? 'xscale' : 'pending';
+      if (mode !== 'pending') ev.preventDefault();
+      touchDrag = { view: view as CanvasKey, mode, sx: lx, sy: ly, moved: false, b };
+    }
+  }, { passive: false });
+  canvas.addEventListener('touchmove', (ev) => {
+    const r = canvas.getBoundingClientRect();
+    if (ev.touches.length === 2 && pinch?.view === view) {
+      ev.preventDefault();
+      const t0 = ev.touches[0]!, t1 = ev.touches[1]!;
+      const dx = Math.abs(t1.clientX - t0.clientX), dy = Math.abs(t1.clientY - t0.clientY);
+      applyTouchPinch(pinch, dx, dy, Math.hypot(dx, dy), (t0.clientX + t1.clientX) * 0.5 - r.left, (t0.clientY + t1.clientY) * 0.5 - r.top);
+      renderAll();
+    } else if (ev.touches.length === 1 && touchDrag?.view === view) {
+      const lx = ev.touches[0]!.clientX - r.left, ly = ev.touches[0]!.clientY - r.top;
+      if (Math.hypot(lx - touchDrag.sx, ly - touchDrag.sy) > 6) touchDrag.moved = true;
+      if (touchDrag.mode === 'pending') {
+        const adx = Math.abs(lx - touchDrag.sx), ady = Math.abs(ly - touchDrag.sy);
+        if (adx > 10 && adx > ady * 1.25) touchDrag.mode = 'hpan';
+        else if (ady > 10) { touchDrag = null; return; }
+        else return;
+      }
+      ev.preventDefault();
+      if (touchDrag.mode === 'hpan') {
+        const xr = panRange(touchDrag.b.xMin, touchDrag.b.xMax, (lx - touchDrag.sx) / Math.max(1, touchDrag.b.pw));
+        if (TIME_VIEWS.has(view)) sharedTimeRange = xr; else (zooms[view] ??= {}).xRange = xr;
+      } else {
+        applyAxisDrag({ view: touchDrag.view, mode: touchDrag.mode as DragMode, sx: touchDrag.sx, sy: touchDrag.sy, b: touchDrag.b }, lx, ly);
+      }
+      renderAll();
+    }
+  }, { passive: false });
+  const endTouch = (ev: TouchEvent) => {
+    if (ev.touches.length < 2) pinch = null;
+    if (ev.touches.length === 0 && touchDrag?.view === view) {
+      if (!touchDrag.moved) {
+        if (lastTap && lastTap.view === view && Date.now() - lastTap.at < 300) { lastTap = null; resetViewZoom(view); }
+        else {
+          lastTap = { view, at: Date.now() };
+          const r = canvas.getBoundingClientRect(), b = touchDrag.b;
+          hovers[view] = { normX: touchDrag.sx / Math.max(1, r.width), normY: touchDrag.sy / Math.max(1, r.height), active: true };
+          if (TIME_VIEWS.has(view)) sharedHoverMs = b.xMin + clamp01((touchDrag.sx - CHART_PAD.l) / Math.max(1, b.pw)) * (b.xMax - b.xMin);
+          renderAll();
+        }
+      }
+      touchDrag = null;
+    }
+  };
+  canvas.addEventListener('touchend', endTouch);
+  canvas.addEventListener('touchcancel', endTouch);
 }
 
 window.addEventListener('mousemove', (ev) => {

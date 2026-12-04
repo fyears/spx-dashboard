@@ -156,7 +156,7 @@ html, body {
 .sb-card-title span { font-size: 10px; color: var(--sb-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sb-card-ctrls { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
 .sb-canvas-wrap { position: relative; flex: 1; min-height: 220px; background: #060911; }
-.sb-canvas-wrap canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+.sb-canvas-wrap canvas { width: 100%; height: 100%; display: block; cursor: crosshair; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
 .sb-sidebar { display: flex; flex-direction: column; gap: 8px; }
 .sb-side-card {
   background: var(--sb-surface);
