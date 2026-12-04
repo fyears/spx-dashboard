@@ -14,7 +14,8 @@
           <a href="/" class="v-back-link">← 返回看板</a>
           <div class="v-title-wrap">
             <h1>访客与行为统计</h1>
-            <span class="v-privacy-pill">隐私保护 · 不展示 IP · 1 &lt;IP, UA&gt; = 1 人</span>
+            <span class="v-privacy-pill">仅登录后可查看 · 不展示 IP · 1 &lt;IP, UA&gt; = 1 人</span>
+            <span id="v-viewer-pill" class="v-user-pill hidden"></span>
           </div>
         </div>
         <div class="v-controls">
@@ -30,6 +31,10 @@
             <option value="-300">UTC-5 美东(EST)</option>
             <option value="0">UTC</option>
           </select>
+          <select id="user-filter" class="v-select" aria-label="按操作人筛选">
+            <option value="">全部操作人</option>
+            <option value="__anonymous__">未登录 / 匿名</option>
+          </select>
           <select id="action-filter" class="v-select" aria-label="按动作筛选">
             <option value="">全部动作</option>
           </select>
@@ -37,6 +42,7 @@
             <option value="">全部国家/地区</option>
           </select>
           <button type="button" id="refresh-btn" class="v-btn-primary">刷新</button>
+          <button type="button" id="logout-btn" class="v-btn-ghost">退出登录</button>
         </div>
       </header>
 
@@ -47,7 +53,7 @@
           <div class="v-kpi-card">
             <div class="v-kpi-label">独立访客 (人)</div>
             <div class="v-kpi-value" id="kpi-visitors">--</div>
-            <div class="v-kpi-sub" id="kpi-visitors-sub">按 &lt;IP, UA&gt; 去重</div>
+            <div class="v-kpi-sub" id="kpi-visitors-sub">已识别账号: -- · 按 &lt;IP, UA&gt; 去重</div>
           </div>
           <div class="v-kpi-card">
             <div class="v-kpi-label">访问网站次数</div>
@@ -115,6 +121,51 @@
                   </tr>
                 </thead>
                 <tbody id="daily-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <section class="v-two-col">
+          <article class="v-card">
+            <div class="v-card-head">
+              <h2>分操作人 / 账号统计</h2>
+              <span class="v-card-meta" id="user-meta">点击行可筛选</span>
+            </div>
+            <div class="v-table-wrap v-table-scroll">
+              <table class="v-table">
+                <thead>
+                  <tr>
+                    <th>操作人</th>
+                    <th class="num">独立人数</th>
+                    <th class="num">访问网站</th>
+                    <th class="num">总动作</th>
+                    <th>占比</th>
+                    <th>最近活跃</th>
+                  </tr>
+                </thead>
+                <tbody id="user-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="v-card">
+            <div class="v-card-head">
+              <h2>操作人 × 行为明细</h2>
+              <span class="v-card-meta" id="user-action-meta">按最近活跃排序 · 点击行可筛选</span>
+            </div>
+            <div class="v-table-wrap v-table-scroll">
+              <table class="v-table">
+                <thead>
+                  <tr>
+                    <th>最近时间</th>
+                    <th>操作人</th>
+                    <th>动作</th>
+                    <th class="num">独立人数</th>
+                    <th class="num">次数</th>
+                  </tr>
+                </thead>
+                <tbody id="user-action-tbody"></tbody>
               </table>
             </div>
           </article>

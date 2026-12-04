@@ -222,7 +222,7 @@ export interface ApiHooks {
   onAccountCredentialsChanged?: () => Promise<void> | void;
   onConfigChanged?: () => void;
   waitUntil?: (promise: Promise<unknown>) => void;
-  recordVisit?: (request: Request, action: VisitAction) => void;
+  recordVisit?: (request: Request, action: VisitAction, username?: string | null) => void;
 }
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -344,7 +344,7 @@ async function routeApiRequest(
       const val = typeof body.yehangsheApiKey === 'string' ? body.yehangsheApiKey.trim() : '';
       patch.yehangsheKeyEnc = val ? await encryptSecret(val, acc.masterSecret) : null;
       nextYhsKey = val || null;
-      hooks.recordVisit?.(request, 'yehangshe_market_key_save');
+      hooks.recordVisit?.(request, 'yehangshe_market_key_save', acc.username);
     }
 
     let nextHmKey = acc.yehangsheHeatmapApiKey;
@@ -355,7 +355,7 @@ async function routeApiRequest(
           : '';
       patch.yehangsheHeatmapKeyEnc = val ? await encryptSecret(val, acc.masterSecret) : null;
       nextHmKey = val || null;
-      hooks.recordVisit?.(request, 'yehangshe_heatmap_key_save');
+      hooks.recordVisit?.(request, 'yehangshe_heatmap_key_save', acc.username);
     }
 
     if (body.clearFutuOAuth) {
@@ -419,6 +419,7 @@ async function routeApiRequest(
     }
     const passwordHash = await hashPassword(next);
     await engine.store.updateAccountCredentials(acc.username, { passwordHash });
+    hooks.recordVisit?.(request, 'account_password_change', acc.username);
     return jsonResponse({ ok: true });
   }
 
@@ -475,9 +476,9 @@ async function routeApiRequest(
     }
     const source = url.searchParams.get('source');
     if (source === 'save_market_key') {
-      hooks.recordVisit?.(request, 'yehangshe_market_key_save');
+      hooks.recordVisit?.(request, 'yehangshe_market_key_save', hooks.account?.username);
     } else if (source === 'save_heatmap_key') {
-      hooks.recordVisit?.(request, 'yehangshe_heatmap_key_save');
+      hooks.recordVisit?.(request, 'yehangshe_heatmap_key_save', hooks.account?.username);
     }
     try {
       const quota = await engine.yehangshe.fetchDiscoverQuota(apiKey);
@@ -571,7 +572,7 @@ async function routeApiRequest(
   if (method === 'POST' && pathname === '/api/oauth/start') {
     try {
       const { authUrl, pending } = await engine.oauth.startReadOnlyFlow(url.origin);
-      hooks.recordVisit?.(request, 'futu_auth_start');
+      hooks.recordVisit?.(request, 'futu_auth_start', hooks.account?.username);
       return jsonResponse({ ok: true, authUrl, pending });
     } catch (err) {
       return jsonResponse(
@@ -593,7 +594,7 @@ async function routeApiRequest(
       }
       const oauthData = await engine.oauth.exchangeCode(body.code, body.state, body.pending ?? null);
       hooks.onOAuthAuthorized?.();
-      hooks.recordVisit?.(request, 'futu_auth_success');
+      hooks.recordVisit?.(request, 'futu_auth_success', hooks.account?.username);
       return jsonResponse({ ok: true, oauthData });
     } catch (err) {
       return jsonResponse(
@@ -757,7 +758,7 @@ async function routeApiRequest(
       } else {
         void job;
       }
-      hooks.recordVisit?.(request, 'manual_backfill_db');
+      hooks.recordVisit?.(request, 'manual_backfill_db', hooks.account?.username);
       return jsonResponse(
         {
           ok: true,
@@ -804,7 +805,7 @@ async function routeApiRequest(
     try {
       const body = (await request.json().catch(() => ({}))) as SaveLevelsRequest;
       const updated = await engine.saveKeyLevels(body);
-      hooks.recordVisit?.(request, 'update_levels');
+      hooks.recordVisit?.(request, 'update_levels', hooks.account?.username);
       return jsonResponse(updated);
     } catch (err) {
       return jsonResponse(
@@ -818,7 +819,7 @@ async function routeApiRequest(
     const symbol = (url.searchParams.get('symbol') ?? 'US..SPX').trim() || 'US..SPX';
     const date = url.searchParams.get('date') ?? undefined;
     const res = await engine.deleteKeyLevels(symbol, date);
-    hooks.recordVisit?.(request, 'update_levels');
+    hooks.recordVisit?.(request, 'update_levels', hooks.account?.username);
     return jsonResponse(res);
   }
 
@@ -962,7 +963,7 @@ async function routeApiRequest(
       return jsonResponse({ ok: false, error: 'Invalid backfill step request' }, 400);
     }
     if (body.isFirstStep && !body.cursor) {
-      hooks.recordVisit?.(request, 'manual_backfill_db');
+      hooks.recordVisit?.(request, 'manual_backfill_db', hooks.account?.username);
     }
     try {
       const result = await engine.runHeatmapBackfillStep(apiKey, {
@@ -1007,7 +1008,7 @@ async function routeApiRequest(
     });
     if (hooks.waitUntil) hooks.waitUntil(job);
     else void job;
-    hooks.recordVisit?.(request, 'manual_backfill_db');
+    hooks.recordVisit?.(request, 'manual_backfill_db', hooks.account?.username);
     return jsonResponse(
       {
         ok: true,
@@ -1026,7 +1027,7 @@ async function routeApiRequest(
     const provider = parseProvider(url.searchParams.get('provider'));
     const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
     if (url.searchParams.get('auto') !== '1') {
-      hooks.recordVisit?.(request, 'refresh_ticker');
+      hooks.recordVisit?.(request, 'refresh_ticker', hooks.account?.username);
     }
     try {
       return jsonResponse(
@@ -1048,7 +1049,7 @@ async function routeApiRequest(
     const scope = url.searchParams.get('scope') === 'minute' ? 'minute' : 'full';
     const includeSpy = url.searchParams.get('includeSpy') !== '0';
     if (url.searchParams.get('auto') !== '1') {
-      hooks.recordVisit?.(request, 'refresh_ticker');
+      hooks.recordVisit?.(request, 'refresh_ticker', hooks.account?.username);
     }
     if (provider === 'yehangshe') {
       const apiKey = getYehangsheApiKey(request, hooks, 'market');

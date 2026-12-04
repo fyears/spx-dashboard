@@ -325,6 +325,26 @@ function withHttpsSecurityHeaders(response: Response, isHttps: boolean): Respons
   });
 }
 
+async function fetchPrivateHtmlAsset(
+  assets: WorkerEnv['ASSETS'],
+  assetUrl: URL,
+  unavailableMsg: string,
+): Promise<Response> {
+  if (!assets) {
+    return new Response(unavailableMsg, { status: 404 });
+  }
+  const assetRes = await assets.fetch(new Request(assetUrl, { method: 'GET' }));
+  const headers = new Headers(assetRes.headers);
+  headers.set('Cache-Control', 'private, no-store');
+  headers.set('X-Robots-Tag', 'noindex, nofollow');
+  headers.set('X-Dashboard-Runtime', 'worker');
+  return new Response(assetRes.body, {
+    status: assetRes.status,
+    statusText: assetRes.statusText,
+    headers,
+  });
+}
+
 async function handleWorkerRequest(
   request: Request,
   env: WorkerEnv,
@@ -343,7 +363,8 @@ async function handleWorkerRequest(
     password: env.SITE_PASSWORD,
     failClosedIfUnset: true,
     rateLimitStore: visitStore,
-    recordVisit: (req, action) => recordVisitNonBlocking(visitStore, req, action, waitUntil),
+    recordVisit: (req, action, username) =>
+      recordVisitNonBlocking(visitStore, req, action, waitUntil, undefined, username),
   });
   if (authGate.response) {
     authGate.response.headers.set('X-Dashboard-Runtime', 'worker');
@@ -351,29 +372,45 @@ async function handleWorkerRequest(
   }
   const authUsername = authGate.username;
 
-  // Standalone visits analytics API (uses dedicated VISITS_DB only; never touches market/heatmap DBs)
+  // Standalone visits analytics API (strictly requires authenticated session; never touches market/heatmap DBs)
   if (request.method === 'GET' && url.pathname === '/api/visits/stats') {
-    const res = await handleVisitsStatsRequest(url, visitStore);
+    if (!authUsername) {
+      return new Response(
+        JSON.stringify({ ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' }),
+        {
+          status: 401,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Site-Auth-Required': '1',
+            'X-Dashboard-Runtime': 'worker',
+          },
+        },
+      );
+    }
+    const res = await handleVisitsStatsRequest(url, visitStore, authUsername);
     res.headers.set('X-Dashboard-Runtime', 'worker');
     return res;
   }
 
-  // Serve /visits subpage (does not count as main site visit)
-  // Pass clean `/visits` path so Cloudflare Static Assets resolves `visits.html` directly without a `.html` -> `/visits` redirect loop.
-  if (request.method === 'GET' && (url.pathname === '/visits' || url.pathname === '/visits/')) {
-    if (env.ASSETS) {
-      const assetUrl = new URL('/visits', url.origin);
-      return env.ASSETS.fetch(new Request(assetUrl, request));
+  // Serve /visits subpage (login-only; clean `/visits` asset lookup avoids `.html` -> `/visits` redirect loop)
+  if (
+    request.method === 'GET' &&
+    (url.pathname === '/visits' || url.pathname === '/visits/' || url.pathname === '/visits.html')
+  ) {
+    if (!authUsername) {
+      return new Response('Unauthorized', { status: 401, headers: { 'Cache-Control': 'no-store' } });
     }
-    return new Response('Visits page assets unavailable.', { status: 404 });
+    recordVisitNonBlocking(visitStore, request, 'visit_visits', waitUntil, undefined, authUsername);
+    return fetchPrivateHtmlAsset(env.ASSETS, new URL('/visits', url.origin), 'Visits page assets unavailable.');
   }
 
-  if (request.method === 'GET' && (url.pathname === '/skewbot' || url.pathname === '/skewbot/')) {
-    if (env.ASSETS) {
-      const assetUrl = new URL('/skewbot', url.origin);
-      return env.ASSETS.fetch(new Request(assetUrl, request));
-    }
-    return new Response('Skewbot page assets unavailable.', { status: 404 });
+  if (
+    request.method === 'GET' &&
+    (url.pathname === '/skewbot' || url.pathname === '/skewbot/' || url.pathname === '/skewbot.html')
+  ) {
+    recordVisitNonBlocking(visitStore, request, 'visit_skewbot', waitUntil, undefined, authUsername);
+    return fetchPrivateHtmlAsset(env.ASSETS, new URL('/skewbot', url.origin), 'Skewbot page assets unavailable.');
   }
 
   // Collector DO live WebSocket hub + control/status/skewbot endpoints
@@ -402,6 +439,7 @@ async function handleWorkerRequest(
     if (!stub) {
       return Response.json({ ok: false, error: 'MARKET_COLLECTOR binding unavailable' }, { status: 503 });
     }
+    recordVisitNonBlocking(visitStore, request, 'collector_control', waitUntil, undefined, authUsername);
     const res = await stub.fetch('https://collector/internal/control', {
       method: 'POST',
       headers: request.headers,
@@ -532,7 +570,8 @@ async function handleWorkerRequest(
       onOAuthLogout: () => notifyCollectorReload(env, waitUntil),
       onAccountCredentialsChanged: () => notifyCollectorReload(env, waitUntil),
       waitUntil,
-      recordVisit: (req, action) => recordVisitNonBlocking(visitStore, req, action, waitUntil),
+      recordVisit: (req, action, username) =>
+        recordVisitNonBlocking(visitStore, req, action, waitUntil, undefined, username ?? authUsername),
     });
     if (apiRes) {
       apiRes.headers.set('X-Dashboard-Runtime', 'worker');
@@ -542,7 +581,7 @@ async function handleWorkerRequest(
 
   // Backend-only site visit tracking for main HTML entrypoints
   if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
-    recordVisitNonBlocking(visitStore, request, 'visit_site', waitUntil);
+    recordVisitNonBlocking(visitStore, request, 'visit_site', waitUntil, undefined, authUsername);
   }
 
   if (env.ASSETS) {

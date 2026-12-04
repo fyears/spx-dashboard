@@ -436,7 +436,10 @@ async function bootstrap(): Promise<void> {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
 
     let authUsername: string | null = 'local';
-    if (SITE_PASSWORD || AUTH_BOOTSTRAP_USER) {
+    const authEnabled = Boolean(
+      SITE_PASSWORD || AUTH_BOOTSTRAP_USER || process.env.ACCOUNT_SECRET?.trim(),
+    );
+    if (authEnabled) {
       const fallbackIp = req.socket.remoteAddress ?? undefined;
       let authReq: Request;
       if ((req.method ?? 'GET').toUpperCase() === 'POST' && url.pathname === '/api/auth/login') {
@@ -457,8 +460,8 @@ async function bootstrap(): Promise<void> {
         failClosedIfUnset: false,
         fallbackIp,
         rateLimitStore: visitStore,
-        recordVisit: (request, action) =>
-          recordVisitNonBlocking(visitStore, request, action, undefined, fallbackIp),
+        recordVisit: (request, action, username) =>
+          recordVisitNonBlocking(visitStore, request, action, undefined, fallbackIp, username),
       });
       if (authGate.response) {
         await writeWebResponse(authGate.response, res);
@@ -524,6 +527,19 @@ async function bootstrap(): Promise<void> {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/collector/control') {
+      const miniHeaders = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) miniHeaders.set(k, v.join(', '));
+        else if (typeof v === 'string') miniHeaders.set(k, v);
+      }
+      recordVisitNonBlocking(
+        visitStore,
+        new Request(url, { method: 'POST', headers: miniHeaders }),
+        'collector_control',
+        undefined,
+        req.socket.remoteAddress ?? undefined,
+        authUsername,
+      );
       await writeWebResponse(
         Response.json({ ok: true, action: 'noop-node-local' }),
         res,
@@ -545,7 +561,17 @@ async function bootstrap(): Promise<void> {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/visits/stats') {
-      const webRes = await handleVisitsStatsRequest(url, visitStore);
+      if (authEnabled && !authUsername) {
+        await writeWebResponse(
+          Response.json(
+            { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+            { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+          ),
+          res,
+        );
+        return;
+      }
+      const webRes = await handleVisitsStatsRequest(url, visitStore, authUsername);
       await writeWebResponse(webRes, res);
       return;
     }
@@ -592,8 +618,15 @@ async function bootstrap(): Promise<void> {
             scheduleNextSync();
             broadcastSymbolAware(engine, 'snapshot');
           },
-          recordVisit: (request, action) =>
-            recordVisitNonBlocking(visitStore, request, action, undefined, fallbackIp),
+          recordVisit: (request, action, username) =>
+            recordVisitNonBlocking(
+              visitStore,
+              request,
+              action,
+              undefined,
+              fallbackIp,
+              username ?? authUsername,
+            ),
         });
         if (webRes) {
           await writeWebResponse(webRes, res);
@@ -606,19 +639,30 @@ async function bootstrap(): Promise<void> {
       }
     }
 
-    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
-      const miniHeaders = new Headers();
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (Array.isArray(v)) miniHeaders.set(k, v.join(', '));
-        else if (typeof v === 'string') miniHeaders.set(k, v);
+    if (req.method === 'GET') {
+      const pageAction =
+        url.pathname === '/' || url.pathname === '/index.html'
+          ? 'visit_site'
+          : url.pathname === '/visits' || url.pathname === '/visits/' || url.pathname === '/visits.html'
+            ? 'visit_visits'
+            : url.pathname === '/skewbot' || url.pathname === '/skewbot/' || url.pathname === '/skewbot.html'
+              ? 'visit_skewbot'
+              : null;
+      if (pageAction) {
+        const miniHeaders = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (Array.isArray(v)) miniHeaders.set(k, v.join(', '));
+          else if (typeof v === 'string') miniHeaders.set(k, v);
+        }
+        recordVisitNonBlocking(
+          visitStore,
+          new Request(url, { method: 'GET', headers: miniHeaders }),
+          pageAction,
+          undefined,
+          req.socket.remoteAddress ?? undefined,
+          authUsername,
+        );
       }
-      recordVisitNonBlocking(
-        visitStore,
-        new Request(url, { method: 'GET', headers: miniHeaders }),
-        'visit_site',
-        undefined,
-        req.socket.remoteAddress ?? undefined,
-      );
     }
 
     serveStatic(url.pathname, res);
@@ -627,9 +671,9 @@ async function bootstrap(): Promise<void> {
   server.listen(PORT, HOST, () => {
     console.log(`[spx-dashboard] Pure-cloud WS+REST dashboard ready at http://${HOST}:${PORT}`);
     console.log(
-      SITE_PASSWORD
-        ? '[site-auth] Password gate ENABLED via SITE_PASSWORD.'
-        : '[site-auth] SITE_PASSWORD not set; running in open local dev mode.',
+      SITE_PASSWORD || AUTH_BOOTSTRAP_USER || process.env.ACCOUNT_SECRET?.trim()
+        ? '[site-auth] Auth gate ENABLED.'
+        : '[site-auth] Auth secret/password not set; running in open local dev mode.',
     );
   });
 

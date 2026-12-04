@@ -1,5 +1,5 @@
 import type { VisitAction } from '../shared/types.ts';
-import { extractRequestVisitorInfo } from './store/visitsTypes.ts';
+import { extractRequestVisitorInfo, sanitizeUsername } from './store/visitsTypes.ts';
 import type { VisitStore } from './store/visitsTypes.ts';
 
 /**
@@ -12,12 +12,14 @@ export function recordVisitNonBlocking(
   action: VisitAction,
   waitUntil?: (promise: Promise<unknown>) => void,
   fallbackIp?: string,
+  username?: string | null,
 ): void {
   if (!visitStore) return;
   try {
     const { ip, ua, country } = extractRequestVisitorInfo(request, fallbackIp);
+    const cleanUser = sanitizeUsername(username);
     const task = visitStore
-      .record({ ip, ua, country, action, tsMs: Date.now() })
+      .record({ ip, ua, country, action, username: cleanUser, tsMs: Date.now() })
       .catch(() => {
         // Swallow analytics storage errors so main dashboard is never affected
       });
@@ -32,6 +34,7 @@ export function recordVisitNonBlocking(
 export async function handleVisitsStatsRequest(
   url: URL,
   visitStore: VisitStore | null | undefined,
+  viewerUsername?: string | null,
 ): Promise<Response> {
   if (!visitStore) {
     return new Response(
@@ -40,7 +43,7 @@ export async function handleVisitsStatsRequest(
         status: 503,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
+          'Cache-Control': 'private, no-store',
         },
       },
     );
@@ -66,6 +69,8 @@ export async function handleVisitsStatsRequest(
 
   const actionParam = url.searchParams.get('action')?.trim() || null;
   const countryParam = url.searchParams.get('country')?.trim().toUpperCase() || null;
+  const userParam = url.searchParams.get('user')?.trim() || null;
+  const cleanViewer = sanitizeUsername(viewerUsername) || null;
 
   try {
     const stats = await visitStore.getStats({
@@ -73,12 +78,14 @@ export async function handleVisitsStatsRequest(
       tzOffsetMin,
       action: actionParam,
       country: countryParam,
+      user: userParam,
     });
+    stats.viewerUsername = cleanViewer;
     return new Response(JSON.stringify(stats), {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
+        'Cache-Control': 'private, no-store',
       },
     });
   } catch (err) {
@@ -88,7 +95,7 @@ export async function handleVisitsStatsRequest(
         status: 500,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
+          'Cache-Control': 'private, no-store',
         },
       },
     );

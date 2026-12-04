@@ -7,7 +7,7 @@ import {
 } from './accountCrypto.ts';
 import type { MarketStore } from './store/types.ts';
 import type { AuthRateLimitRecord, AuthRateLimitStore } from './store/visitsTypes.ts';
-import { extractRequestVisitorInfo } from './store/visitsTypes.ts';
+import { extractRequestVisitorInfo, sanitizeUsername } from './store/visitsTypes.ts';
 
 export const AUTH_COOKIE_NAME = 'spx_site_auth';
 export const SESSION_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
@@ -373,7 +373,7 @@ export interface SiteAuthGateOptions {
   password?: string | null;
   allowLegacySinglePassword?: boolean;
   failClosedIfUnset: boolean;
-  recordVisit?: (request: Request, action: VisitAction) => void;
+  recordVisit?: (request: Request, action: VisitAction, username?: string | null) => void;
   fallbackIp?: string;
   rateLimitStore?: AuthRateLimitStore | null;
   nowMs?: () => number;
@@ -410,6 +410,8 @@ export async function handleSiteAuthGate(
   }
 
   if (method === 'POST' && pathname === '/api/auth/logout') {
+    const currentUser = await verifySessionCookieUser(request, sessionSecret);
+    opts.recordVisit?.(request, 'auth_logout', currentUser ?? '');
     return {
       response: jsonNoStore(
         { ok: true },
@@ -421,7 +423,28 @@ export async function handleSiteAuthGate(
   }
 
   if (method === 'POST' && pathname === '/api/auth/login') {
-    opts.recordVisit?.(request, 'auth_password_attempt');
+    let submittedUser = '';
+    let submittedPassword = '';
+    const contentLen = Number(request.headers.get('content-length') ?? 0);
+    if (!Number.isFinite(contentLen) || contentLen <= 4096) {
+      try {
+        const rawText = await request.text();
+        if (rawText.length <= 4096) {
+          const body = JSON.parse(rawText) as { username?: unknown; password?: unknown } | null;
+          if (body && typeof body.username === 'string') {
+            submittedUser = sanitizeUsername(body.username);
+          }
+          if (body && typeof body.password === 'string') {
+            submittedPassword = body.password;
+          }
+        }
+      } catch {
+        submittedUser = '';
+        submittedPassword = '';
+      }
+    }
+
+    opts.recordVisit?.(request, 'auth_password_attempt', submittedUser);
     const nowMs = opts.nowMs ? opts.nowMs() : Date.now();
     const { ip } = extractRequestVisitorInfo(request, opts.fallbackIp);
     const ipKey = `ip:${ip}`;
@@ -434,7 +457,7 @@ export async function handleSiteAuthGate(
 
     if (globalRec && globalRec.lockedUntilMs > nowMs) {
       const retryAfterSec = Math.max(1, Math.ceil((globalRec.lockedUntilMs - nowMs) / 1000));
-      opts.recordVisit?.(request, 'auth_password_fail');
+      opts.recordVisit?.(request, 'auth_password_fail', submittedUser);
       return {
         response: jsonNoStore(
           {
@@ -451,7 +474,7 @@ export async function handleSiteAuthGate(
 
     if (ipRec && ipRec.lockedUntilMs > nowMs) {
       const retryAfterSec = Math.max(1, Math.ceil((ipRec.lockedUntilMs - nowMs) / 1000));
-      opts.recordVisit?.(request, 'auth_password_fail');
+      opts.recordVisit?.(request, 'auth_password_fail', submittedUser);
       return {
         response: jsonNoStore(
           {
@@ -464,21 +487,6 @@ export async function handleSiteAuthGate(
         ),
         username: null,
       };
-    }
-
-    let submittedUser = '';
-    let submittedPassword = '';
-    try {
-      const body = (await request.json()) as { username?: unknown; password?: unknown } | null;
-      if (body && typeof body.username === 'string') {
-        submittedUser = body.username.trim();
-      }
-      if (body && typeof body.password === 'string') {
-        submittedPassword = body.password;
-      }
-    } catch {
-      submittedUser = '';
-      submittedPassword = '';
     }
 
     let authedUser: string | null = null;
@@ -502,7 +510,7 @@ export async function handleSiteAuthGate(
 
     if (authedUser) {
       await safeDeleteRateLimit(store, ipKey);
-      opts.recordVisit?.(request, 'auth_password_success');
+      opts.recordVisit?.(request, 'auth_password_success', authedUser);
       const expSec = Math.floor(nowMs / 1000) + SESSION_TTL_SEC;
       const token = await signAccountSessionToken(sessionSecret, authedUser, expSec);
       return {
@@ -549,7 +557,7 @@ export async function handleSiteAuthGate(
       safeUpsertRateLimit(store, nextGlobalRec),
     ]);
 
-    opts.recordVisit?.(request, 'auth_password_fail');
+    opts.recordVisit?.(request, 'auth_password_fail', submittedUser);
     const delayMs = opts.failDelayMs ?? DEFAULT_FAIL_DELAY_MS;
     if (delayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -598,8 +606,14 @@ export async function handleSiteAuthGate(
     return { response: null, username: verifiedUser };
   }
 
-  if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-    opts.recordVisit?.(request, 'visit_site');
+  if (method === 'GET') {
+    if (pathname === '/' || pathname === '/index.html') {
+      opts.recordVisit?.(request, 'visit_site', '');
+    } else if (pathname === '/visits' || pathname === '/visits/' || pathname === '/visits.html') {
+      opts.recordVisit?.(request, 'visit_visits', '');
+    } else if (pathname === '/skewbot' || pathname === '/skewbot/' || pathname === '/skewbot.html') {
+      opts.recordVisit?.(request, 'visit_skewbot', '');
+    }
   }
 
   const accept = request.headers.get('accept') ?? '';

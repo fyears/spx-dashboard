@@ -1,11 +1,21 @@
 import { VISIT_ACTIONS } from '../shared/types.ts';
 import type { VisitStatsResponse } from '../shared/types.ts';
+import { installApiAuthFetchInterceptor } from './apiAuth.ts';
+
+installApiAuthFetchInterceptor();
+
+const ANONYMOUS_USER_FILTER = '__anonymous__';
 
 const ACTION_LABELS: Record<string, string> = {
   visit_site: '访问网站',
-  auth_password_attempt: '尝试输入密码',
-  auth_password_success: '输入密码成功',
-  auth_password_fail: '输入密码失败',
+  visit_visits: '查看访客统计',
+  visit_skewbot: '访问 Skewbot',
+  auth_password_attempt: '尝试登录',
+  auth_password_success: '登录成功',
+  auth_password_fail: '登录失败',
+  auth_logout: '退出登录',
+  account_password_change: '修改账号密码',
+  collector_control: '控制采集器 DO',
   futu_auth_start: '授权 Futu',
   futu_auth_success: '授权 Futu 成功',
   yehangshe_market_key_save: '夜航社行情 Key 保存',
@@ -41,6 +51,13 @@ function escapeHtml(raw: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function formatUserBadge(username: string): string {
+  if (!username) {
+    return '<span class="v-actor-badge anon">未登录 / 历史匿名</span>';
+  }
+  return `<span class="v-actor-badge">${escapeHtml(username)}</span>`;
 }
 
 function summarizeUa(ua: string): string {
@@ -156,12 +173,16 @@ function renderBarChart(
 
 const rangeSeg = document.getElementById('range-seg') as HTMLElement;
 const tzSelect = document.getElementById('tz-select') as HTMLSelectElement;
+const userFilterEl = document.getElementById('user-filter') as HTMLSelectElement;
 const actionFilterEl = document.getElementById('action-filter') as HTMLSelectElement;
 const countryFilterEl = document.getElementById('country-filter') as HTMLSelectElement;
 const refreshBtn = document.getElementById('refresh-btn') as HTMLButtonElement;
+const logoutBtn = document.getElementById('logout-btn') as HTMLButtonElement;
+const viewerPill = document.getElementById('v-viewer-pill') as HTMLElement;
 const errorEl = document.getElementById('v-error') as HTMLElement;
 
 const kpiVisitors = document.getElementById('kpi-visitors') as HTMLElement;
+const kpiVisitorsSub = document.getElementById('kpi-visitors-sub') as HTMLElement;
 const kpiSiteVisits = document.getElementById('kpi-site-visits') as HTMLElement;
 const kpiSiteVisitors = document.getElementById('kpi-site-visitors') as HTMLElement;
 const kpiActions = document.getElementById('kpi-actions') as HTMLElement;
@@ -173,6 +194,8 @@ const kpiFirstTs = document.getElementById('kpi-first-ts') as HTMLElement;
 
 const hourlyMeta = document.getElementById('hourly-meta') as HTMLElement;
 const dailyMeta = document.getElementById('daily-meta') as HTMLElement;
+const userMeta = document.getElementById('user-meta') as HTMLElement;
+const userActionMeta = document.getElementById('user-action-meta') as HTMLElement;
 const agentMeta = document.getElementById('agent-meta') as HTMLElement;
 
 const hourlyChart = document.getElementById('hourly-chart') as HTMLElement;
@@ -180,11 +203,14 @@ const dailyChart = document.getElementById('daily-chart') as HTMLElement;
 
 const hourlyTbody = document.getElementById('hourly-tbody') as HTMLElement;
 const dailyTbody = document.getElementById('daily-tbody') as HTMLElement;
+const userTbody = document.getElementById('user-tbody') as HTMLElement;
+const userActionTbody = document.getElementById('user-action-tbody') as HTMLElement;
 const actionTbody = document.getElementById('action-tbody') as HTMLElement;
 const countryTbody = document.getElementById('country-tbody') as HTMLElement;
 const agentTbody = document.getElementById('agent-tbody') as HTMLElement;
 
 let selectedDays = 7;
+let selectedUser = '';
 let selectedAction = '';
 let selectedCountry = '';
 
@@ -197,7 +223,15 @@ for (const act of VISIT_ACTIONS) {
 
 function renderStats(data: VisitStatsResponse): void {
   const tz = data.tzOffsetMin;
+  if (data.viewerUsername) {
+    viewerPill.textContent = `当前账号: ${data.viewerUsername}`;
+    viewerPill.classList.remove('hidden');
+  } else {
+    viewerPill.classList.add('hidden');
+  }
+
   kpiVisitors.textContent = data.overview.uniqueVisitors.toLocaleString();
+  kpiVisitorsSub.textContent = `已识别账号: ${data.overview.usersCount.toLocaleString()} 个 · 按 <IP, UA> 去重`;
   kpiSiteVisits.textContent = data.overview.siteVisits.toLocaleString();
   kpiSiteVisitors.textContent = `独立访问人: ${data.overview.siteVisitVisitors.toLocaleString()}`;
   kpiActions.textContent = data.overview.totalActions.toLocaleString();
@@ -253,6 +287,59 @@ function renderStats(data: VisitStatsResponse): void {
               <td class="num">${d.totalActions.toLocaleString()}</td>
             </tr>`,
           )
+          .join('');
+
+  // Users (actors)
+  const existingUserValues = new Set(Array.from(userFilterEl.options).map((o) => o.value));
+  for (const u of data.byUser) {
+    if (!u.username || existingUserValues.has(u.username)) continue;
+    const opt = document.createElement('option');
+    opt.value = u.username;
+    opt.textContent = u.username;
+    userFilterEl.appendChild(opt);
+    existingUserValues.add(u.username);
+  }
+  const byUser = data.byUser ?? [];
+  userMeta.textContent = `共 ${byUser.length} 个操作身份 · 点击行可筛选`;
+  const maxUserCnt = Math.max(1, ...byUser.map((u) => u.totalActions));
+  userTbody.innerHTML =
+    byUser.length === 0
+      ? '<tr><td colspan="6" class="v-empty-row">暂无操作人记录</td></tr>'
+      : byUser
+          .map((u) => {
+            const filterKey = u.username || ANONYMOUS_USER_FILTER;
+            const pct = Math.round((u.totalActions / maxUserCnt) * 100);
+            const activeCls = selectedUser === filterKey ? ' selected' : '';
+            return `<tr class="clickable${activeCls}" data-filter-user="${escapeHtml(filterKey)}">
+              <td>${formatUserBadge(u.username)}</td>
+              <td class="num"><strong>${u.uniqueVisitors.toLocaleString()}</strong></td>
+              <td class="num">${u.siteVisits.toLocaleString()}</td>
+              <td class="num">${u.totalActions.toLocaleString()}</td>
+              <td class="v-bar-cell"><div class="v-bar-track"><div class="v-bar-fill" style="width:${pct}%"></div></div></td>
+              <td>${escapeHtml(formatTs(u.lastTs, tz))}</td>
+            </tr>`;
+          })
+          .join('');
+
+  // User × Action breakdown
+  const byUserAction = data.byUserAction ?? [];
+  userActionMeta.textContent = `最近 ${byUserAction.length} 条组合 · 点击行可筛选`;
+  userActionTbody.innerHTML =
+    byUserAction.length === 0
+      ? '<tr><td colspan="5" class="v-empty-row">暂无操作明细</td></tr>'
+      : byUserAction
+          .map((ua) => {
+            const filterKey = ua.username || ANONYMOUS_USER_FILTER;
+            const activeCls = selectedUser === filterKey ? ' selected' : '';
+            const zh = ACTION_LABELS[ua.action] ?? ua.action;
+            return `<tr class="clickable${activeCls}" data-filter-user="${escapeHtml(filterKey)}">
+              <td>${escapeHtml(formatTs(ua.lastTs, tz))}</td>
+              <td>${formatUserBadge(ua.username)}</td>
+              <td><span class="v-action-code">${escapeHtml(ua.action)}</span><span class="v-action-zh">${escapeHtml(zh)}</span></td>
+              <td class="num"><strong>${ua.uniqueVisitors.toLocaleString()}</strong></td>
+              <td class="num">${ua.totalActions.toLocaleString()}</td>
+            </tr>`;
+          })
           .join('');
 
   // Actions
@@ -330,10 +417,17 @@ async function loadStats(): Promise<void> {
     const params = new URLSearchParams();
     params.set('days', String(selectedDays));
     params.set('tzOffsetMin', tzSelect.value);
+    if (selectedUser) params.set('user', selectedUser);
     if (selectedAction) params.set('action', selectedAction);
     if (selectedCountry) params.set('country', selectedCountry);
 
-    const res = await fetch(`/api/visits/stats?${params.toString()}`);
+    const res = await fetch(`/api/visits/stats?${params.toString()}`, {
+      credentials: 'same-origin',
+    });
+    if (res.status === 401) {
+      window.location.reload();
+      return;
+    }
     const data = (await res.json()) as VisitStatsResponse & { error?: string };
     if (!res.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
@@ -345,6 +439,12 @@ async function loadStats(): Promise<void> {
   } finally {
     refreshBtn.disabled = false;
   }
+}
+
+function toggleUserFilter(userKey: string): void {
+  selectedUser = selectedUser === userKey ? '' : userKey;
+  userFilterEl.value = selectedUser;
+  void loadStats();
 }
 
 rangeSeg.addEventListener('click', (ev) => {
@@ -359,6 +459,11 @@ rangeSeg.addEventListener('click', (ev) => {
 
 tzSelect.addEventListener('change', () => void loadStats());
 
+userFilterEl.addEventListener('change', () => {
+  selectedUser = userFilterEl.value;
+  void loadStats();
+});
+
 actionFilterEl.addEventListener('change', () => {
   selectedAction = actionFilterEl.value;
   void loadStats();
@@ -367,6 +472,18 @@ actionFilterEl.addEventListener('change', () => {
 countryFilterEl.addEventListener('change', () => {
   selectedCountry = countryFilterEl.value;
   void loadStats();
+});
+
+userTbody.addEventListener('click', (ev) => {
+  const row = (ev.target as HTMLElement).closest<HTMLElement>('tr[data-filter-user]');
+  if (!row) return;
+  toggleUserFilter(row.dataset.filterUser ?? '');
+});
+
+userActionTbody.addEventListener('click', (ev) => {
+  const row = (ev.target as HTMLElement).closest<HTMLElement>('tr[data-filter-user]');
+  if (!row) return;
+  toggleUserFilter(row.dataset.filterUser ?? '');
 });
 
 actionTbody.addEventListener('click', (ev) => {
@@ -388,5 +505,14 @@ countryTbody.addEventListener('click', (ev) => {
 });
 
 refreshBtn.addEventListener('click', () => void loadStats());
+
+logoutBtn.addEventListener('click', async () => {
+  logoutBtn.disabled = true;
+  try {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+  } finally {
+    window.location.reload();
+  }
+});
 
 void loadStats();

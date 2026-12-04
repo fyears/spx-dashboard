@@ -530,9 +530,14 @@ export interface HeatmapBackfillStepResponse {
 
 export type VisitAction =
   | 'visit_site'
+  | 'visit_visits'
+  | 'visit_skewbot'
   | 'auth_password_attempt'
   | 'auth_password_success'
   | 'auth_password_fail'
+  | 'auth_logout'
+  | 'account_password_change'
+  | 'collector_control'
   | 'futu_auth_start'
   | 'futu_auth_success'
   | 'yehangshe_market_key_save'
@@ -543,9 +548,14 @@ export type VisitAction =
 
 export const VISIT_ACTIONS: readonly VisitAction[] = [
   'visit_site',
+  'visit_visits',
+  'visit_skewbot',
   'auth_password_attempt',
   'auth_password_success',
   'auth_password_fail',
+  'auth_logout',
+  'account_password_change',
+  'collector_control',
   'futu_auth_start',
   'futu_auth_success',
   'yehangshe_market_key_save',
@@ -562,6 +572,7 @@ export interface VisitOverviewStats {
   siteVisitVisitors: number;
   countriesCount: number;
   agentsCount: number;
+  usersCount: number;
   firstTs: number | null;
   lastTs: number | null;
 }
@@ -604,11 +615,31 @@ export interface VisitActionStat {
   lastTs: number;
 }
 
+export interface VisitUserStat {
+  username: string;
+  uniqueVisitors: number;
+  totalActions: number;
+  siteVisits: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+export interface VisitUserActionStat {
+  username: string;
+  action: string;
+  uniqueVisitors: number;
+  totalActions: number;
+  firstTs: number;
+  lastTs: number;
+}
+
 export interface VisitStatsResponse {
   rangeDays: number; // 0 = all time
   tzOffsetMin: number;
   actionFilter: string | null;
   countryFilter: string | null;
+  userFilter: string | null;
+  viewerUsername: string | null;
   generatedAtMs: number;
   backendName: string;
   overview: VisitOverviewStats;
@@ -617,6 +648,8 @@ export interface VisitStatsResponse {
   byCountry: VisitCountryStat[];
   byAgent: VisitAgentStat[];
   byAction: VisitActionStat[];
+  byUser: VisitUserStat[];
+  byUserAction: VisitUserActionStat[];
 }
 
 /** SPX / SPY / QQQ plus any bare stock ticker (nearest-weekly ATM straddle). */

@@ -94,6 +94,15 @@ body {
   border-radius: 999px;
 }
 
+.v-user-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
 .v-controls {
   display: flex;
   align-items: center;
@@ -152,6 +161,28 @@ body {
 }
 
 .v-btn-primary:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.v-btn-ghost {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.v-btn-ghost:hover {
+  border-color: var(--down);
+  color: var(--down);
+}
+
+.v-btn-ghost:disabled {
   opacity: 0.6;
   cursor: wait;
 }
@@ -347,6 +378,23 @@ body {
   font-size: 11.5px;
   color: var(--muted);
   margin-left: 6px;
+}
+
+.v-actor-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  white-space: nowrap;
+}
+
+.v-actor-badge.anon {
+  color: var(--muted);
+  background: #edf0f7;
+  font-weight: 500;
 }
 
 .v-country-code {
