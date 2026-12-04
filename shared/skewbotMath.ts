@@ -760,10 +760,17 @@ export function reconstructReplayFrame(
     frontContracts = curveSnapPt.curveSnapshot.map((n) => mkBase(n.k, n.r === 'C' ? 'CALL' : 'PUT', n.o === 1, n.d, n.p, n.b, n.a, null));
   } else {
     curveMode = 'FDV历史还原';
+    const sqrtT = Math.max(Math.sqrt(Math.max(1e-5, tYears)), 0.012);
     frontContracts = FDV_REPLAY_NODES.flatMap((n) => {
       const iv = pt.fdvRaw[n.key] ?? pt.fdvSmoothed[n.key];
       if (iv === null || !(iv > 0)) return [];
-      const k = Math.round((pt.spot * Math.exp(n.z * iv * Math.sqrt(Math.max(1e-5, tYears)))) / 5) * 5;
+      const k = Math.round(pt.spot * Math.exp(n.z * iv * sqrtT) * 10) / 10;
+      if (n.key === 'ATM') {
+        return [
+          mkBase(k, 'PUT', true, iv, null, null, null, -0.5),
+          mkBase(k, 'CALL', true, iv, null, null, null, 0.5),
+        ];
+      }
       return [mkBase(k, n.right, true, iv, null, null, null, n.delta)];
     });
   }
@@ -772,7 +779,11 @@ export function reconstructReplayFrame(
     : liveFrame?.termNodes.length
       ? liveFrame.termNodes.map((n, idx) => (n.expiry === exp || idx === 0 ? { ...n, deltas: pt.fdvRaw } : n))
       : [{ expiry: exp, dteDays: 0, deltas: pt.fdvRaw }];
-  const termMode = termSnapPt?.termSnapshot ? '历史快照' : liveFrame?.termNodes.length ? '0DTE联动' : '0DTE历史';
+  const termMode = termSnapPt?.termSnapshot
+    ? '历史快照'
+    : liveFrame?.termNodes.length
+      ? '0DTE联动(旧数据无历史多期限)'
+      : '仅0DTE历史';
   const ivs = pts.slice(0, activeIdx + 1).map((x) => x.atmStraddleIv).filter((v): v is number => v !== null);
   return {
     curveMode,

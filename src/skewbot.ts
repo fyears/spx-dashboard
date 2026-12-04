@@ -95,6 +95,7 @@ const ctrl: ChartCtrlFlags = {
   flexTxn: true,
   flexPeaks: true,
   flexGex: false,
+  flexBars: false,
   flexSpot: true,
   shearFull: false,
   shearQuote: true,
@@ -127,6 +128,7 @@ const CTRL_MAP: Record<string, keyof ChartCtrlFlags> = {
   'flex-full': 'flexFull',
   'flex-peaks': 'flexPeaks',
   'flex-gex': 'flexGex',
+  'flex-bars': 'flexBars',
   'flex-spot': 'flexSpot',
   'shear-full': 'shearFull',
   'shear-peaks': 'shearPeaks',
@@ -275,7 +277,6 @@ async function fetchBackendHistory(targetDate: string): Promise<void> {
       session.series = loaded;
       scrubberFollowLive = false;
       scrubberCursor = Math.max(0, loaded.length - 1);
-      latestFrame = null;
     } else if (!reviewDate && offHoursDisplayDate === targetDate) {
       session = createEmptySessionState(targetDate, data.frontExpiry || '');
       session.series = loaded;
@@ -875,15 +876,31 @@ $<HTMLButtonElement>('scrub-next-btn').addEventListener('click', () => {
 });
 scrubPlayBtn.addEventListener('click', () => {
   if (playTimer !== null) { stopPlay(); return; }
+  const initPts = getFilteredSeries();
+  if (initPts.length < 2) return;
   scrubberFollowLive = false;
-  if (scrubberCursor >= getFilteredSeries().length - 1) scrubberCursor = 0;
+  if (scrubberCursor >= initPts.length - 1) scrubberCursor = 0;
+  let playSimTimeMs = initPts[scrubberCursor]!.timeMs;
   scrubPlayBtn.textContent = '⏸ Pause';
   playTimer = window.setInterval(() => {
-    const maxIdx = Math.max(0, getFilteredSeries().length - 1);
-    if (scrubberCursor >= maxIdx) { stopPlay(); return; }
-    scrubberCursor += 1;
+    const pts = getFilteredSeries();
+    if (pts.length === 0) { stopPlay(); return; }
+    const totalSpanMs = Math.max(60_000, pts[pts.length - 1]!.timeMs - pts[0]!.timeMs);
+    const stepMs = Math.max(5_000, totalSpanMs / 250);
+    playSimTimeMs += stepMs;
+    let nextIdx = scrubberCursor;
+    while (nextIdx + 1 < pts.length && pts[nextIdx + 1]!.timeMs <= playSimTimeMs) {
+      nextIdx += 1;
+    }
+    if (nextIdx >= pts.length - 1) {
+      scrubberCursor = pts.length - 1;
+      renderAll();
+      stopPlay();
+      return;
+    }
+    scrubberCursor = nextIdx;
     renderAll();
-  }, 220);
+  }, 100);
 });
 $<HTMLButtonElement>('scrub-live-btn').addEventListener('click', () => {
   stopPlay();

@@ -26,6 +26,7 @@ export interface ChartCtrlFlags {
   flexTxn: boolean;
   flexPeaks: boolean;
   flexGex: boolean;
+  flexBars: boolean;
   flexSpot: boolean;
   shearFull: boolean;
   shearQuote: boolean;
@@ -644,7 +645,7 @@ export function renderFlexChart(
     fmtY: (v) => v.toFixed(2),
     refLine: 1.0,
     alarmLine: ctrl.flexPeaks ? 1.25 : undefined,
-    impulseBars: true,
+    impulseBars: ctrl.flexBars,
     showSpot: ctrl.flexSpot,
     showGex: ctrl.flexGex,
     peakKind: ctrl.flexPeaks ? 'flex' : undefined,
