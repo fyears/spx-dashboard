@@ -1,5 +1,6 @@
 import type {
   CandleBar,
+  ChartSymbol,
   GammaRegime,
   HeatmapTicker,
   OpeningDealerGexRecord,
@@ -7,6 +8,7 @@ import type {
   YehangsheQuotaInfo,
   YehangsheStreamTokenResponse,
 } from '../shared/types.ts';
+import { isStockSymbol, normalizeStockTicker } from '../shared/types.ts';
 
 const API_BASE = 'https://api.yehangshe.com';
 
@@ -54,22 +56,26 @@ export function classifyGammaRegime(totalGexUsd: number | null | undefined): Gam
   return totalGexUsd > 0 ? 'POS_GAMMA' : 'NEG_GAMMA';
 }
 
-export function isYehangsheSupportedSymbol(sym: TrackedSymbol): boolean {
-  return sym === 'US..SPX' || sym === 'US.SPY' || sym === 'US.QQQ';
+export function isYehangsheSupportedSymbol(sym: string): boolean {
+  return sym === 'US..SPX' || sym === 'US.SPY' || sym === 'US.QQQ' || isStockSymbol(sym);
 }
 
-export function coerceYehangsheSymbol(sym: TrackedSymbol): TrackedSymbol {
+export function coerceYehangsheSymbol(sym: TrackedSymbol): TrackedSymbol;
+export function coerceYehangsheSymbol(sym: ChartSymbol): ChartSymbol;
+export function coerceYehangsheSymbol(sym: ChartSymbol): ChartSymbol {
   if (isYehangsheSupportedSymbol(sym)) return sym;
   if (sym === 'US..NDX' || sym === 'US.NQmain') return 'US.QQQ';
   return 'US..SPX';
 }
 
-export function toYehangsheTicker(sym: TrackedSymbol): 'SPX' | 'SPY' | 'QQQ' {
-  const ticker = SYMBOL_TO_TICKER[sym];
-  if (!ticker) {
-    throw new YehangsheApiError(`Yehangshe does not support symbol ${sym} (only SPX/SPY/QQQ)`, 400, 'UNSUPPORTED_SYMBOL');
+export function toYehangsheTicker(sym: ChartSymbol | string): string {
+  const direct = SYMBOL_TO_TICKER[sym as TrackedSymbol];
+  if (direct) return direct;
+  if (isStockSymbol(sym)) {
+    const bare = normalizeStockTicker(sym);
+    if (bare) return bare;
   }
-  return ticker;
+  throw new YehangsheApiError(`Yehangshe does not support symbol ${sym}`, 400, 'UNSUPPORTED_SYMBOL');
 }
 
 /**
@@ -307,10 +313,37 @@ export class YehangsheRestClient {
   }
 
   /**
-   * Fetches up to 400 most-recent 1m candles via GET /v1/stocks/ohlc/{ticker}?candle_size=1m.
-   * Only costs 1 unit total AND includes premarket + regular + postmarket sessions for SPY/QQQ!
+   * Free / lightweight cash index price check (1 unit) via GET /v1/stocks/index-price-now/{ticker}.
    */
-  async fetchLatestOhlc1m(apiKey: string, symbol: TrackedSymbol): Promise<CandleBar[]> {
+  async fetchIndexPriceNow(
+    apiKey: string,
+    ticker: 'SPX' | 'VIX' | 'RUT' | 'XSP' = 'SPX',
+  ): Promise<{ price: number; eventTsMs: number; recvTsMs: number } | null> {
+    const { data } = await this.request<{
+      index_points?: number;
+      price?: number;
+      as_of?: string;
+    }>('GET', `/v1/stocks/index-price-now/${encodeURIComponent(ticker)}`, apiKey, undefined, 1);
+    const recvTsMs = Date.now();
+    const px = typeof data.index_points === 'number' ? data.index_points : data.price;
+    if (typeof px !== 'number' || !Number.isFinite(px) || px <= 0) return null;
+    const parsed = data.as_of ? Date.parse(data.as_of) : NaN;
+    return {
+      price: px,
+      eventTsMs: Number.isFinite(parsed) ? parsed : recvTsMs,
+      recvTsMs,
+    };
+  }
+
+  /**
+   * Fetches up to 400 most-recent 1m candles via GET /v1/stocks/ohlc/{ticker}?candle_size=1m.
+   * Only costs 1 unit total AND includes premarket + regular + postmarket sessions for SPY/QQQ/stocks!
+   */
+  async fetchLatestOhlc1m(
+    apiKey: string,
+    symbol: ChartSymbol,
+    maxRetries = 5,
+  ): Promise<CandleBar[]> {
     if (symbol === 'US..SPX') return [];
     const ticker = toYehangsheTicker(symbol);
     const { data } = await this.request<{ bars?: RawOhlcBar[] }>(
@@ -318,8 +351,9 @@ export class YehangsheRestClient {
       `/v1/stocks/ohlc/${encodeURIComponent(ticker)}`,
       apiKey,
       { candle_size: '1m' },
-      5,
+      maxRetries,
     );
+    const recvTsMs = Date.now();
     const byTime = new Map<number, CandleBar>();
     for (const row of data.bars ?? []) {
       const tsRaw = row.bar_start ?? row.bar_at;
@@ -334,6 +368,7 @@ export class YehangsheRestClient {
         low: typeof row.low_usd === 'number' ? row.low_usd : row.close_usd,
         close: row.close_usd,
         volume: typeof row.volume_shares === 'number' ? row.volume_shares : 0,
+        recvTsMs,
       });
     }
     return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
@@ -346,11 +381,12 @@ export class YehangsheRestClient {
    */
   async fetchBarsRange(
     apiKey: string,
-    symbol: TrackedSymbol,
+    symbol: ChartSymbol,
     interval: '1m' | '1d',
     fromDate: string,
     toDate: string,
     maxPagesPerChunk = 12,
+    requestMaxRetries = 6,
   ): Promise<{ bars: CandleBar[]; rangeTooDeep: boolean }> {
     const ticker = toYehangsheTicker(symbol);
     const todayEt = formatEtDate(Date.now());
@@ -387,8 +423,9 @@ export class YehangsheRestClient {
               limit: 1000,
               cursor,
             },
-            6,
+            requestMaxRetries,
           );
+          const recvTsMs = Date.now();
           const rows = data.bars ?? [];
           for (const row of rows) {
             if (!row.bar_at || typeof row.close_usd !== 'number') continue;
@@ -405,6 +442,7 @@ export class YehangsheRestClient {
               low: typeof row.low_usd === 'number' ? row.low_usd : row.close_usd,
               close: row.close_usd,
               volume: typeof row.volume_shares === 'number' ? row.volume_shares : 0,
+              recvTsMs,
             });
           }
 
@@ -453,6 +491,7 @@ export class YehangsheRestClient {
         creditsUsed: 1;
         etag: string | null;
         generatedAt: string;
+        recvTsMs: number;
         sessionDate: string;
         spotUsd: number | null;
         expirations: string[];
@@ -477,6 +516,7 @@ export class YehangsheRestClient {
       headers,
       signal: AbortSignal.timeout(15_000),
     });
+    const recvTsMs = Date.now();
 
     const respEtag = res.headers.get('etag') ?? (etag ?? null);
     if (res.status === 304) {
@@ -544,6 +584,7 @@ export class YehangsheRestClient {
       creditsUsed: 1,
       etag: respEtag,
       generatedAt,
+      recvTsMs,
       sessionDate,
       spotUsd,
       expirations,
@@ -693,6 +734,7 @@ export class YehangsheRestClient {
       },
       signal: AbortSignal.timeout(15_000),
     });
+    const recvTsMs = Date.now();
 
     const text = await res.text();
     let parsed: RawEnvelope<{
@@ -807,6 +849,7 @@ export class YehangsheRestClient {
       },
       signal: AbortSignal.timeout(15_000),
     });
+    const recvTsMs = Date.now();
 
     const text = await res.text();
     type Raw1mRow = {
@@ -913,12 +956,14 @@ export class YehangsheRestClient {
           : null,
       regime: classifyGammaRegime(chosen.total),
       source: 'yehangshe-1m',
+      recvTsMs,
       closeSnapshotAt: null,
       closeSnapshotTimeEt: null,
       closeTotalGexUsd: null,
       closeSpotUsd: null,
       closeRegime: null,
       closeSource: null,
+      closeRecvTsMs: null,
     };
 
     return {

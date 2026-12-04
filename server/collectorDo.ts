@@ -1,0 +1,2388 @@
+import {
+  calculate_flow_pulse,
+  type FlowGeneration,
+  type FlowPulseResult,
+  type FlowStrikeRecord,
+} from '../shared/flowPulse/index.ts';
+import {
+  computeSkewbotFrame,
+  createEmptySessionState,
+  expiryToYears,
+  solveImpliedVol,
+  type SkewbotComputedFrame,
+  type SkewbotFlowStrikeSample,
+  type SkewbotFlowWindowInput,
+  type SkewbotSessionState,
+} from '../shared/skewbotMath.ts';
+import {
+  DEFAULT_HEATMAP_WATCHLIST,
+  DEFAULT_SPOT_WATCHLIST,
+  isStockSymbol,
+  normalizeStockTicker,
+  type AtmStraddlePoint,
+  type CandleBar,
+  type ChartSymbol,
+  type CollectorStatusResponse,
+  type CollectorWsStatus,
+  type HeatmapBucketRecord,
+  type HeatmapTicker,
+  type OpeningDealerGexRecord,
+  type SkewbotOptionContract,
+  type SkewbotSpxSnapshotResponse,
+  type StoredSkewbotPoint,
+} from '../shared/types.ts';
+import { WsBarAggregator } from '../shared/wsBarAggregator.ts';
+import { decryptSecret, encryptSecret } from './accountCrypto.ts';
+import { normalizeWatchlist } from './apiCore.ts';
+import {
+  buildSpxw0dteContracts,
+  computeNextCollectorWakeMs,
+  getEtClockSnapshot,
+  getUsMarketWindowState,
+  parseOccContract,
+} from './marketSchedule.ts';
+import { FutuOAuthManager, type OAuthTokenPersistence, type StoredOAuthData } from './oauth.ts';
+import {
+  writeArchiveBatch,
+  type ArchiveStreamName,
+  type BiTemporalArchiveEntry,
+  type R2BucketLike,
+} from './r2Archive.ts';
+import { createD1BindingStore, type D1DatabaseLike } from './store/d1Store.ts';
+import { createD1BindingHeatmapStore } from './store/heatmapD1Store.ts';
+import { computeTradingDaysDte } from './store/heatmapTypes.ts';
+import type { MarketStore, StoredAccountRecord } from './store/types.ts';
+import { classifyGammaRegime, formatEtDate, YehangsheRestClient } from './yehangsheRest.ts';
+
+export interface CollectorDoEnv {
+  DB: D1DatabaseLike;
+  HEATMAP_DB?: D1DatabaseLike;
+  ARCHIVE_R2?: R2BucketLike;
+  ACCOUNT_SECRET?: string;
+  SITE_PASSWORD?: string;
+}
+
+interface CfWebSocket {
+  accept(): void;
+  send(data: string | ArrayBuffer): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: string, listener: (ev: unknown) => void): void;
+  serializeAttachment?(data: unknown): void;
+  deserializeAttachment?(): unknown;
+}
+
+interface DurableObjectStorageLike {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put(key: string, value: unknown): Promise<void>;
+  setAlarm(scheduledTimeMs: number | Date): Promise<void>;
+  getAlarm(): Promise<number | null>;
+  deleteAlarm(): Promise<void>;
+}
+
+interface DurableObjectStateLike {
+  id: { toString(): string };
+  storage: DurableObjectStorageLike;
+  acceptWebSocket(ws: WebSocket, tags?: string[]): void;
+  getWebSockets(tag?: string): WebSocket[];
+  setWebSocketAutoResponse?(pair: unknown): void;
+  blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T>;
+  abort?(reason?: string): void;
+}
+
+interface NbboQuote {
+  occNoPrefix: string;
+  expiry: string;
+  right: 'CALL' | 'PUT';
+  strike: number;
+  bid: number;
+  ask: number;
+  mid: number;
+  bidSize: number;
+  askSize: number;
+  eventTsMs: number;
+  recvTsMs: number;
+}
+
+interface FlowRecentEvent {
+  strike: number;
+  right: 'CALL' | 'PUT';
+  buyUsd: number;
+  sellUsd: number;
+  ivDecimal: number | null;
+  recvTsMs: number;
+}
+
+interface CumFlowStrikeState {
+  strike: number;
+  right: 'C' | 'P';
+  cumBuyUsd: number;
+  cumSellUsd: number;
+  cumBuyVol: number;
+  cumSellVol: number;
+  askSweep: boolean;
+  bidSweep: boolean;
+}
+
+interface DailyCollectorStats {
+  date: string;
+  activeSec: number;
+  estEgressBytes: number;
+  d1RowsWritten: number;
+  r2Puts: number;
+  r2BytesWritten: number;
+  nbboRowsArchived: number;
+  flowRowsArchived: number;
+  tickRowsArchived: number;
+  heatmapCreditsUsed: number;
+  capTrippedReason: string | null;
+}
+
+const DAILY_LIMITS = {
+  activeSecLimit: 86_400,
+  estEgressLimitBytes: 15 * 1024 * 1024 * 1024, // 15 GB safety margin under Yehangshe 20 GB/day
+  d1RowsLimit: 80_000,
+  r2PutsLimit: 25_000,
+} as const;
+
+const VALID_CHANNELS = new Set(['ticks', 'skewbot', 'flow', 'heatmap', 'status']);
+const FUTU_WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
+const YEHANGSHE_STREAM_HTTP = 'https://stream.yehangshe.com/v1/stream';
+const YEHANGSHE_FLOW_HTTP = 'https://stream.yehangshe.com/v1/flow/stream';
+
+function emptyDailyStats(date: string): DailyCollectorStats {
+  return {
+    date,
+    activeSec: 0,
+    estEgressBytes: 0,
+    d1RowsWritten: 0,
+    r2Puts: 0,
+    r2BytesWritten: 0,
+    nbboRowsArchived: 0,
+    flowRowsArchived: 0,
+    tickRowsArchived: 0,
+    heatmapCreditsUsed: 0,
+    capTrippedReason: null,
+  };
+}
+
+function toChartSymbolFromTicker(ticker: string): ChartSymbol | null {
+  const clean = ticker.trim().toUpperCase();
+  if (!clean) return null;
+  if (clean === 'SPX') return 'US..SPX';
+  if (clean === 'NDX') return 'US..NDX';
+  if (clean === 'SPY') return 'US.SPY';
+  if (clean === 'QQQ') return 'US.QQQ';
+  if (clean === 'ESMAIN' || clean === 'ES') return 'US.ESmain';
+  if (clean === 'NQMAIN' || clean === 'NQ') return 'US.NQmain';
+  const stock = normalizeStockTicker(clean);
+  if (stock) return `US.${stock}`;
+  return null;
+}
+
+function normalizeWsEventTimeMs(raw: unknown, fallbackMs: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 10_000_000_000 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const num = Number(raw);
+    if (Number.isFinite(num) && num > 0) {
+      return num < 10_000_000_000 ? num * 1000 : num;
+    }
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallbackMs;
+}
+
+function normalizeHeatmapTickerList(rawList: readonly string[]): HeatmapTicker[] {
+  const out: HeatmapTicker[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const clean = item.trim().toUpperCase();
+    if (!clean || seen.has(clean)) continue;
+    if (clean === 'SPX' || clean === 'SPY' || clean === 'QQQ' || /^[A-Z][A-Z0-9.-]{0,9}$/.test(clean)) {
+      seen.add(clean);
+      out.push(clean as HeatmapTicker);
+    }
+  }
+  return out.length > 0 ? out : ([...DEFAULT_HEATMAP_WATCHLIST] as HeatmapTicker[]);
+}
+
+class AccountFutuTokenPersistence implements OAuthTokenPersistence {
+  private readonly getAccountUsername: () => string | null;
+  private readonly getStore: () => MarketStore;
+  private readonly getMasterSecret: () => string;
+
+  constructor(
+    getAccountUsername: () => string | null,
+    getStore: () => MarketStore,
+    getMasterSecret: () => string,
+  ) {
+    this.getAccountUsername = getAccountUsername;
+    this.getStore = getStore;
+    this.getMasterSecret = getMasterSecret;
+  }
+
+  async load(): Promise<StoredOAuthData | null> {
+    const username = this.getAccountUsername();
+    if (!username) return null;
+    const acc = await this.getStore().getAccount(username);
+    if (!acc?.futuOAuthEnc) return null;
+    const plain = await decryptSecret(acc.futuOAuthEnc, this.getMasterSecret());
+    if (!plain) return null;
+    try {
+      const parsed = JSON.parse(plain) as Partial<StoredOAuthData>;
+      if (parsed && parsed.accessToken && parsed.refreshToken) {
+        return parsed as StoredOAuthData;
+      }
+    } catch {
+      // ignore invalid payload
+    }
+    return null;
+  }
+
+  async save(data: StoredOAuthData): Promise<void> {
+    const username = this.getAccountUsername();
+    if (!username) return;
+    const enc = await encryptSecret(JSON.stringify(data), this.getMasterSecret());
+    await this.getStore().updateAccountCredentials(username, { futuOAuthEnc: enc });
+  }
+
+  async clear(): Promise<void> {
+    const username = this.getAccountUsername();
+    if (!username) return;
+    await this.getStore().updateAccountCredentials(username, { futuOAuthEnc: null });
+  }
+}
+
+export class MarketCollectorDO {
+  private readonly ctx: DurableObjectStateLike;
+  private readonly env: CollectorDoEnv;
+  private readonly store: MarketStore;
+  private readonly heatmapStore: ReturnType<typeof createD1BindingHeatmapStore>;
+  private readonly yehangshe = new YehangsheRestClient();
+  private readonly futuOAuth: FutuOAuthManager;
+
+  // Credentials & Watchlists
+  private accountUsername: string | null = null;
+  private accountLoadedAtMs = 0;
+  private yehangsheApiKey: string | null = null;
+  private yehangsheHeatmapKey: string | null = null;
+  private hasFutuOAuth = false;
+  private spotWatchlist: string[] = [...DEFAULT_SPOT_WATCHLIST];
+  private heatmapWatchlist: HeatmapTicker[] = [...DEFAULT_HEATMAP_WATCHLIST];
+
+  // Runtime state
+  private forceWakeUntilMs = 0;
+  private loopRunning = false;
+  private nextAlarmMs: number | null = null;
+  private activeTickTimer: ReturnType<typeof setInterval> | null = null;
+  private d1FlushTimer: ReturnType<typeof setInterval> | null = null;
+  private slowFlushTimer: ReturnType<typeof setInterval> | null = null;
+  private activeLoopTickAtMs = 0;
+  private dailyStats: DailyCollectorStats = emptyDailyStats(formatEtDate(Date.now()));
+
+  // Outbound WS handles
+  private streamWs: WebSocket | null = null;
+  private streamWsState: CollectorWsStatus = 'sleeping';
+  private streamWsDetail = 'Idle';
+  private streamConnectAttempt = 0;
+  private streamRetryAfterMs = 0;
+
+  private flowWs: WebSocket | null = null;
+  private flowWsState: CollectorWsStatus = 'sleeping';
+  private flowWsDetail = 'Idle';
+  private flowConnectAttempt = 0;
+  private flowRetryAfterMs = 0;
+
+  private futuWs: WebSocket | null = null;
+  private futuWsState: CollectorWsStatus = 'sleeping';
+  private futuWsDetail = 'Idle';
+  private futuAuthed = false;
+  private futuRetryAfterMs = 0;
+
+  private streamReadyForSub = false;
+  private streamSubIsRth = false;
+  private streamSubEtDate = '';
+  private flowSubEtDate = '';
+
+  // Market data & Skewbot accumulators
+  private readonly barAggregator = new WsBarAggregator({ graceMs: 3000, lateTickWindowMs: 10_000 });
+  private readonly nbboBook = new Map<string, NbboQuote>();
+  private readonly nbboLastArchived = new Map<string, { bid: number; ask: number; atMs: number }>();
+  private latestSpxNetGexUsd = 0;
+  private streamEgressBytes = 0;
+  private flowEgressBytes = 0;
+  private subscribedContracts: string[] = [];
+  private subscribedCenterStrike: number | null = null;
+  private frontExpiry: string | null = null;
+  private latestSpot: number | null = null;
+  private spxPrevClose = 0;
+  private prevCloseLoadedDate = '';
+  private lastEventTsMs: number | null = null;
+  private lastRecvTsMs: number | null = null;
+  private lastTickBroadcastAt = new Map<string, number>();
+
+  private skewbotSession: SkewbotSessionState | null = null;
+  private latestSkewbotFrame: SkewbotComputedFrame | null = null;
+  private skewbotHydratedDate = '';
+  private lastSkewbotAtMs: number | null = null;
+  private pendingD1Skewbot: StoredSkewbotPoint[] = [];
+
+  private recentFlowEvents: FlowRecentEvent[] = [];
+  private readonly cumFlowByContract = new Map<string, CumFlowStrikeState>();
+  private flowPulseGenerations: FlowGeneration[] = [];
+  private flowEventsSinceLastGen = 0;
+  private latestFlowPulseResult: FlowPulseResult | null = null;
+
+  // 1m Straddle & Heatmap & GEX state
+  private lastStraddleMinuteSec = 0;
+  private lastHeatmapBucketPolledSec = 0;
+  private lastHeatmapAtMs: number | null = null;
+  private readonly heatmapEtags = new Map<string, string>();
+  private readonly openingGexChecked = new Set<string>();
+  private readonly closingGexChecked = new Set<string>();
+
+  // Bi-temporal R2 archive buffers
+  private readonly archiveBuffers: Record<ArchiveStreamName, BiTemporalArchiveEntry[]> = {
+    nbbo: [],
+    flow: [],
+    ticks: [],
+    heatmap: [],
+    skewbot: [],
+  };
+  private readonly archiveBufferBytes: Record<ArchiveStreamName, number> = {
+    nbbo: 0,
+    flow: 0,
+    ticks: 0,
+    heatmap: 0,
+    skewbot: 0,
+  };
+  private lastFlushAtMs: number | null = null;
+  private flushInFlight: Promise<void> | null = null;
+
+  constructor(ctx: DurableObjectStateLike, env: CollectorDoEnv) {
+    this.ctx = ctx;
+    this.env = env;
+    this.store = createD1BindingStore(env.DB, 'cloudflare-d1-collector');
+    this.heatmapStore = createD1BindingHeatmapStore(
+      env.HEATMAP_DB ?? env.DB,
+      'cloudflare-d1-heatmap-collector',
+    );
+    this.futuOAuth = new FutuOAuthManager(
+      new AccountFutuTokenPersistence(
+        () => this.accountUsername,
+        () => this.store,
+        () => this.getMasterSecret(),
+      ),
+    );
+
+    const pairCtor = (
+      globalThis as unknown as {
+        WebSocketRequestResponsePair?: new (req: string, res: string) => unknown;
+      }
+    ).WebSocketRequestResponsePair;
+    if (pairCtor && typeof this.ctx.setWebSocketAutoResponse === 'function') {
+      try {
+        this.ctx.setWebSocketAutoResponse(new pairCtor('ping', 'pong'));
+      } catch {
+        // ignore if unsupported in runtime
+      }
+    }
+
+    void this.ctx.blockConcurrencyWhile(async () => {
+      await this.store.init();
+      await this.heatmapStore.init();
+      const savedStats = await this.ctx.storage.get<DailyCollectorStats>('dailyStats');
+      const todayEt = formatEtDate(Date.now());
+      if (savedStats && savedStats.date === todayEt) {
+        this.dailyStats = savedStats;
+      } else {
+        this.dailyStats = emptyDailyStats(todayEt);
+      }
+      const savedWake = await this.ctx.storage.get<number>('forceWakeUntilMs');
+      if (typeof savedWake === 'number' && savedWake > Date.now()) {
+        this.forceWakeUntilMs = savedWake;
+      }
+      this.nextAlarmMs = await this.ctx.storage.getAlarm();
+      await this.reloadAccountConfig(true);
+    });
+  }
+
+  private getMasterSecret(): string {
+    return (this.env.ACCOUNT_SECRET || this.env.SITE_PASSWORD || 'local-dev-secret').trim();
+  }
+
+  private resetDailyStatsIfNeeded(etDate: string): void {
+    if (this.dailyStats.date === etDate) return;
+    this.dailyStats = emptyDailyStats(etDate);
+    this.nbboBook.clear();
+    this.subscribedContracts = [];
+    this.subscribedCenterStrike = null;
+    this.recentFlowEvents = [];
+    this.cumFlowByContract.clear();
+    this.flowPulseGenerations = [];
+    this.latestSkewbotFrame = null;
+    this.skewbotSession = null;
+    this.skewbotHydratedDate = '';
+    this.prevCloseLoadedDate = '';
+    this.openingGexChecked.clear();
+    this.closingGexChecked.clear();
+    this.heatmapEtags.clear();
+  }
+
+  private async reloadAccountConfig(force = false): Promise<void> {
+    const now = Date.now();
+    if (!force && now - this.accountLoadedAtMs < 60_000) return;
+    this.accountLoadedAtMs = now;
+
+    const usernames = await this.store.listAccountUsernames();
+    const targetUser = usernames.includes('fyears') ? 'fyears' : (usernames[0] ?? null);
+    this.accountUsername = targetUser;
+
+    if (!targetUser) {
+      this.yehangsheApiKey = null;
+      this.yehangsheHeatmapKey = null;
+      this.hasFutuOAuth = false;
+      this.spotWatchlist = [...DEFAULT_SPOT_WATCHLIST];
+      this.heatmapWatchlist = [...DEFAULT_HEATMAP_WATCHLIST];
+      return;
+    }
+
+    const acc: StoredAccountRecord | null = await this.store.getAccount(targetUser);
+    if (!acc) return;
+    const secret = this.getMasterSecret();
+    const [yhsKey, hmKey, futuPlain] = await Promise.all([
+      decryptSecret(acc.yehangsheKeyEnc, secret),
+      decryptSecret(acc.yehangsheHeatmapKeyEnc, secret),
+      decryptSecret(acc.futuOAuthEnc, secret),
+    ]);
+
+    this.yehangsheApiKey = yhsKey?.trim() || null;
+    this.yehangsheHeatmapKey = hmKey?.trim() || null;
+    this.hasFutuOAuth = Boolean(futuPlain && futuPlain.trim().startsWith('{'));
+    if (this.hasFutuOAuth) {
+      await this.futuOAuth.getValidAccessToken().catch(() => undefined);
+      this.hasFutuOAuth = this.futuOAuth.getState().authorized;
+    }
+
+    if (acc.settingsJson) {
+      try {
+        const parsed = JSON.parse(acc.settingsJson) as {
+          spotWatchlist?: unknown;
+          heatmapWatchlist?: unknown;
+        };
+        this.spotWatchlist = normalizeWatchlist(parsed.spotWatchlist, DEFAULT_SPOT_WATCHLIST);
+        this.heatmapWatchlist = normalizeHeatmapTickerList(
+          normalizeWatchlist(parsed.heatmapWatchlist, DEFAULT_HEATMAP_WATCHLIST),
+        );
+      } catch {
+        this.spotWatchlist = [...DEFAULT_SPOT_WATCHLIST];
+        this.heatmapWatchlist = [...DEFAULT_HEATMAP_WATCHLIST];
+      }
+    } else {
+      this.spotWatchlist = [...DEFAULT_SPOT_WATCHLIST];
+      this.heatmapWatchlist = [...DEFAULT_HEATMAP_WATCHLIST];
+    }
+  }
+
+  private async ensurePrevCloseAndSkewbotHydrated(etDate: string): Promise<void> {
+    if (this.prevCloseLoadedDate !== etDate) {
+      this.prevCloseLoadedDate = etDate;
+      try {
+        const daily = await this.store.getLatestBars('US..SPX', 2, 3);
+        const completedPrev = daily.filter((b) => formatEtDate(b.time * 1000) < etDate);
+        if (completedPrev.length > 0) {
+          this.spxPrevClose = completedPrev[completedPrev.length - 1]!.close;
+        } else if (daily.length > 0) {
+          this.spxPrevClose = daily[daily.length - 1]!.close;
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    if (this.skewbotHydratedDate !== etDate) {
+      this.skewbotHydratedDate = etDate;
+      try {
+        const existing = await this.store.getSkewbotSession(etDate, etDate);
+        const session = createEmptySessionState(etDate, etDate);
+        for (const pt of existing.points) {
+          try {
+            const parsed = JSON.parse(pt.payloadJson);
+            if (parsed && typeof parsed.spot === 'number') {
+              session.series.push(parsed);
+              if (typeof parsed.atmStraddleIv === 'number' && parsed.atmStraddleIv > 0) {
+                session.straddleSum += parsed.atmStraddleIv;
+                session.straddleCount += 1;
+              }
+            }
+          } catch {
+            // skip corrupt stored JSON
+          }
+        }
+        this.skewbotSession = session;
+        this.frontExpiry = etDate;
+      } catch {
+        this.skewbotSession = createEmptySessionState(etDate, etDate);
+        this.frontExpiry = etDate;
+      }
+      if (this.latestSpxNetGexUsd === 0) {
+        try {
+          const openGex = await this.heatmapStore.getOpeningDealerGex('SPX', etDate);
+          const gexVal = openGex?.closeTotalGexUsd ?? openGex?.totalGexUsd ?? null;
+          if (gexVal !== null && Number.isFinite(gexVal)) {
+            this.latestSpxNetGexUsd = gexVal;
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+  }
+
+  private checkDailySafetyCaps(): string | null {
+    if (this.dailyStats.capTrippedReason) return this.dailyStats.capTrippedReason;
+    if (this.dailyStats.activeSec >= DAILY_LIMITS.activeSecLimit) {
+      return `activeSec >= ${DAILY_LIMITS.activeSecLimit}`;
+    }
+    if (this.dailyStats.estEgressBytes >= DAILY_LIMITS.estEgressLimitBytes) {
+      return `estEgressBytes >= ${DAILY_LIMITS.estEgressLimitBytes}`;
+    }
+    if (this.dailyStats.d1RowsWritten >= DAILY_LIMITS.d1RowsLimit) {
+      return `d1RowsWritten >= ${DAILY_LIMITS.d1RowsLimit}`;
+    }
+    if (this.dailyStats.r2Puts >= DAILY_LIMITS.r2PutsLimit) {
+      return `r2Puts >= ${DAILY_LIMITS.r2PutsLimit}`;
+    }
+    return null;
+  }
+
+  private buildStatusResponse(): CollectorStatusResponse {
+    const now = Date.now();
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
+    this.resetDailyStatsIfNeeded(win.clock.dateStr);
+    const mode: CollectorStatusResponse['mode'] =
+      now < this.forceWakeUntilMs
+        ? 'force-awake'
+        : win.shouldBeAwake && !this.dailyStats.capTrippedReason
+          ? 'active'
+          : 'sleeping';
+
+    return {
+      ok: true,
+      runtime: 'worker-do',
+      mode,
+      marketWindow: win.window,
+      etDate: win.clock.dateStr,
+      etTimeHms: win.clock.hms,
+      hasApiKey: Boolean(this.yehangsheApiKey),
+      hasFutuOAuth: this.hasFutuOAuth,
+      streamWsState: this.streamWsState,
+      streamWsDetail: `${this.streamWsDetail} [${Math.round(this.streamEgressBytes / 1024)}KB v2-26c]`,
+      flowWsState: this.flowWsState,
+      flowWsDetail: `${this.flowWsDetail} [${Math.round(this.flowEgressBytes / 1024)}KB v2-26c]`,
+      futuWsState: this.futuWsState,
+      futuWsDetail: this.futuWsDetail,
+      spotWatchlist: [...this.spotWatchlist],
+      heatmapWatchlist: [...this.heatmapWatchlist],
+      subscribedContractsCount: this.subscribedContracts.length,
+      subscribedCenterStrike: this.subscribedCenterStrike,
+      frontExpiry: this.frontExpiry,
+      latestSpot: this.latestSpot,
+      lastEventTsMs: this.lastEventTsMs,
+      lastRecvTsMs: this.lastRecvTsMs,
+      lastBiTemporalLagMs:
+        this.lastEventTsMs !== null && this.lastRecvTsMs !== null
+          ? Math.max(0, this.lastRecvTsMs - this.lastEventTsMs)
+          : null,
+      lastSkewbotAtMs: this.lastSkewbotAtMs,
+      lastHeatmapAtMs: this.lastHeatmapAtMs,
+      lastFlushAtMs: this.lastFlushAtMs,
+      buffered: {
+        nbbo: this.archiveBuffers.nbbo.length,
+        flow: this.archiveBuffers.flow.length,
+        ticks: this.archiveBuffers.ticks.length,
+        heatmap: this.archiveBuffers.heatmap.length,
+        skewbot: this.archiveBuffers.skewbot.length,
+        d1Skewbot: this.pendingD1Skewbot.length,
+      },
+      dailyStats: {
+        date: this.dailyStats.date,
+        activeSec: Math.round(this.dailyStats.activeSec),
+        activeSecLimit: DAILY_LIMITS.activeSecLimit,
+        estEgressBytes: this.dailyStats.estEgressBytes,
+        estEgressLimitBytes: DAILY_LIMITS.estEgressLimitBytes,
+        d1RowsWritten: this.dailyStats.d1RowsWritten,
+        d1RowsLimit: DAILY_LIMITS.d1RowsLimit,
+        r2Puts: this.dailyStats.r2Puts,
+        r2PutsLimit: DAILY_LIMITS.r2PutsLimit,
+        r2BytesWritten: this.dailyStats.r2BytesWritten,
+        nbboRowsArchived: this.dailyStats.nbboRowsArchived,
+        flowRowsArchived: this.dailyStats.flowRowsArchived,
+        tickRowsArchived: this.dailyStats.tickRowsArchived,
+        heatmapCreditsUsed: this.dailyStats.heatmapCreditsUsed,
+        capTrippedReason: this.dailyStats.capTrippedReason,
+      },
+      forceWakeUntilMs: this.forceWakeUntilMs > now ? this.forceWakeUntilMs : null,
+      connectedBrowsers: this.ctx.getWebSockets().length,
+      nextAlarmMs: this.nextAlarmMs,
+    };
+  }
+
+  private broadcast(channel: string, payload: unknown): void {
+    const sockets = this.ctx.getWebSockets(channel);
+    if (!sockets || sockets.length === 0) return;
+    const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    for (const ws of sockets) {
+      try {
+        ws.send(text);
+      } catch {
+        // closed sockets will trigger webSocketClose/Error
+      }
+    }
+  }
+
+  private pushArchiveEntry(
+    stream: ArchiveStreamName,
+    obj: Record<string, unknown>,
+    eventTsMs: number,
+    recvTsMs: number,
+  ): void {
+    const line = JSON.stringify(obj);
+    this.archiveBuffers[stream].push({ line, eventTsMs, recvTsMs });
+    this.archiveBufferBytes[stream] += line.length + 1;
+    if (
+      this.archiveBuffers[stream].length >= 50_000 ||
+      this.archiveBufferBytes[stream] >= 8 * 1024 * 1024
+    ) {
+      void this.flushArchiveBuffers();
+    }
+  }
+
+  // ==================== SCHEDULE & LIFECYCLE ====================
+
+  private async ensureScheduleState(allowSleepTransition = true): Promise<void> {
+    const now = Date.now();
+    await this.reloadAccountConfig(false);
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
+    this.resetDailyStatsIfNeeded(win.clock.dateStr);
+
+    const capReason = this.checkDailySafetyCaps();
+    if (capReason) {
+      this.dailyStats.capTrippedReason = capReason;
+      this.streamWsState = 'paused-cap';
+      this.streamWsDetail = `Daily cap reached: ${capReason}`;
+      this.flowWsState = 'paused-cap';
+      this.flowWsDetail = `Daily cap reached: ${capReason}`;
+      await this.enterSleepMode(now, win.clock.dateStr);
+      return;
+    }
+
+    const useYehangshe = win.isYehangsheHours || now < this.forceWakeUntilMs;
+    const useFutuOvernight = !useYehangshe && win.isFutuOvernight && this.hasFutuOAuth;
+
+    if (!win.shouldBeAwake || (!useYehangshe && !useFutuOvernight)) {
+      if (allowSleepTransition) {
+        await this.enterSleepMode(now, win.clock.dateStr);
+      }
+      return;
+    }
+
+    await this.ensurePrevCloseAndSkewbotHydrated(win.clock.dateStr);
+    this.startInMemoryIntervals();
+
+    // Watchdog alarm every 60s keeps collector alive on Workers Paid without spin
+    const nextWatchdog = now + 60_000;
+    this.nextAlarmMs = nextWatchdog;
+    await this.ctx.storage.setAlarm(nextWatchdog);
+
+    if (useYehangshe) {
+      this.closeFutuWs('Yehangshe window active');
+      if (!this.yehangsheApiKey) {
+        this.streamWsState = 'paused-auth';
+        this.streamWsDetail = 'Missing Yehangshe API Key';
+        this.flowWsState = 'paused-auth';
+        this.flowWsDetail = 'Missing Yehangshe API Key';
+      } else {
+        if (!this.streamWs && now >= this.streamRetryAfterMs) {
+          void this.connectYehangsheStream(win.isRth, win.clock.dateStr);
+        } else if (this.streamWs && this.streamWsState === 'connected') {
+          this.syncYehangsheRthOptionSubscriptions(win.isRth, win.clock.dateStr);
+        }
+
+        if (win.isRth) {
+          if (!this.flowWs && now >= this.flowRetryAfterMs) {
+            void this.connectYehangsheFlow(win.clock.dateStr);
+          }
+        } else {
+          this.closeFlowWs('Outside 09:28-16:02 ET');
+        }
+      }
+    } else if (useFutuOvernight) {
+      this.closeStreamWs('Overnight window');
+      this.closeFlowWs('Overnight window');
+      if (!this.futuWs && now >= this.futuRetryAfterMs) {
+        void this.connectFutuOvernightWs();
+      }
+    }
+  }
+
+  private startInMemoryIntervals(): void {
+    if (this.loopRunning) return;
+    this.loopRunning = true;
+    this.activeLoopTickAtMs = Date.now();
+
+    this.activeTickTimer = setInterval(() => {
+      const now = Date.now();
+      if (this.activeLoopTickAtMs > 0) {
+        this.dailyStats.activeSec += Math.min(10, Math.max(0, (now - this.activeLoopTickAtMs) / 1000));
+      }
+      this.activeLoopTickAtMs = now;
+      void this.onFast5sTick();
+    }, 5_000);
+
+    this.d1FlushTimer = setInterval(() => {
+      void this.flushD1Batches();
+    }, 30_000);
+
+    this.slowFlushTimer = setInterval(() => {
+      void this.onSlow60sTick();
+    }, 60_000);
+  }
+
+  private stopInMemoryIntervals(): void {
+    this.loopRunning = false;
+    this.activeLoopTickAtMs = 0;
+    if (this.activeTickTimer) {
+      clearInterval(this.activeTickTimer);
+      this.activeTickTimer = null;
+    }
+    if (this.d1FlushTimer) {
+      clearInterval(this.d1FlushTimer);
+      this.d1FlushTimer = null;
+    }
+    if (this.slowFlushTimer) {
+      clearInterval(this.slowFlushTimer);
+      this.slowFlushTimer = null;
+    }
+  }
+
+  private async enterSleepMode(nowMs: number, _etDate: string): Promise<void> {
+    this.stopInMemoryIntervals();
+    this.closeStreamWs('Market closed / sleeping');
+    this.closeFlowWs('Market closed / sleeping');
+    this.closeFutuWs('Market closed / sleeping');
+    await this.flushAll(true);
+    const wakeMs = computeNextCollectorWakeMs(nowMs, this.hasFutuOAuth);
+    this.nextAlarmMs = wakeMs;
+    await this.ctx.storage.setAlarm(wakeMs);
+    await this.ctx.storage.put('dailyStats', this.dailyStats);
+    this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+  }
+
+  async alarm(): Promise<void> {
+    await this.ensureScheduleState(true);
+  }
+
+  // ==================== YEHANGSHE OUTBOUND WS ====================
+
+  private async openAuthorizedOrTokenWs(
+    httpUrl: string,
+    kind: 'stream' | 'flow',
+  ): Promise<{ ws: WebSocket; acceptedViaFetch: boolean }> {
+    const apiKey = this.yehangsheApiKey;
+    if (!apiKey) {
+      throw new Error('Missing Yehangshe API Key');
+    }
+
+    // Attempt 1: direct WebSocket upgrade with Bearer Authorization header + permessage-deflate
+    try {
+      const resp = await fetch(httpUrl, {
+        headers: {
+          Upgrade: 'websocket',
+          Authorization: `Bearer ${apiKey}`,
+          'Sec-WebSocket-Extensions': 'permessage-deflate',
+        },
+      });
+      const respWithWs = resp as unknown as { status: number; webSocket?: CfWebSocket; text(): Promise<string> };
+      if (respWithWs.status === 101 && respWithWs.webSocket) {
+        respWithWs.webSocket.accept();
+        return {
+          ws: respWithWs.webSocket as unknown as WebSocket,
+          acceptedViaFetch: true,
+        };
+      }
+      const errBody = await resp.text().catch(() => '');
+      console.warn(`[collector:${kind}] direct fetch Upgrade returned HTTP ${resp.status}: ${errBody.slice(0, 140)}`);
+    } catch (err) {
+      console.warn(
+        `[collector:${kind}] direct fetch Upgrade failed, falling back to /v1/stream/token:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+
+    // Attempt 2: ephemeral stream token subprotocol fallback ['dataplus-v1', token]
+    const tok = await this.yehangshe.fetchStreamToken(apiKey);
+    const wsUrl =
+      kind === 'flow'
+        ? tok.flowUrl || 'wss://stream.yehangshe.com/v1/flow/stream'
+        : tok.url || 'wss://stream.yehangshe.com/v1/stream';
+    const ws = new WebSocket(wsUrl, ['dataplus-v1', tok.token]);
+    return { ws, acceptedViaFetch: false };
+  }
+
+  private async connectYehangsheStream(isRth: boolean, etDate: string): Promise<void> {
+    if (!this.yehangsheApiKey || this.streamWs) return;
+    this.streamWsState = 'connecting';
+    this.streamWsDetail = 'Connecting /v1/stream...';
+    this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+
+    try {
+      if (isRth && (this.latestSpot === null || this.latestSpot <= 0)) {
+        const spotSnap = await this.yehangshe.fetchIndexPriceNow(this.yehangsheApiKey, 'SPX').catch(() => null);
+        if (spotSnap && spotSnap.price > 0) {
+          this.latestSpot = spotSnap.price;
+          this.lastEventTsMs = spotSnap.eventTsMs;
+          this.lastRecvTsMs = spotSnap.recvTsMs;
+        }
+      }
+
+      const { ws, acceptedViaFetch } = await this.openAuthorizedOrTokenWs(YEHANGSHE_STREAM_HTTP, 'stream');
+      this.streamWs = ws;
+      this.streamReadyForSub = false;
+      this.streamSubIsRth = isRth;
+      this.streamSubEtDate = etDate;
+      this.streamConnectAttempt = 0;
+
+      const onOpen = () => {
+        if (this.streamWs !== ws) return;
+        this.streamWsDetail = 'Handshaking /v1/stream (awaiting hello)...';
+      };
+
+      ws.addEventListener('message', (ev: Event) => {
+        if (this.streamWs !== ws) return;
+        const recvTsMs = Date.now();
+        const raw = (ev as MessageEvent).data;
+        const byteLen =
+          typeof raw === 'string'
+            ? raw.length
+            : raw instanceof ArrayBuffer
+              ? raw.byteLength
+              : 0;
+        this.dailyStats.estEgressBytes += byteLen;
+        this.streamEgressBytes += byteLen;
+        if (typeof raw === 'string') {
+          this.handleYehangsheStreamMessage(raw, recvTsMs);
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        if (this.streamWs !== ws) return;
+        this.streamWsState = 'error';
+        this.streamWsDetail = 'WebSocket error on /v1/stream';
+      });
+
+      ws.addEventListener('close', (ev: Event) => {
+        if (this.streamWs !== ws) return;
+        const closeEv = ev as CloseEvent;
+        this.streamWs = null;
+        this.streamReadyForSub = false;
+        this.subscribedContracts = [];
+        this.subscribedCenterStrike = null;
+        const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
+        if (flushed.length > 0) {
+          void this.persistAggregatedBars(flushed, 'yehangshe-1m');
+        }
+        if (this.streamWsState !== 'sleeping' && this.streamWsState !== 'paused-cap') {
+          this.streamWsState = 'disconnected';
+          this.streamWsDetail = `Closed (${closeEv.code || 1006}) ${closeEv.reason || ''}`.trim();
+          const backoffMs = Math.min(60_000, 2000 * Math.pow(2, this.streamConnectAttempt++));
+          this.streamRetryAfterMs = Date.now() + backoffMs;
+        }
+        this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+      });
+
+      if (acceptedViaFetch) {
+        onOpen();
+      } else {
+        ws.addEventListener('open', onOpen);
+      }
+    } catch (err) {
+      this.streamWs = null;
+      this.streamWsState = 'error';
+      this.streamWsDetail = err instanceof Error ? err.message : String(err);
+      const backoffMs = Math.min(60_000, 3000 * Math.pow(2, this.streamConnectAttempt++));
+      this.streamRetryAfterMs = Date.now() + backoffMs;
+    }
+  }
+
+  private sendYehangsheInitialSubscriptions(ws: WebSocket, isRth: boolean, etDate: string): void {
+    const wantsSpx = this.spotWatchlist.some((t) => t.toUpperCase() === 'SPX');
+    if (wantsSpx) {
+      ws.send(JSON.stringify({ type: 'subscribe', id: 'do-idx', channel: 'index-price', tickers: ['SPX'] }));
+    }
+
+    const stockTickers = this.spotWatchlist
+      .map((t) => t.trim().toUpperCase())
+      .filter((t) => t && t !== 'SPX' && t !== 'NDX');
+    if (stockTickers.length > 0) {
+      ws.send(JSON.stringify({ type: 'subscribe', id: 'do-eq', channel: 'stock-trades', tickers: stockTickers }));
+    }
+
+    this.subscribedContracts = [];
+    this.subscribedCenterStrike = null;
+    if (isRth) {
+      this.syncYehangsheRthOptionSubscriptions(true, etDate);
+    }
+  }
+
+  private syncYehangsheRthOptionSubscriptions(isRth: boolean, etDate: string): void {
+    const ws = this.streamWs;
+    if (!ws || !this.streamReadyForSub || this.streamWsState !== 'connected') return;
+
+    if (!isRth) {
+      if (this.subscribedContracts.length > 0) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'unsubscribe',
+              id: 'do-opt-unsub-eod',
+              channel: 'option-quotes',
+              contracts: this.subscribedContracts,
+            }),
+          );
+        } catch {
+          // ignore
+        }
+        this.subscribedContracts = [];
+        this.subscribedCenterStrike = null;
+      }
+      return;
+    }
+
+    const spot = this.latestSpot;
+    if (!spot || !(spot > 0)) return;
+    const center = Math.round(spot / 5) * 5;
+    if (
+      this.frontExpiry === etDate &&
+      this.subscribedCenterStrike !== null &&
+      Math.abs(center - this.subscribedCenterStrike) < 15 &&
+      this.subscribedContracts.length > 0
+    ) {
+      return;
+    }
+
+    const nextContracts = buildSpxw0dteContracts(etDate, center, 14);
+    const prevSet = new Set(this.subscribedContracts);
+    const nextSet = new Set(nextContracts);
+    const toUnsub = this.subscribedContracts.filter((c) => !nextSet.has(c));
+    const toSub = nextContracts.filter((c) => !prevSet.has(c));
+
+    try {
+      if (toUnsub.length > 0) {
+        ws.send(
+          JSON.stringify({
+            type: 'unsubscribe',
+            id: 'do-opt-unsub',
+            channel: 'option-quotes',
+            contracts: toUnsub,
+          }),
+        );
+      }
+      if (toSub.length > 0) {
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe',
+            id: 'do-opt-sub',
+            channel: 'option-quotes',
+            contracts: toSub,
+          }),
+        );
+      }
+      this.frontExpiry = etDate;
+      this.subscribedCenterStrike = center;
+      this.subscribedContracts = nextContracts;
+    } catch {
+      // ignore send error; close handler will clean up
+    }
+  }
+
+  private handleYehangsheStreamMessage(raw: string, recvTsMs: number): void {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const typeStr = String(msg.type ?? msg.event ?? '').toLowerCase();
+    if (typeStr === 'hello') {
+      const ws = this.streamWs;
+      if (!ws) return;
+      this.streamReadyForSub = true;
+      this.streamWsState = 'connected';
+      this.streamWsDetail = 'Connected /v1/stream';
+      this.barAggregator.markConnected(recvTsMs);
+      const win = getUsMarketWindowState(recvTsMs, this.hasFutuOAuth, this.forceWakeUntilMs);
+      this.sendYehangsheInitialSubscriptions(ws, win.isRth || this.streamSubIsRth, win.clock.dateStr || this.streamSubEtDate);
+      this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+      return;
+    }
+    if (typeStr === 'subscribed' || typeStr === 'unsubscribed' || typeStr === 'pong') {
+      return;
+    }
+    if (typeStr === 'ping') {
+      try {
+        this.streamWs?.send(JSON.stringify({ type: 'pong' }));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (typeStr === 'error' || msg.error) {
+      const code = String(msg.code ?? '');
+      const text = String(msg.message ?? msg.error ?? 'Unknown WS error');
+      this.streamWsDetail = `WS error ${code}: ${text}`.slice(0, 140);
+      if (code === '4409' || text.includes('4409')) {
+        this.streamRetryAfterMs = Date.now() + 30_000;
+      } else if (code === '4009' || text.includes('4009')) {
+        this.dailyStats.capTrippedReason = `Upstream Yehangshe 4009 cap: ${text}`;
+        this.streamWsState = 'paused-cap';
+      }
+      return;
+    }
+
+    const channel = String(msg.channel ?? '');
+    if (!channel) return;
+    const rowsRaw = Array.isArray(msg.rows)
+      ? msg.rows
+      : msg.data !== undefined
+        ? msg.data
+        : msg.payload !== undefined
+          ? msg.payload
+          : msg;
+    const rows: Array<Record<string, unknown>> = Array.isArray(rowsRaw)
+      ? (rowsRaw as Array<Record<string, unknown>>)
+      : rowsRaw && typeof rowsRaw === 'object'
+        ? [rowsRaw as Record<string, unknown>]
+        : [];
+
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      if (channel === 'index-price') {
+        const ticker = String(row.ticker ?? 'SPX').toUpperCase();
+        const price = Number(row.index_points ?? row.price);
+        if (!Number.isFinite(price) || price <= 0) continue;
+        const eventTsMs = normalizeWsEventTimeMs(row.as_of ?? msg.ts ?? msg.timestamp, recvTsMs);
+        if (ticker === 'SPX') {
+          this.latestSpot = price;
+        }
+        this.ingestPriceTick(toChartSymbolFromTicker(ticker) ?? 'US..SPX', ticker, price, 0, eventTsMs, recvTsMs);
+      } else if (channel === 'stock-trades') {
+        const ticker = String(row.ticker ?? row.symbol ?? '').toUpperCase();
+        const sym = toChartSymbolFromTicker(ticker);
+        const price = Number(row.price_usd ?? row.price);
+        const size = Math.max(0, Number(row.size ?? 0) || 0);
+        if (!sym || !Number.isFinite(price) || price <= 0) continue;
+        const eventTsMs = normalizeWsEventTimeMs(row.reported_at ?? msg.ts ?? msg.timestamp, recvTsMs);
+        this.ingestPriceTick(sym, ticker, price, size, eventTsMs, recvTsMs);
+      } else if (channel === 'option-quotes') {
+        const contractRaw = String(row.contract_symbol ?? row.symbol ?? '');
+        const parsed = parseOccContract(contractRaw);
+        if (!parsed) continue;
+        const bid = Math.max(0, Number(row.bid_usd ?? row.bid ?? 0) || 0);
+        const ask = Math.max(0, Number(row.ask_usd ?? row.ask ?? 0) || 0);
+        const midRaw = Number(row.mid_usd ?? row.mid ?? 0);
+        const mid =
+          Number.isFinite(midRaw) && midRaw > 0
+            ? midRaw
+            : bid > 0 && ask > 0
+              ? (bid + ask) / 2
+              : Math.max(bid, ask);
+        const bidSize = Math.max(0, Number(row.bid_size ?? 0) || 0);
+        const askSize = Math.max(0, Number(row.ask_size ?? 0) || 0);
+        const eventTsMs = normalizeWsEventTimeMs(row.quoted_at ?? msg.ts ?? msg.timestamp, recvTsMs);
+
+        this.lastEventTsMs = eventTsMs;
+        this.lastRecvTsMs = recvTsMs;
+        this.nbboBook.set(parsed.occNoPrefix, {
+          occNoPrefix: parsed.occNoPrefix,
+          expiry: parsed.expiry,
+          right: parsed.right,
+          strike: parsed.strike,
+          bid,
+          ask,
+          mid,
+          bidSize,
+          askSize,
+          eventTsMs,
+          recvTsMs,
+        });
+        const prevArch = this.nbboLastArchived.get(parsed.occNoPrefix);
+        const priceChanged = !prevArch || prevArch.bid !== bid || prevArch.ask !== ask;
+        const intervalDue = !prevArch || recvTsMs - prevArch.atMs >= 250;
+        if (priceChanged || intervalDue) {
+          this.nbboLastArchived.set(parsed.occNoPrefix, { bid, ask, atMs: recvTsMs });
+          this.dailyStats.nbboRowsArchived += 1;
+          this.pushArchiveEntry(
+            'nbbo',
+            {
+              c: parsed.occNoPrefix,
+              b: bid,
+              a: ask,
+              m: mid,
+              bs: bidSize,
+              as: askSize,
+              event_ts_ms: eventTsMs,
+              recv_ts_ms: recvTsMs,
+            },
+            eventTsMs,
+            recvTsMs,
+          );
+        }
+      }
+    }
+  }
+
+  private ingestPriceTick(
+    symbol: ChartSymbol,
+    ticker: string,
+    price: number,
+    volumeDelta: number,
+    eventTsMs: number,
+    recvTsMs: number,
+  ): void {
+    this.lastEventTsMs = eventTsMs;
+    this.lastRecvTsMs = recvTsMs;
+
+    const closed = this.barAggregator.ingestTick({
+      symbol,
+      price,
+      volumeDelta,
+      timeMs: eventTsMs,
+      nowMs: recvTsMs,
+    });
+    if (closed.length > 0) {
+      void this.persistAggregatedBars(closed, 'yehangshe-1m');
+    }
+
+    this.dailyStats.tickRowsArchived += 1;
+    this.pushArchiveEntry(
+      'ticks',
+      {
+        ticker,
+        symbol,
+        price,
+        size: volumeDelta,
+        event_ts_ms: eventTsMs,
+        recv_ts_ms: recvTsMs,
+      },
+      eventTsMs,
+      recvTsMs,
+    );
+
+    const lastSent = this.lastTickBroadcastAt.get(symbol) ?? 0;
+    if (recvTsMs - lastSent >= 250) {
+      this.lastTickBroadcastAt.set(symbol, recvTsMs);
+      this.broadcast('ticks', {
+        type: 'tick',
+        symbol,
+        ticker,
+        price,
+        size: volumeDelta,
+        timeMs: eventTsMs,
+        recvTimeMs: recvTsMs,
+      });
+    }
+  }
+
+  private async connectYehangsheFlow(etDate: string): Promise<void> {
+    if (!this.yehangsheApiKey || this.flowWs) return;
+    this.flowWsState = 'connecting';
+    this.flowWsDetail = 'Connecting /v1/flow/stream...';
+
+    try {
+      const { ws, acceptedViaFetch } = await this.openAuthorizedOrTokenWs(YEHANGSHE_FLOW_HTTP, 'flow');
+      this.flowWs = ws;
+      this.flowSubEtDate = etDate;
+      this.flowConnectAttempt = 0;
+
+      const onOpen = () => {
+        if (this.flowWs !== ws) return;
+        this.flowWsDetail = 'Handshaking /v1/flow/stream (awaiting hello)...';
+      };
+
+      ws.addEventListener('message', (ev: Event) => {
+        if (this.flowWs !== ws) return;
+        const recvTsMs = Date.now();
+        const raw = (ev as MessageEvent).data;
+        const byteLen =
+          typeof raw === 'string'
+            ? raw.length
+            : raw instanceof ArrayBuffer
+              ? raw.byteLength
+              : 0;
+        this.dailyStats.estEgressBytes += byteLen;
+        this.flowEgressBytes += byteLen;
+        if (typeof raw === 'string') {
+          this.handleYehangsheFlowMessage(raw, recvTsMs);
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        if (this.flowWs !== ws) return;
+        this.flowWsState = 'error';
+        this.flowWsDetail = 'WebSocket error on /v1/flow/stream';
+      });
+
+      ws.addEventListener('close', (ev: Event) => {
+        if (this.flowWs !== ws) return;
+        const closeEv = ev as CloseEvent;
+        this.flowWs = null;
+        if (this.flowWsState !== 'sleeping' && this.flowWsState !== 'paused-cap') {
+          this.flowWsState = 'disconnected';
+          this.flowWsDetail = `Closed (${closeEv.code || 1006})`;
+          const backoffMs = Math.min(60_000, 2000 * Math.pow(2, this.flowConnectAttempt++));
+          this.flowRetryAfterMs = Date.now() + backoffMs;
+        }
+      });
+
+      if (acceptedViaFetch) {
+        onOpen();
+      } else {
+        ws.addEventListener('open', onOpen);
+      }
+    } catch (err) {
+      this.flowWs = null;
+      this.flowWsState = 'error';
+      this.flowWsDetail = err instanceof Error ? err.message : String(err);
+      const backoffMs = Math.min(60_000, 3000 * Math.pow(2, this.flowConnectAttempt++));
+      this.flowRetryAfterMs = Date.now() + backoffMs;
+    }
+  }
+
+  private handleYehangsheFlowMessage(raw: string, recvTsMs: number): void {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const typeStr = String(msg.type ?? msg.event ?? '').toLowerCase();
+    if (typeStr === 'hello') {
+      const ws = this.flowWs;
+      if (!ws) return;
+      const targetDate = formatEtDate(recvTsMs) || this.flowSubEtDate;
+      this.flowSubEtDate = targetDate;
+      this.flowWsState = 'connected';
+      this.flowWsDetail = `Subscribed SPX/SPXW ${targetDate}`;
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe',
+            id: 'do-flow',
+            channel: 'flow',
+            tickers: ['SPX'],
+            expirations: [targetDate],
+            kind: 'order',
+          }),
+        );
+      } catch {
+        // ignore send error
+      }
+      return;
+    }
+    if (typeStr === 'subscribed' || typeStr === 'unsubscribed' || typeStr === 'pong') {
+      return;
+    }
+    if (typeStr === 'ping') {
+      try {
+        this.flowWs?.send(JSON.stringify({ type: 'pong' }));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (typeStr === 'error' || msg.error) {
+      const text = String(msg.message ?? msg.error ?? 'Flow WS error');
+      this.flowWsDetail = text.slice(0, 140);
+      if (text.includes('4409')) {
+        this.flowRetryAfterMs = Date.now() + 30_000;
+      }
+      return;
+    }
+
+    const rowsRaw = Array.isArray(msg.rows) ? msg.rows : msg.data !== undefined ? msg.data : msg;
+    const rows: Array<Record<string, unknown>> = Array.isArray(rowsRaw)
+      ? (rowsRaw as Array<Record<string, unknown>>)
+      : rowsRaw && typeof rowsRaw === 'object'
+        ? [rowsRaw as Record<string, unknown>]
+        : [];
+
+    const activeDate = this.flowSubEtDate || formatEtDate(recvTsMs);
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const rowTicker = String(row.ticker ?? '').toUpperCase();
+      const contractSym = String(row.contract_symbol ?? '').toUpperCase();
+      const isSpxFlow =
+        rowTicker === 'SPX' ||
+        rowTicker === 'SPXW' ||
+        contractSym.includes('SPXW') ||
+        contractSym.includes('SPX');
+      const isWatched =
+        isSpxFlow || this.spotWatchlist.some((t) => t.trim().toUpperCase() === rowTicker);
+      if (!isWatched) continue;
+
+      const prem = Number(row.premium_usd ?? 0);
+      if (!Number.isFinite(prem) || prem <= 0) continue;
+
+      const eventTsMs = normalizeWsEventTimeMs(
+        row.occurred_at ?? row.bucket_end_at ?? msg.ts,
+        recvTsMs,
+      );
+      this.lastEventTsMs = eventTsMs;
+      this.lastRecvTsMs = recvTsMs;
+
+      this.dailyStats.flowRowsArchived += 1;
+      this.pushArchiveEntry(
+        'flow',
+        {
+          ...row,
+          event_ts_ms: eventTsMs,
+          recv_ts_ms: recvTsMs,
+        },
+        eventTsMs,
+        recvTsMs,
+      );
+
+      // Only SPX 0DTE flow enters Skewbot Taker/Txn Flex and SPX Flow Pulse accumulators
+      const occParsed = contractSym ? parseOccContract(contractSym) : null;
+      const rowExp = String(row.expiration ?? occParsed?.expiry ?? '');
+      if (!isSpxFlow || (rowExp && rowExp !== activeDate)) {
+        continue;
+      }
+
+      const rightRaw = String(row.right ?? '').toUpperCase();
+      if (rightRaw !== 'C' && rightRaw !== 'P') continue;
+      const right: 'CALL' | 'PUT' = rightRaw === 'C' ? 'CALL' : 'PUT';
+      const contracts = Math.max(0, Number(row.contracts ?? 0) || 0);
+
+      let strike = Number(row.max_strike_usd ?? row.min_strike_usd ?? 0);
+      if (!(strike > 0) && occParsed) {
+        strike = occParsed.strike;
+      }
+      if (!Number.isFinite(strike) || strike <= 0) continue;
+
+      const side = String(row.side ?? '').toLowerCase();
+      const isBuy = side === 'at_ask' || side === 'above_ask';
+      const isSell = side === 'at_bid' || side === 'below_bid';
+      const buyUsd = isBuy ? prem : isSell ? 0 : prem * 0.5;
+      const sellUsd = isSell ? prem : isBuy ? 0 : prem * 0.5;
+
+      const minIvRaw = Number(row.min_iv_pct);
+      const maxIvRaw = Number(row.max_iv_pct);
+      const ivSamples = [minIvRaw, maxIvRaw].filter((v) => Number.isFinite(v) && v > 0);
+      let ivDecimal: number | null = null;
+      if (ivSamples.length > 0) {
+        const avg = ivSamples.reduce((a, b) => a + b, 0) / ivSamples.length;
+        ivDecimal = avg > 3 ? avg / 100 : avg;
+        if (!(ivDecimal > 0.01 && ivDecimal < 3)) ivDecimal = null;
+      }
+
+      this.recentFlowEvents.push({
+        strike,
+        right,
+        buyUsd,
+        sellUsd,
+        ivDecimal,
+        recvTsMs,
+      });
+
+      const key = `${strike}_${rightRaw}`;
+      const cur = this.cumFlowByContract.get(key) ?? {
+        strike,
+        right: rightRaw as 'C' | 'P',
+        cumBuyUsd: 0,
+        cumSellUsd: 0,
+        cumBuyVol: 0,
+        cumSellVol: 0,
+        askSweep: false,
+        bidSweep: false,
+      };
+      cur.cumBuyUsd += buyUsd;
+      cur.cumSellUsd += sellUsd;
+      if (isBuy) {
+        cur.cumBuyVol += contracts;
+        if (row.has_sweep) cur.askSweep = true;
+      } else if (isSell) {
+        cur.cumSellVol += contracts;
+        if (row.has_sweep) cur.bidSweep = true;
+      }
+      this.cumFlowByContract.set(key, cur);
+      this.flowEventsSinceLastGen += 1;
+    }
+  }
+
+  // ==================== FUTU OVERNIGHT WS ====================
+
+  private async connectFutuOvernightWs(): Promise<void> {
+    if (!this.hasFutuOAuth || this.futuWs) return;
+    const token = await this.futuOAuth.getValidAccessToken().catch(() => null);
+    if (!token) {
+      this.futuWsState = 'paused-auth';
+      this.futuWsDetail = 'Futu OAuth unavailable';
+      this.hasFutuOAuth = false;
+      return;
+    }
+
+    this.futuWsState = 'connecting';
+    this.futuWsDetail = 'Connecting Futu overnight WS...';
+    this.futuAuthed = false;
+
+    const overnightSyms: string[] = ['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain'];
+    for (const tk of this.spotWatchlist) {
+      const sym = toChartSymbolFromTicker(tk);
+      if (sym && isStockSymbol(sym) && !overnightSyms.includes(sym)) {
+        overnightSyms.push(sym);
+      }
+    }
+
+    try {
+      const ws = new WebSocket(FUTU_WS_ENDPOINT);
+      this.futuWs = ws;
+
+      ws.addEventListener('open', () => {
+        if (this.futuWs !== ws) return;
+        ws.send(
+          JSON.stringify({
+            action: 'auth',
+            data: {
+              auth_type: 'oauth2',
+              authorization: `Bearer ${token}`,
+            },
+          }),
+        );
+      });
+
+      ws.addEventListener('message', (ev: Event) => {
+        if (this.futuWs !== ws) return;
+        const recvTsMs = Date.now();
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== 'string') return;
+        this.handleFutuMessage(ws, raw, recvTsMs, overnightSyms);
+      });
+
+      ws.addEventListener('error', () => {
+        if (this.futuWs !== ws) return;
+        this.futuWsState = 'error';
+        this.futuWsDetail = 'Futu WS error';
+      });
+
+      ws.addEventListener('close', () => {
+        if (this.futuWs !== ws) return;
+        this.futuWs = null;
+        this.futuAuthed = false;
+        const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
+        if (flushed.length > 0) {
+          void this.persistAggregatedBars(flushed, 'futu-ws');
+        }
+        if (this.futuWsState !== 'sleeping') {
+          this.futuWsState = 'disconnected';
+          this.futuRetryAfterMs = Date.now() + 5000;
+        }
+      });
+    } catch (err) {
+      this.futuWs = null;
+      this.futuWsState = 'error';
+      this.futuWsDetail = err instanceof Error ? err.message : String(err);
+      this.futuRetryAfterMs = Date.now() + 10_000;
+    }
+  }
+
+  private handleFutuMessage(
+    ws: WebSocket,
+    raw: string,
+    recvTsMs: number,
+    overnightSyms: string[],
+  ): void {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const msgType = String(msg.type ?? msg.action ?? '').toUpperCase();
+    const errCode = Number(msg.code ?? msg.ret_code ?? 0);
+
+    if (!this.futuAuthed && msgType !== 'QUOTE' && msgType !== 'TICKER' && msgType !== 'MARKET_STATE') {
+      if (errCode !== 0 || msg.ok === false || msg.success === false || msgType === 'ERROR') {
+        this.futuWsState = 'error';
+        this.futuWsDetail = `Futu auth failed: ${String(msg.message ?? errCode)}`;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.futuAuthed = true;
+      this.futuWsState = 'connected';
+      this.futuWsDetail = `Overnight connected (${overnightSyms.length} syms)`;
+      this.barAggregator.markConnected(recvTsMs);
+      ws.send(JSON.stringify({ id: `sub-q-${recvTsMs}`, action: 'subscribe', quote: overnightSyms }));
+      ws.send(JSON.stringify({ id: `sub-t-${recvTsMs}`, action: 'subscribe', ticker: overnightSyms }));
+      return;
+    }
+
+    const pushTsMs = normalizeWsEventTimeMs(msg.timestamp, recvTsMs);
+    if (msgType === 'TICKER') {
+      const payload = (msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data)
+        ? msg.data
+        : msg) as Record<string, unknown>;
+      const items = Array.isArray(msg.data)
+        ? msg.data
+        : Array.isArray(payload.ticker_list)
+          ? payload.ticker_list
+          : [payload];
+      for (const rawItem of items) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const sym = String(item.code ?? item.symbol ?? msg.symbol ?? payload.symbol ?? '');
+        if (!sym.startsWith('US.')) continue;
+        const price = Number(item.price ?? item.last_price);
+        if (!Number.isFinite(price) || price <= 0) continue;
+        const size = Math.max(0, Number(item.volume ?? item.size ?? 0) || 0);
+        const eventTsMs = normalizeWsEventTimeMs(
+          item.time_ms ?? item.data_time_ms ?? item.timestamp ?? item.time,
+          pushTsMs,
+        );
+        this.ingestPriceTick(sym as ChartSymbol, sym.slice(3), price, size, eventTsMs, recvTsMs);
+      }
+    } else if (msgType === 'QUOTE') {
+      const payload = (msg.data && typeof msg.data === 'object' ? msg.data : msg) as Record<string, unknown>;
+      const sym = String(msg.symbol ?? payload.symbol ?? payload.code ?? '');
+      if (!sym.startsWith('US.')) return;
+      const ov = payload.overnight && typeof payload.overnight === 'object'
+        ? (payload.overnight as Record<string, unknown>)
+        : null;
+      const price = Number(ov?.price ?? ov?.last_price ?? payload.last_price ?? payload.price);
+      if (!Number.isFinite(price) || price <= 0) return;
+      const eventTsMs = normalizeWsEventTimeMs(
+        ov?.data_time_ms ?? payload.data_time_ms ?? payload.data_time,
+        pushTsMs,
+      );
+      this.ingestPriceTick(sym as ChartSymbol, sym.slice(3), price, 0, eventTsMs, recvTsMs);
+    }
+  }
+
+  private closeStreamWs(reason: string): void {
+    if (this.streamWs) {
+      try {
+        this.streamWs.close(1000, reason);
+      } catch {
+        // ignore
+      }
+      this.streamWs = null;
+    }
+    this.subscribedContracts = [];
+    this.subscribedCenterStrike = null;
+    if (this.streamWsState !== 'paused-cap' && this.streamWsState !== 'paused-auth') {
+      this.streamWsState = 'sleeping';
+      this.streamWsDetail = reason;
+    }
+  }
+
+  private closeFlowWs(reason: string): void {
+    if (this.flowWs) {
+      try {
+        this.flowWs.close(1000, reason);
+      } catch {
+        // ignore
+      }
+      this.flowWs = null;
+    }
+    if (this.flowWsState !== 'paused-cap' && this.flowWsState !== 'paused-auth') {
+      this.flowWsState = 'sleeping';
+      this.flowWsDetail = reason;
+    }
+  }
+
+  private closeFutuWs(reason: string): void {
+    if (this.futuWs) {
+      try {
+        this.futuWs.close(1000, reason);
+      } catch {
+        // ignore
+      }
+      this.futuWs = null;
+    }
+    this.futuAuthed = false;
+    this.futuWsState = 'sleeping';
+    this.futuWsDetail = reason;
+  }
+
+  // ==================== TIMERS: 5s SKEWBOT / 30s D1 / 60s R2 + HEATMAP ====================
+
+  private async onFast5sTick(): Promise<void> {
+    const now = Date.now();
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
+    if (!win.shouldBeAwake || this.checkDailySafetyCaps()) {
+      await this.ensureScheduleState(true);
+      return;
+    }
+
+    if (win.isYehangsheHours && win.isRth && this.streamWsState === 'connected') {
+      this.syncYehangsheRthOptionSubscriptions(true, win.clock.dateStr);
+    }
+
+    if (!win.isRth || !(this.latestSpot && this.latestSpot > 0) || this.nbboBook.size < 6) {
+      return;
+    }
+
+    await this.ensurePrevCloseAndSkewbotHydrated(win.clock.dateStr);
+    const session = this.skewbotSession ?? createEmptySessionState(win.clock.dateStr, win.clock.dateStr);
+    this.skewbotSession = session;
+
+    const spot = this.latestSpot;
+    const expiry = win.clock.dateStr;
+    const contracts: SkewbotOptionContract[] = [];
+    let latestNbboEventMs = now;
+    let latestNbboRecvMs = now;
+
+    for (const q of this.nbboBook.values()) {
+      if (q.expiry !== expiry) continue;
+      if (now - q.recvTsMs > 180_000) continue;
+      if (!(q.bid > 0 && q.ask > 0 && q.ask >= q.bid)) continue;
+      if (q.eventTsMs > latestNbboEventMs) latestNbboEventMs = q.eventTsMs;
+      if (q.recvTsMs > latestNbboRecvMs) latestNbboRecvMs = q.recvTsMs;
+
+      contracts.push({
+        code: q.occNoPrefix,
+        expiry: q.expiry,
+        strike: q.strike,
+        right: q.right,
+        dteDays: 0,
+        lastPrice: q.mid,
+        bidPrice: q.bid,
+        askPrice: q.ask,
+        bidVol: q.bidSize,
+        askVol: q.askSize,
+        volume: 0,
+        openInterest: 0,
+        futuIv: null,
+        futuDelta: null,
+        futuGamma: null,
+        futuVega: null,
+        futuTheta: null,
+        updateTimeMs: q.eventTsMs,
+      });
+    }
+
+    if (contracts.length < 6) return;
+
+    // Aggregate 60s FlowWindow for Taker / Txn Flex
+    const flowCutoff = now - 60_000;
+    this.recentFlowEvents = this.recentFlowEvents.filter((e) => e.recvTsMs >= flowCutoff);
+    let flowWindow: SkewbotFlowWindowInput | null = null;
+    if (this.recentFlowEvents.length > 0) {
+      let callBuyUsd = 0;
+      let callSellUsd = 0;
+      let putBuyUsd = 0;
+      let putSellUsd = 0;
+      const byStrikeMap = new Map<
+        string,
+        { strike: number; right: 'CALL' | 'PUT'; buyUsd: number; sellUsd: number; ivW: number; wSum: number }
+      >();
+      for (const e of this.recentFlowEvents) {
+        if (e.right === 'CALL') {
+          callBuyUsd += e.buyUsd;
+          callSellUsd += e.sellUsd;
+        } else {
+          putBuyUsd += e.buyUsd;
+          putSellUsd += e.sellUsd;
+        }
+        const skey = `${e.strike}|${e.right}`;
+        const acc = byStrikeMap.get(skey) ?? {
+          strike: e.strike,
+          right: e.right,
+          buyUsd: 0,
+          sellUsd: 0,
+          ivW: 0,
+          wSum: 0,
+        };
+        acc.buyUsd += e.buyUsd;
+        acc.sellUsd += e.sellUsd;
+        const tot = e.buyUsd + e.sellUsd;
+        if (e.ivDecimal !== null && tot > 0) {
+          acc.ivW += e.ivDecimal * tot;
+          acc.wSum += tot;
+        }
+        byStrikeMap.set(skey, acc);
+      }
+      const byStrike: SkewbotFlowStrikeSample[] = Array.from(byStrikeMap.values()).map((a) => ({
+        strike: a.strike,
+        right: a.right,
+        buyUsd: a.buyUsd,
+        sellUsd: a.sellUsd,
+        txnIv: a.wSum > 0 ? a.ivW / a.wSum : null,
+      }));
+      flowWindow = {
+        windowSec: 60,
+        callBuyUsd,
+        callSellUsd,
+        putBuyUsd,
+        putSellUsd,
+        tradeCount: this.recentFlowEvents.length,
+        byStrike,
+      };
+    }
+
+    const snapshot: SkewbotSpxSnapshotResponse = {
+      ok: true,
+      provider: 'yehangshe',
+      quotaUsed: 0,
+      timestampMs: latestNbboEventMs,
+      recvTimestampMs: now,
+      spot,
+      prevClose: this.spxPrevClose,
+      frontExpiry: expiry,
+      chains: { [expiry]: contracts },
+    };
+
+    const frame = computeSkewbotFrame(snapshot, session, flowWindow);
+    if (frame.netGexUsd === 0 && this.latestSpxNetGexUsd !== 0) {
+      frame.netGexUsd = this.latestSpxNetGexUsd;
+      frame.latestPoint.netGexUsd = this.latestSpxNetGexUsd;
+    }
+    this.latestSkewbotFrame = frame;
+    this.lastSkewbotAtMs = now;
+
+    const pt = frame.latestPoint;
+    const payloadJson = JSON.stringify(pt);
+    const stored: StoredSkewbotPoint = {
+      sessionDate: win.clock.dateStr,
+      frontExpiry: expiry,
+      timeSec: Math.floor(pt.timeMs / 1000),
+      spot: pt.spot,
+      payloadJson,
+      eventTsMs: pt.eventTimeMs ?? latestNbboEventMs,
+      recvTsMs: now,
+    };
+    this.pendingD1Skewbot.push(stored);
+
+    this.pushArchiveEntry(
+      'skewbot',
+      {
+        ...pt,
+        event_ts_ms: stored.eventTsMs,
+        recv_ts_ms: now,
+      },
+      stored.eventTsMs ?? now,
+      now,
+    );
+
+    this.broadcast('skewbot', {
+      type: 'skewbot',
+      sessionDate: win.clock.dateStr,
+      frontExpiry: expiry,
+      frame,
+      eventTsMs: stored.eventTsMs,
+      recvTsMs: now,
+    });
+
+    // Update Flow Pulse generations when flow events accumulated
+    if (this.flowEventsSinceLastGen > 0 || this.flowPulseGenerations.length > 0) {
+      this.flowEventsSinceLastGen = 0;
+      const strikes: FlowStrikeRecord[] = Array.from(this.cumFlowByContract.values()).map((s) => ({
+        strike: s.strike,
+        right: s.right,
+        cumBuyUsd: s.cumBuyUsd,
+        cumSellUsd: s.cumSellUsd,
+        cumBuyVol: s.cumBuyVol,
+        cumSellVol: s.cumSellVol,
+        askSweep: s.askSweep,
+        bidSweep: s.bidSweep,
+      }));
+      if (strikes.length > 0) {
+        this.flowPulseGenerations.push({ tsMs: now, spot, strikes });
+        const cutoffGen = now - 16 * 60_000;
+        this.flowPulseGenerations = this.flowPulseGenerations
+          .filter((g) => g.tsMs >= cutoffGen)
+          .slice(-180);
+        const fpRes = calculate_flow_pulse(this.flowPulseGenerations, {
+          fullTapeActive: true,
+          netGexUsd: frame.netGexUsd,
+          etMinutesOfDay: win.clock.mins,
+          minutesToClose: Math.max(0, 16 * 60 - win.clock.mins),
+        });
+        this.latestFlowPulseResult = fpRes;
+        this.broadcast('flow', {
+          type: 'flow_pulse',
+          result: fpRes,
+          eventTsMs: this.lastEventTsMs ?? now,
+          recvTsMs: now,
+        });
+      }
+    }
+  }
+
+  private async persistAggregatedBars(
+    items: ReturnType<WsBarAggregator['flushExpired']>,
+    source: string,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    const bySym = new Map<string, CandleBar[]>();
+    for (const item of items) {
+      let arr = bySym.get(item.symbol);
+      if (!arr) {
+        arr = [];
+        bySym.set(item.symbol, arr);
+      }
+      arr.push(item.bar);
+    }
+    for (const [sym, bars] of bySym.entries()) {
+      try {
+        const written = await this.store.upsertBars(sym, 1, bars, source);
+        this.dailyStats.d1RowsWritten += Math.max(written, bars.length);
+      } catch (err) {
+        console.warn(`[collector:d1Bars:${sym}]`, err instanceof Error ? err.message : err);
+      }
+    }
+  }
+
+  private async flushD1Batches(): Promise<void> {
+    const now = Date.now();
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
+    const barSource = win.isFutuOvernight && !win.isYehangsheHours ? 'futu-ws' : 'yehangshe-1m';
+
+    const closed = this.barAggregator.flushExpired(now);
+    const partial = this.barAggregator.checkpointDirtyOpenBars(now);
+    const combined = [...closed, ...partial];
+    if (combined.length > 0) {
+      await this.persistAggregatedBars(combined, barSource);
+    }
+
+    if (this.pendingD1Skewbot.length > 0) {
+      const batch = this.pendingD1Skewbot.splice(0, this.pendingD1Skewbot.length);
+      try {
+        const n = await this.store.upsertSkewbotPoints(batch);
+        this.dailyStats.d1RowsWritten += Math.max(n, batch.length);
+      } catch (err) {
+        console.warn('[collector:d1Skewbot]', err instanceof Error ? err.message : err);
+        this.pendingD1Skewbot.unshift(...batch.slice(-50));
+      }
+    }
+
+    this.lastFlushAtMs = Date.now();
+  }
+
+  private async flushArchiveBuffers(): Promise<void> {
+    const bucket = this.env.ARCHIVE_R2;
+    if (!bucket) return;
+    const streams: ArchiveStreamName[] = ['nbbo', 'flow', 'ticks', 'heatmap', 'skewbot'];
+    for (const stream of streams) {
+      const entries = this.archiveBuffers[stream];
+      if (entries.length === 0) continue;
+      const batch = entries.splice(0, entries.length);
+      this.archiveBufferBytes[stream] = 0;
+      try {
+        const res = await writeArchiveBatch(bucket, stream, batch, Date.now());
+        if (res.count > 0) {
+          this.dailyStats.r2Puts += 1;
+          this.dailyStats.r2BytesWritten += res.gzBytes;
+        }
+      } catch (err) {
+        console.warn(`[collector:r2:${stream}]`, err instanceof Error ? err.message : err);
+        this.archiveBuffers[stream].unshift(...batch.slice(-1000));
+      }
+    }
+    this.lastFlushAtMs = Date.now();
+  }
+
+  private async flushAll(forceDisconnect = false): Promise<void> {
+    if (this.flushInFlight) {
+      await this.flushInFlight;
+      return;
+    }
+    this.flushInFlight = (async () => {
+      if (forceDisconnect) {
+        const remaining = this.barAggregator.flushAllOnDisconnect(Date.now());
+        if (remaining.length > 0) {
+          await this.persistAggregatedBars(remaining, 'yehangshe-1m');
+        }
+      }
+      await this.flushD1Batches();
+      await this.flushArchiveBuffers();
+      await this.ctx.storage.put('dailyStats', this.dailyStats);
+    })();
+    try {
+      await this.flushInFlight;
+    } finally {
+      this.flushInFlight = null;
+    }
+  }
+
+  private async onSlow60sTick(): Promise<void> {
+    const now = Date.now();
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
+    this.resetDailyStatsIfNeeded(win.clock.dateStr);
+
+    if (win.isRth) {
+      await this.recordAtmStraddleMinute(now, win.clock.dateStr);
+    }
+    if (win.isHeatmapWindow && this.yehangsheApiKey) {
+      await this.pollStaggeredHeatmaps(now);
+    }
+    if (win.isYehangsheHours && this.yehangsheApiKey) {
+      if (win.clock.mins >= 9 * 60 + 32 && win.clock.mins <= 16 * 60 + 15) {
+        await this.pollOpeningDealerGexBatch(win.clock.dateStr);
+      }
+      if (win.clock.mins >= 16 * 60 && win.clock.mins <= 16 * 60 + 8) {
+        await this.pollClosingDealerGexBatch(win.clock.dateStr);
+      }
+    }
+
+    await this.flushArchiveBuffers();
+    await this.ctx.storage.put('dailyStats', this.dailyStats);
+    this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+  }
+
+  private async recordAtmStraddleMinute(nowMs: number, etDate: string): Promise<void> {
+    const spot = this.latestSpot;
+    if (!spot || !(spot > 0) || this.nbboBook.size < 2) return;
+    const minSec = Math.floor(nowMs / 60_000) * 60;
+    if (minSec <= this.lastStraddleMinuteSec) return;
+
+    const byStrike = new Map<number, { call?: NbboQuote; put?: NbboQuote }>();
+    for (const q of this.nbboBook.values()) {
+      if (q.expiry !== etDate || nowMs - q.recvTsMs > 120_000) continue;
+      if (!(q.bid > 0 && q.ask > 0 && q.mid > 0)) continue;
+      const entry = byStrike.get(q.strike) ?? {};
+      if (q.right === 'CALL') entry.call = q;
+      else entry.put = q;
+      byStrike.set(q.strike, entry);
+    }
+
+    let bestStrike = 0;
+    let bestDist = Infinity;
+    let bestCall: NbboQuote | undefined;
+    let bestPut: NbboQuote | undefined;
+    for (const [k, pair] of byStrike.entries()) {
+      if (!pair.call || !pair.put) continue;
+      const dist = Math.abs(k - spot);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestStrike = k;
+        bestCall = pair.call;
+        bestPut = pair.put;
+      }
+    }
+    if (!bestCall || !bestPut || bestDist > 25) return;
+
+    this.lastStraddleMinuteSec = minSec;
+    const tYears = expiryToYears(etDate, nowMs, 0);
+    const callIv = solveImpliedVol(bestCall.mid, spot, bestStrike, tYears, 'CALL');
+    const putIv = solveImpliedVol(bestPut.mid, spot, bestStrike, tYears, 'PUT');
+    const point: AtmStraddlePoint = {
+      ticker: 'SPX',
+      timeSec: minSec,
+      sessionDate: etDate,
+      strike: bestStrike,
+      spot,
+      callPrice: bestCall.mid,
+      putPrice: bestPut.mid,
+      straddle: +(bestCall.mid + bestPut.mid).toFixed(4),
+      callIv: callIv !== null ? +callIv.toFixed(6) : null,
+      putIv: putIv !== null ? +putIv.toFixed(6) : null,
+      eventTsMs: Math.max(bestCall.eventTsMs, bestPut.eventTsMs),
+      recvTsMs: nowMs,
+      source: 'do-nbbo',
+    };
+    try {
+      await this.store.upsertStraddlePoints([point]);
+      this.dailyStats.d1RowsWritten += 1;
+    } catch (err) {
+      console.warn('[collector:straddle]', err instanceof Error ? err.message : err);
+    }
+  }
+
+  private async pollStaggeredHeatmaps(nowMs: number): Promise<void> {
+    const apiKey = this.yehangsheHeatmapKey || this.yehangsheApiKey;
+    if (!apiKey) return;
+    const targetBucketSec = Math.floor((nowMs - 15_000) / 300_000) * 300;
+    if (targetBucketSec <= this.lastHeatmapBucketPolledSec) return;
+    this.lastHeatmapBucketPolledSec = targetBucketSec;
+
+    const concurrency = 4;
+    for (let i = 0; i < this.heatmapWatchlist.length; i += concurrency) {
+      const chunk = this.heatmapWatchlist.slice(i, i + concurrency);
+      await Promise.allSettled(
+        chunk.map(async (ticker) => {
+          try {
+            const res = await this.yehangshe.fetchHeatmapSnapshot(
+              apiKey,
+              ticker,
+              this.heatmapEtags.get(ticker),
+            );
+            this.dailyStats.heatmapCreditsUsed += res.creditsUsed;
+            if (res.etag) this.heatmapEtags.set(ticker, res.etag);
+            if (res.status !== 'fetched') return;
+
+            const parsedMs = Date.parse(res.generatedAt);
+            const publishedTsMs = Number.isFinite(parsedMs) ? parsedMs : res.recvTsMs;
+            const bucketSec = Math.floor(publishedTsMs / 1000 / 300) * 300;
+
+            const byExp = new Map<string, Array<{ strike: number; gex: number }>>();
+            for (const c of res.cells) {
+              let arr = byExp.get(c.expiration);
+              if (!arr) {
+                arr = [];
+                byExp.set(c.expiration, arr);
+              }
+              arr.push({ strike: c.strike, gex: c.gex });
+            }
+
+            const buckets: HeatmapBucketRecord[] = [];
+            for (const [expiration, cells] of byExp.entries()) {
+              buckets.push({
+                ticker,
+                intervalSec: 300,
+                timeSec: bucketSec,
+                sessionDate: res.sessionDate,
+                expiration,
+                dteTd: computeTradingDaysDte(res.sessionDate, expiration),
+                spotUsd: res.spotUsd,
+                source: 'yehangshe-5m-live',
+                publishedTsMs,
+                recvTsMs: res.recvTsMs,
+                cells,
+              });
+            }
+
+            if (buckets.length > 0) {
+              if (ticker === 'SPX') {
+                const spx0dte = buckets.find((b) => b.dteTd === 0) ?? buckets[0]!;
+                this.latestSpxNetGexUsd = spx0dte.cells.reduce((sum, c) => sum + c.gex, 0);
+              }
+              const written = await this.heatmapStore.upsertBuckets(buckets);
+              this.dailyStats.d1RowsWritten += written;
+              this.lastHeatmapAtMs = res.recvTsMs;
+              this.pushArchiveEntry(
+                'heatmap',
+                {
+                  ticker,
+                  bucket_sec: bucketSec,
+                  session_date: res.sessionDate,
+                  spot_usd: res.spotUsd,
+                  cells_count: res.cells.length,
+                  cells: res.cells,
+                  event_ts_ms: publishedTsMs,
+                  recv_ts_ms: res.recvTsMs,
+                },
+                publishedTsMs,
+                res.recvTsMs,
+              );
+              this.broadcast('heatmap', {
+                type: 'heatmap',
+                ticker,
+                bucketTimeSec: bucketSec,
+                eventTsMs: publishedTsMs,
+                recvTsMs: res.recvTsMs,
+              });
+            }
+          } catch (err) {
+            console.warn(`[collector:heatmap:${ticker}]`, err instanceof Error ? err.message : err);
+          }
+        }),
+      );
+    }
+  }
+
+  private async pollOpeningDealerGexBatch(sessionDate: string): Promise<void> {
+    const apiKey = this.yehangsheHeatmapKey || this.yehangsheApiKey;
+    if (!apiKey) return;
+    const pending: HeatmapTicker[] = [];
+    for (const t of this.heatmapWatchlist) {
+      const k = `${sessionDate}|${t}`;
+      if (!this.openingGexChecked.has(k)) {
+        pending.push(t);
+        if (pending.length >= 3) break;
+      }
+    }
+    if (pending.length === 0) return;
+
+    await Promise.allSettled(
+      pending.map(async (ticker) => {
+        const key = `${sessionDate}|${ticker}`;
+        try {
+          const existing = await this.heatmapStore.getOpeningDealerGex(ticker, sessionDate);
+          if (existing) {
+            this.openingGexChecked.add(key);
+            return;
+          }
+          const res = await this.yehangshe.fetchOpeningDealerGex1m(apiKey, ticker, sessionDate);
+          this.dailyStats.heatmapCreditsUsed += res.creditsUsed;
+          if (res.status === 'fetched' && res.record) {
+            await this.heatmapStore.upsertOpeningDealerGex([res.record]);
+            this.dailyStats.d1RowsWritten += 1;
+            this.openingGexChecked.add(key);
+          } else if (res.status === 'not-found') {
+            this.openingGexChecked.add(key);
+          }
+        } catch (err) {
+          console.warn(`[collector:openGex:${ticker}]`, err instanceof Error ? err.message : err);
+        }
+      }),
+    );
+  }
+
+  private async pollClosingDealerGexBatch(sessionDate: string): Promise<void> {
+    const apiKey = this.yehangsheHeatmapKey || this.yehangsheApiKey;
+    if (!apiKey) return;
+    const pending: HeatmapTicker[] = [];
+    for (const t of this.heatmapWatchlist) {
+      const k = `${sessionDate}|${t}`;
+      if (!this.closingGexChecked.has(k)) {
+        pending.push(t);
+        if (pending.length >= 4) break;
+      }
+    }
+    if (pending.length === 0) return;
+
+    await Promise.allSettled(
+      pending.map(async (ticker) => {
+        const key = `${sessionDate}|${ticker}`;
+        try {
+          const existing = await this.heatmapStore.getOpeningDealerGex(ticker, sessionDate);
+          if (existing?.closeTotalGexUsd != null) {
+            this.closingGexChecked.add(key);
+            return;
+          }
+          const res = await this.yehangshe.fetchDealerGexLive(apiKey, ticker);
+          this.dailyStats.heatmapCreditsUsed += res.creditsUsed;
+          if (
+            res.status === 'fetched' &&
+            typeof res.totalGexUsd === 'number' &&
+            res.snapshotAt
+          ) {
+            const closeRecvTsMs = Date.now();
+            const record: OpeningDealerGexRecord = existing
+              ? {
+                  ...existing,
+                  closeSnapshotAt: res.snapshotAt,
+                  closeSnapshotTimeEt: res.snapshotTimeEt ?? '16:00:00',
+                  closeTotalGexUsd: res.totalGexUsd,
+                  closeSpotUsd: res.spotUsd ?? null,
+                  closeRegime: classifyGammaRegime(res.totalGexUsd),
+                  closeSource: 'yehangshe-live',
+                  closeRecvTsMs,
+                }
+              : {
+                  ticker,
+                  sessionDate,
+                  snapshotAt: res.snapshotAt,
+                  snapshotTimeEt: res.snapshotTimeEt ?? '16:00:00',
+                  totalGexUsd: res.totalGexUsd,
+                  spotUsd: res.spotUsd ?? null,
+                  gammaFlipUsd: res.gammaFlipUsd ?? null,
+                  kingStrikeUsd: res.kingStrikeUsd ?? null,
+                  callWallStrikeUsd: res.callWallStrikeUsd ?? null,
+                  putWallStrikeUsd: res.putWallStrikeUsd ?? null,
+                  regime: classifyGammaRegime(res.totalGexUsd),
+                  source: 'yehangshe-live',
+                  recvTsMs: closeRecvTsMs,
+                  closeSnapshotAt: res.snapshotAt,
+                  closeSnapshotTimeEt: res.snapshotTimeEt ?? '16:00:00',
+                  closeTotalGexUsd: res.totalGexUsd,
+                  closeSpotUsd: res.spotUsd ?? null,
+                  closeRegime: classifyGammaRegime(res.totalGexUsd),
+                  closeSource: 'yehangshe-live',
+                  closeRecvTsMs,
+                };
+            await this.heatmapStore.upsertOpeningDealerGex([record]);
+            this.dailyStats.d1RowsWritten += 1;
+            this.closingGexChecked.add(key);
+          } else if (res.status === 'not-found') {
+            this.closingGexChecked.add(key);
+          }
+        } catch (err) {
+          console.warn(`[collector:closeGex:${ticker}]`, err instanceof Error ? err.message : err);
+        }
+      }),
+    );
+  }
+
+  // ==================== INCOMING BROWSER HIBERNATION WS ====================
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== 'string') return;
+    if (message === 'ping') {
+      try {
+        ws.send('pong');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    try {
+      const msg = JSON.parse(message) as { action?: string; type?: string };
+      if (msg.type === 'ping' || msg.action === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', tsMs: Date.now() }));
+      }
+    } catch {
+      // ignore invalid message
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    try {
+      ws.close(code || 1000, reason || 'Closed');
+    } catch {
+      // ignore
+    }
+  }
+
+  async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
+    try {
+      ws.close(1011, 'WebSocket error');
+    } catch {
+      // ignore
+    }
+  }
+
+  // ==================== HTTP ENDPOINTS ON DO STUB ====================
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+
+    if (pathname === '/ws') {
+      const upgradeHeader = request.headers.get('Upgrade');
+      if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
+        return new Response('Expected Upgrade: websocket', { status: 426 });
+      }
+      const channelsParam = (url.searchParams.get('channels') || 'ticks,heatmap,flow,status')
+        .split(',')
+        .map((c) => c.trim().toLowerCase())
+        .filter((c) => VALID_CHANNELS.has(c));
+      const tags = Array.from(new Set(channelsParam.length > 0 ? channelsParam : ['ticks', 'status']));
+      if (!tags.includes('status')) tags.push('status');
+
+      const pairCtor = (globalThis as unknown as { WebSocketPair: new () => { 0: WebSocket; 1: WebSocket } })
+        .WebSocketPair;
+      const pair = new pairCtor();
+      const client = pair[0];
+      const server = pair[1];
+      this.ctx.acceptWebSocket(server, tags);
+
+      try {
+        server.send(JSON.stringify({ type: 'collector_status', status: this.buildStatusResponse() }));
+        if (tags.includes('skewbot') && this.latestSkewbotFrame) {
+          server.send(
+            JSON.stringify({
+              type: 'skewbot',
+              sessionDate: this.skewbotSession?.sessionDate ?? formatEtDate(Date.now()),
+              frontExpiry: this.frontExpiry ?? formatEtDate(Date.now()),
+              frame: this.latestSkewbotFrame,
+              eventTsMs: this.latestSkewbotFrame.timestampMs,
+              recvTsMs: this.lastSkewbotAtMs ?? Date.now(),
+            }),
+          );
+        }
+        if (tags.includes('flow') && this.latestFlowPulseResult) {
+          server.send(
+            JSON.stringify({
+              type: 'flow_pulse',
+              result: this.latestFlowPulseResult,
+              eventTsMs: this.lastEventTsMs ?? Date.now(),
+              recvTsMs: this.lastRecvTsMs ?? Date.now(),
+            }),
+          );
+        }
+      } catch {
+        // ignore send errors on handshake
+      }
+
+      // Ensure active schedule checks on browser arrival without blocking open-market windows
+      void this.ensureScheduleState(true);
+      return new Response(null, { status: 101, webSocket: client } as unknown as ResponseInit);
+    }
+
+    if (pathname === '/internal/status' && request.method === 'GET') {
+      await this.reloadAccountConfig(false);
+      return Response.json(this.buildStatusResponse());
+    }
+
+    if (pathname === '/internal/skewbot-live' && request.method === 'GET') {
+      return Response.json({
+        ok: true,
+        frame: this.latestSkewbotFrame,
+        sessionDate: this.skewbotSession?.sessionDate ?? formatEtDate(Date.now()),
+        frontExpiry: this.frontExpiry ?? formatEtDate(Date.now()),
+        latestSpot: this.latestSpot,
+        nbboCount: this.nbboBook.size,
+        updatedAtMs: this.lastSkewbotAtMs,
+        status: this.buildStatusResponse(),
+      });
+    }
+
+    if (pathname === '/internal/watchdog' && request.method === 'POST') {
+      await this.ensureScheduleState(true);
+      return Response.json({ ok: true, status: this.buildStatusResponse() });
+    }
+
+    if (pathname === '/internal/control' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        action?: 'wake' | 'sleep' | 'flush' | 'reload' | 'force_wake_30m' | 'restart';
+      };
+      const action = body.action ?? 'wake';
+      const now = Date.now();
+
+      if (action === 'restart') {
+        await this.flushAll(true);
+        this.stopInMemoryIntervals();
+        this.closeStreamWs('Manual restart');
+        this.closeFlowWs('Manual restart');
+        this.closeFutuWs('Manual restart');
+        await this.ctx.storage.setAlarm(now + 1000);
+        try {
+          this.ctx.abort?.('Manual collector restart');
+        } catch {
+          // abort throws to terminate DO isolate cleanly
+        }
+        return Response.json({ ok: true, action, status: this.buildStatusResponse() });
+      } else if (action === 'reload') {
+        await this.reloadAccountConfig(true);
+        this.closeStreamWs('Config reloaded');
+        this.closeFlowWs('Config reloaded');
+        this.closeFutuWs('Config reloaded');
+        this.streamRetryAfterMs = 0;
+        this.flowRetryAfterMs = 0;
+        this.futuRetryAfterMs = 0;
+        await this.ensureScheduleState(true);
+      } else if (action === 'force_wake_30m') {
+        this.forceWakeUntilMs = now + 30 * 60_000;
+        await this.ctx.storage.put('forceWakeUntilMs', this.forceWakeUntilMs);
+        await this.ensureScheduleState(true);
+      } else if (action === 'wake') {
+        this.streamRetryAfterMs = 0;
+        this.flowRetryAfterMs = 0;
+        this.futuRetryAfterMs = 0;
+        await this.ensureScheduleState(true);
+      } else if (action === 'sleep') {
+        this.forceWakeUntilMs = 0;
+        await this.ctx.storage.put('forceWakeUntilMs', 0);
+        await this.enterSleepMode(now, formatEtDate(now));
+      } else if (action === 'flush') {
+        await this.flushAll(false);
+        await this.onSlow60sTick();
+      }
+
+      return Response.json({ ok: true, action, status: this.buildStatusResponse() });
+    }
+
+    return new Response('Not found', { status: 404 });
+  }
+}

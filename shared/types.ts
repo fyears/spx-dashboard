@@ -41,7 +41,7 @@ export type DataProvider = 'futu' | 'yehangshe';
 export type VolumeSourceMode = 'self' | 'future' | 'etf' | 'none';
 export const YEHANGSHE_SYMBOLS: readonly TrackedSymbol[] = ['US..SPX', 'US.SPY', 'US.QQQ'] as const;
 export function isYehangsheChartSymbol(sym: string): boolean {
-  return (YEHANGSHE_SYMBOLS as readonly string[]).includes(sym);
+  return (YEHANGSHE_SYMBOLS as readonly string[]).includes(sym) || isStockSymbol(sym);
 }
 export type IntradayTimeframeKey = '1m' | '2m' | '5m' | '10m' | '15m' | '1h';
 export type HigherTimeframeKey = '1D' | '1W' | '1M' | '1Y';
@@ -111,6 +111,8 @@ export interface CandleBar {
   synthetic?: boolean;
   /** Present on resampled multi-minute boundary bars that combine both real and synthetic 1m bars */
   mixedSynthSource?: SynthSource;
+  /** Exact server receipt timestamp in UTC epoch milliseconds (zero-lookahead bi-temporal tracking) */
+  recvTsMs?: number;
 }
 
 export interface ExtendedSessionPrice {
@@ -320,7 +322,7 @@ export interface SaveLevelsRequest {
 }
 
 export interface WsIngestBar {
-  symbol: TrackedSymbol;
+  symbol: ChartSymbol;
   /** Minute bucket Unix timestamp in seconds (multiple of 60) */
   time: number;
   open: number;
@@ -330,6 +332,8 @@ export interface WsIngestBar {
   volume: number;
   /** True when WS observed the entire minute cleanly (or bar was seeded from REST and closed on WS) */
   complete: boolean;
+  /** Exact server/client receipt timestamp in UTC epoch milliseconds */
+  recvTsMs?: number;
 }
 
 export interface WsIngestRequest {
@@ -364,6 +368,10 @@ export interface HeatmapBucketRecord {
   spotUsd: number | null;
   source: string;
   cells: HeatmapCellRecord[];
+  /** Upstream generated_at / published timestamp (epoch ms) */
+  publishedTsMs?: number | null;
+  /** Exact server receipt timestamp (epoch ms) */
+  recvTsMs?: number | null;
 }
 
 export interface HeatmapTickerStat {
@@ -426,12 +434,14 @@ export interface OpeningDealerGexRecord {
   putWallStrikeUsd: number | null;
   regime: GammaRegime;
   source: string;
+  recvTsMs?: number | null;
   closeSnapshotAt: string | null;
   closeSnapshotTimeEt: string | null;
   closeTotalGexUsd: number | null;
   closeSpotUsd: number | null;
   closeRegime: GammaRegime | null;
   closeSource: string | null;
+  closeRecvTsMs?: number | null;
 }
 
 export interface OpeningDealerGexListResponse {
@@ -624,6 +634,8 @@ export interface AtmStraddlePoint {
   callIv: number | null;
   putIv: number | null;
   source?: string;
+  eventTsMs?: number | null;
+  recvTsMs?: number | null;
 }
 
 export interface StraddleRangeResponse {
@@ -710,7 +722,7 @@ export interface SkewbotOptionContract {
 
 export interface SkewbotSpxExpirationsResponse {
   ok: boolean;
-  provider: 'futu';
+  provider: 'futu' | 'yehangshe';
   quotaUsed: 0;
   expirations: SkewbotExpirationInfo[];
   error?: string;
@@ -718,9 +730,10 @@ export interface SkewbotSpxExpirationsResponse {
 
 export interface SkewbotSpxSnapshotResponse {
   ok: boolean;
-  provider: 'futu';
+  provider: 'futu' | 'yehangshe';
   quotaUsed: 0;
   timestampMs: number;
+  recvTimestampMs?: number;
   spot: number;
   prevClose: number;
   frontExpiry: string;
@@ -734,6 +747,139 @@ export interface StoredSkewbotPoint {
   timeSec: number;
   spot: number;
   payloadJson: string;
+  eventTsMs?: number | null;
+  recvTsMs?: number | null;
+}
+
+export const DEFAULT_SPOT_WATCHLIST: readonly string[] = [
+  'SPX',
+  'SPY',
+  'QQQ',
+  'AAPL',
+  'MSFT',
+  'NVDA',
+  'AMZN',
+  'GOOGL',
+  'META',
+  'TSLA',
+  'SNDK',
+  'MU',
+];
+
+export const DEFAULT_HEATMAP_WATCHLIST: readonly string[] = [
+  'SPX',
+  'SPY',
+  'QQQ',
+  'AAPL',
+  'MSFT',
+  'NVDA',
+  'AMZN',
+  'GOOGL',
+  'META',
+  'TSLA',
+  'SNDK',
+  'MU',
+];
+
+export interface AccountWatchlistSettings {
+  spotWatchlist: string[];
+  heatmapWatchlist: string[];
+}
+
+export interface AccountProfileResponse {
+  ok: boolean;
+  username: string;
+  hasYehangsheKey: boolean;
+  yehangsheKeyHint: string | null;
+  hasYehangsheHeatmapKey: boolean;
+  yehangsheHeatmapKeyHint: string | null;
+  hasFutuOAuth: boolean;
+  futuExpiresAtMs: number | null;
+  futuScope: string | null;
+  settings: AccountWatchlistSettings;
+  updatedAt: number;
+}
+
+export type CollectorWsStatus =
+  | 'sleeping'
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'paused-cap'
+  | 'paused-auth'
+  | 'error';
+
+export interface CollectorStatusResponse {
+  ok: boolean;
+  runtime: 'worker-do' | 'node-local';
+  mode: 'active' | 'sleeping' | 'force-awake';
+  marketWindow: 'RTH' | 'EXTENDED' | 'OVERNIGHT' | 'CLOSED';
+  etDate: string;
+  etTimeHms: string;
+  hasApiKey: boolean;
+  hasFutuOAuth: boolean;
+  streamWsState: CollectorWsStatus;
+  streamWsDetail: string;
+  flowWsState: CollectorWsStatus;
+  flowWsDetail: string;
+  futuWsState: CollectorWsStatus;
+  futuWsDetail: string;
+  spotWatchlist: string[];
+  heatmapWatchlist: string[];
+  subscribedContractsCount: number;
+  subscribedCenterStrike: number | null;
+  frontExpiry: string | null;
+  latestSpot: number | null;
+  lastEventTsMs: number | null;
+  lastRecvTsMs: number | null;
+  lastBiTemporalLagMs: number | null;
+  lastSkewbotAtMs: number | null;
+  lastHeatmapAtMs: number | null;
+  lastFlushAtMs: number | null;
+  buffered: {
+    nbbo: number;
+    flow: number;
+    ticks: number;
+    heatmap: number;
+    skewbot: number;
+    d1Skewbot: number;
+  };
+  dailyStats: {
+    date: string;
+    activeSec: number;
+    activeSecLimit: number;
+    estEgressBytes: number;
+    estEgressLimitBytes: number;
+    d1RowsWritten: number;
+    d1RowsLimit: number;
+    r2Puts: number;
+    r2PutsLimit: number;
+    r2BytesWritten: number;
+    nbboRowsArchived: number;
+    flowRowsArchived: number;
+    tickRowsArchived: number;
+    heatmapCreditsUsed: number;
+    capTrippedReason: string | null;
+  };
+  forceWakeUntilMs: number | null;
+  connectedBrowsers: number;
+  nextAlarmMs: number | null;
+}
+
+export interface R2ArchiveObjectInfo {
+  key: string;
+  size: number;
+  uploadedAt: string | null;
+  customMetadata?: Record<string, string>;
+}
+
+export interface R2ArchiveListResponse {
+  ok: boolean;
+  prefix: string;
+  truncated: boolean;
+  cursor: string | null;
+  objects: R2ArchiveObjectInfo[];
+  error?: string;
 }
 
 export interface SkewbotHistoryDateInfo {

@@ -1,5 +1,7 @@
 import './style.css';
 import type {
+  AccountProfileResponse,
+  CollectorStatusResponse,
   DashboardSnapshot,
   DataProvider,
   HeatmapBackfillEstimateResponse,
@@ -25,11 +27,14 @@ import type {
   YehangsheQuotaInfo,
 } from '../shared/types.ts';
 import {
+  DEFAULT_HEATMAP_WATCHLIST,
+  DEFAULT_SPOT_WATCHLIST,
   isStockSymbol,
   isYehangsheChartSymbol,
   normalizeStockTicker,
   stockSymbolToTicker,
 } from '../shared/types.ts';
+import { CollectorWsClient } from './collectorWs.ts';
 import { UnifiedSpxChartPanel } from './chartPanel.ts';
 import type {
   ChartMode,
@@ -55,6 +60,7 @@ import {
   saveFlowPulseOptions,
   type FlowGeneration,
   type FlowPulseAnalytics,
+  type FlowPulseResult,
   type FlowPulseUiOptions,
 } from './flowPulse/index.ts';
 import { HeatmapLivePoller, symbolToHeatmapTicker } from './heatmapPoller.ts';
@@ -208,6 +214,15 @@ const yhsHmClearKeyBtn = document.getElementById('yhs-hm-clear-key-btn') as HTML
 const yhsHmCheckQuotaBtn = document.getElementById('yhs-hm-check-quota-btn') as HTMLButtonElement;
 const yhsHmQuotaPill = document.getElementById('yhs-hm-quota-pill')!;
 const yhsHmStatusLine = document.getElementById('yhs-hm-status-line')!;
+const accountUsernameBadge = document.getElementById('account-username-badge')!;
+const accountLogoutBtn = document.getElementById('account-logout-btn') as HTMLButtonElement;
+const accSpotWatchlistInput = document.getElementById('acc-spot-watchlist-input') as HTMLInputElement;
+const accHmWatchlistInput = document.getElementById('acc-hm-watchlist-input') as HTMLInputElement;
+const accSaveWatchlistBtn = document.getElementById('acc-save-watchlist-btn') as HTMLButtonElement;
+const doFlushBtn = document.getElementById('do-flush-btn') as HTMLButtonElement;
+const doWake30Btn = document.getElementById('do-wake30-btn') as HTMLButtonElement;
+const doReloadBtn = document.getElementById('do-reload-btn') as HTMLButtonElement;
+const doStatusSummary = document.getElementById('do-status-summary')!;
 
 const heatmapPopover = document.getElementById('heatmap-popover')!;
 const vrvpPopover = document.getElementById('vrvp-popover')!;
@@ -270,11 +285,28 @@ const storageRefreshBtn = document.getElementById('storage-refresh-btn') as HTML
 const storageTbody = document.getElementById('storage-tbody')!;
 
 let latestTransport: TransportStatus | null = null;
-let activeProvider: DataProvider = 'futu';
+let activeProvider: DataProvider = 'yehangshe';
 let yehangsheApiKey = '';
 let yehangsheQuota: YehangsheQuotaInfo | null = null;
 let yehangsheHeatmapApiKey = '';
 let yehangsheHeatmapQuota: YehangsheQuotaInfo | null = null;
+let accountProfile: AccountProfileResponse | null = null;
+let collectorStatus: CollectorStatusResponse | null = null;
+let isDoCollectorRuntime = false;
+let liveFlowPulseHandler: ((res: FlowPulseResult) => void) | null = null;
+let collectorWsClient: CollectorWsClient | null = null;
+
+function hasEffectiveYhsKey(kind: 'market' | 'heatmap' = 'market'): boolean {
+  if (kind === 'heatmap') {
+    return Boolean(
+      yehangsheHeatmapApiKey ||
+        yehangsheApiKey ||
+        accountProfile?.hasYehangsheHeatmapKey ||
+        accountProfile?.hasYehangsheKey,
+    );
+  }
+  return Boolean(yehangsheApiKey || accountProfile?.hasYehangsheKey);
+}
 let heatmapOpts: HeatmapOverlayOptions = {
   enabled: true,
   dte: '0',
@@ -342,7 +374,7 @@ let stockExtrasSaved: {
 } | null = null;
 const STOCK_POLL_MS = 8_000;
 const STORAGE_KEY_STOCK_TICKERS = 'spx-dashboard.stockTickers.v1';
-const MAX_RECENT_STOCKS = 8;
+const MAX_RECENT_STOCKS = 15;
 let activeStream: EventSource | null = null;
 let isWorkerRuntime = false;
 let workerPollTimer: number | null = null;
@@ -422,7 +454,7 @@ async function runAutoHeatmapViewportFill(req: HeatmapViewportGapRequest): Promi
     symbolToHeatmapTicker(activeSymbol) === req.ticker;
   if (
     (!isOnDemandStock && (!st.active || !st.selectedTickers.includes(req.ticker))) ||
-    !yehangsheHeatmapApiKey ||
+    !hasEffectiveYhsKey('heatmap') ||
     clientBackfillRunning ||
     autoHeatmapFillRunning
   ) {
@@ -463,12 +495,13 @@ async function runAutoHeatmapViewportFill(req: HeatmapViewportGapRequest): Promi
         panel.setHeatmapAutoFillStatus(
           `⏳ 自动补拉 ${task.ticker} ${task.expiration} (${ti + 1}/${filteredTasks.length})...`,
         );
+        const stepHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (yehangsheHeatmapApiKey) {
+          stepHeaders['X-Yehangshe-Api-Key'] = yehangsheHeatmapApiKey;
+        }
         const res = await fetch('/api/heatmap/backfill/step', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
-          },
+          headers: stepHeaders,
           body: JSON.stringify({
             ticker: task.ticker,
             expiration: task.expiration,
@@ -732,13 +765,17 @@ function formatCompactNum(n: number): string {
 
 function syncTopCreditBtn(): void {
   if (activeProvider === 'yehangshe') {
-    if (!yehangsheApiKey) {
+    if (!hasEffectiveYhsKey('market')) {
       yehangsheCreditBtn.textContent = '配置 Key';
       yehangsheCreditBtn.classList.add('warn');
       return;
     }
     if (!yehangsheQuota) {
-      yehangsheCreditBtn.textContent = '额度 --';
+      yehangsheCreditBtn.textContent = accountProfile?.hasYehangsheKey
+        ? isDoCollectorRuntime && collectorStatus?.streamWsState === 'connected'
+          ? 'DO 在线'
+          : '云端 Key'
+        : '额度 --';
       yehangsheCreditBtn.classList.remove('warn');
       return;
     }
@@ -757,7 +794,7 @@ function syncTopCreditBtn(): void {
   }
 
   // Futu K-line mode: display independent Heatmap key status/quota cleanly
-  if (!yehangsheHeatmapApiKey) {
+  if (!hasEffectiveYhsKey('heatmap')) {
     yehangsheCreditBtn.textContent = 'YHS Keys';
     yehangsheCreditBtn.classList.remove('warn');
     return;
@@ -788,7 +825,7 @@ function renderYehangsheQuota(quota: YehangsheQuotaInfo | null, errMsg?: string)
     syncTopCreditBtn();
     return;
   }
-  if (!yehangsheApiKey) {
+  if (!hasEffectiveYhsKey('market')) {
     yhsQuotaPill.textContent = '未配置 Key';
     yhsQuotaPill.classList.add('warn');
     syncTopCreditBtn();
@@ -824,15 +861,16 @@ function renderHeatmapQuota(quota: YehangsheQuotaInfo | null, errMsg?: string): 
     syncTopCreditBtn();
     return;
   }
-  if (!yehangsheHeatmapApiKey) {
+  if (!hasEffectiveYhsKey('heatmap')) {
     yhsHmQuotaPill.textContent = '未配置 Key';
     yhsHmQuotaPill.classList.add('warn');
-    yhsHmStatusLine.textContent = '状态：尚未配置 Heatmap 专用 API Key（本地已有历史可直接叠加查看）';
+    yhsHmStatusLine.textContent = '状态：尚未配置 Heatmap 专用 Key（默认复用账号行情 Key）';
     syncTopCreditBtn();
     return;
   }
-  yhsHmStatusLine.textContent =
-    '状态：Heatmap Key 已保存（仅存浏览器 localStorage，可与 Futu K线行情并行使用）';
+  yhsHmStatusLine.textContent = yehangsheHeatmapApiKey
+    ? '状态：已配置独立 Heatmap Key（将同步加密保存至账号）'
+    : `状态：账号已配置 Heatmap Key (${accountProfile?.yehangsheHeatmapKeyHint ?? accountProfile?.yehangsheKeyHint ?? '已绑定'})`;
   if (!quota) {
     yhsHmQuotaPill.textContent = '待查询';
     yhsHmQuotaPill.classList.remove('warn');
@@ -854,17 +892,72 @@ function renderHeatmapQuota(quota: YehangsheQuotaInfo | null, errMsg?: string): 
   syncTopCreditBtn();
 }
 
+function renderCollectorStatusSummary(st: CollectorStatusResponse | null): void {
+  collectorStatus = st;
+  if (!st) {
+    doStatusSummary.textContent = 'DO 状态：暂不可用';
+    return;
+  }
+  const lagTxt = st.lastBiTemporalLagMs !== null ? ` · 延迟 ${st.lastBiTemporalLagMs}ms` : '';
+  const spotTxt = st.latestSpot ? ` · SPX ${st.latestSpot.toFixed(2)}` : '';
+  const r2Mb = (st.dailyStats.r2BytesWritten / (1024 * 1024)).toFixed(2);
+  doStatusSummary.textContent = `${st.runtime === 'worker-do' ? 'CF DO' : 'Node'} [${st.mode}/${st.marketWindow}] ${st.etTimeHms} ET · Stream:${st.streamWsState} · Flow:${st.flowWsState} (${st.subscribedContractsCount}合约${spotTxt}${lagTxt}) · D1:${st.dailyStats.d1RowsWritten} R2:${st.dailyStats.r2Puts}次(${r2Mb}MB)`;
+  if (activeProvider === 'yehangshe') {
+    renderYehangsheConnectionStatus();
+  }
+  syncTopCreditBtn();
+}
+
 function renderYehangsheConnectionStatus(): void {
   if (activeProvider !== 'yehangshe') return;
-  yhsStatusLine.textContent = yehangsheApiKey
-    ? `状态：${yehangsheWsDetail}（API Key 仅保存在浏览器 localStorage）`
-    : '状态：尚未配置 API Key（本地 SQLite 已有历史可零消耗直接查看；输入 Key 后启用 WS 实时推流与按需 REST 补录）';
+  const hasCloudKey = Boolean(accountProfile?.hasYehangsheKey);
+  const keyDesc = yehangsheApiKey
+    ? `浏览器覆盖 Key (${yehangsheWsDetail})`
+    : hasCloudKey
+      ? `账号加密 Key (${accountProfile?.yehangsheKeyHint ?? '已配置'})`
+      : '尚未配置行情 Key';
 
-  if (!yehangsheApiKey) {
+  if (isDoCollectorRuntime && collectorStatus) {
+    const st = collectorStatus;
+    yhsStatusLine.textContent = `状态：DO 云端直采 [${st.marketWindow}] · Stream=${st.streamWsState} · Flow=${st.flowWsState} · ${keyDesc}`;
+    if (!hasEffectiveYhsKey('market')) {
+      connDot.className = 'dot';
+      oauthFastBtn.classList.remove('active');
+      oauthFastBtn.textContent = '配置 Key';
+      mobWsVal.textContent = '配置 Key';
+      return;
+    }
+    if (st.streamWsState === 'connected') {
+      connDot.className = 'dot live';
+      oauthFastBtn.classList.add('active');
+      oauthFastBtn.textContent = st.flowWsState === 'connected' ? 'DO 24×5 实时' : 'DO WS 在线';
+      oauthFastBtn.title = `CF Durable Object 采集运行中 (${st.subscribedContractsCount} 合约 · 双时间落盘)；点击管理账号与 DO`;
+      mobWsVal.textContent = 'DO 实时';
+    } else if (st.mode === 'sleeping') {
+      connDot.className = 'dot';
+      oauthFastBtn.classList.remove('active');
+      oauthFastBtn.textContent = st.futuWsState === 'connected' ? 'DO 夜盘(Futu)' : 'DO 休眠省费';
+      oauthFastBtn.title = `${st.streamWsDetail}；非交易时段自动休眠（0 GB-s 计费）`;
+      mobWsVal.textContent = 'DO 休眠';
+    } else {
+      connDot.className = st.streamWsState === 'connecting' ? 'dot' : 'dot offline';
+      oauthFastBtn.classList.remove('active');
+      oauthFastBtn.textContent = `DO ${st.streamWsState}`;
+      oauthFastBtn.title = st.streamWsDetail;
+      mobWsVal.textContent = `DO ${st.streamWsState}`;
+    }
+    return;
+  }
+
+  yhsStatusLine.textContent = hasEffectiveYhsKey('market')
+    ? `状态：${yehangsheWsDetail} · ${keyDesc}`
+    : '状态：尚未配置 API Key（本地已有历史可直接查看；输入 Key 后启用 WS 实时推流与 REST 补录）';
+
+  if (!hasEffectiveYhsKey('market')) {
     connDot.className = 'dot';
     oauthFastBtn.classList.remove('active');
     oauthFastBtn.textContent = '输入 YHS Key';
-    oauthFastBtn.title = '输入夜航社 API Key（仅存浏览器 localStorage）';
+    oauthFastBtn.title = '输入夜航社 API Key';
     mobWsVal.textContent = '输入 YHS Key';
     return;
   }
@@ -898,15 +991,15 @@ function renderYehangsheConnectionStatus(): void {
 }
 
 async function fetchYehangsheQuota(silent = false, source?: string): Promise<void> {
-  if (!yehangsheApiKey) {
+  if (!hasEffectiveYhsKey('market')) {
     renderYehangsheQuota(null);
     return;
   }
   try {
     const qs = source ? `?source=${encodeURIComponent(source)}` : '';
-    const res = await fetch(`/api/yehangshe/quota${qs}`, {
-      headers: { 'X-Yehangshe-Api-Key': yehangsheApiKey },
-    });
+    const headers: Record<string, string> = {};
+    if (yehangsheApiKey) headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
+    const res = await fetch(`/api/yehangshe/quota${qs}`, { headers });
     const data = (await res.json()) as { ok?: boolean; quota?: YehangsheQuotaInfo; error?: string };
     if (res.ok && data.quota) {
       renderYehangsheQuota(data.quota);
@@ -921,15 +1014,15 @@ async function fetchYehangsheQuota(silent = false, source?: string): Promise<voi
 }
 
 async function fetchHeatmapKeyQuota(silent = false, source?: string): Promise<void> {
-  if (!yehangsheHeatmapApiKey) {
+  if (!hasEffectiveYhsKey('heatmap')) {
     renderHeatmapQuota(null);
     return;
   }
   try {
     const qs = source ? `?source=${encodeURIComponent(source)}` : '';
-    const res = await fetch(`/api/yehangshe/quota${qs}`, {
-      headers: { 'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey },
-    });
+    const headers: Record<string, string> = {};
+    if (yehangsheHeatmapApiKey) headers['X-Yehangshe-Api-Key'] = yehangsheHeatmapApiKey;
+    const res = await fetch(`/api/yehangshe/quota${qs}`, { headers });
     const data = (await res.json()) as { ok?: boolean; quota?: YehangsheQuotaInfo; error?: string };
     if (res.ok && data.quota) {
       renderHeatmapQuota(data.quota);
@@ -945,10 +1038,10 @@ async function fetchHeatmapKeyQuota(silent = false, source?: string): Promise<vo
 
 function startYehangsheQuotaHourlyPolling(initialSource?: string): void {
   stopYehangsheQuotaHourlyPolling();
-  if (!yehangsheApiKey) return;
+  if (!hasEffectiveYhsKey('market')) return;
   void fetchYehangsheQuota(false, initialSource);
   yehangsheQuotaTimer = window.setInterval(() => {
-    if (activeProvider === 'yehangshe' && yehangsheApiKey) {
+    if (activeProvider === 'yehangshe' && hasEffectiveYhsKey('market')) {
       void fetchYehangsheQuota(true);
     }
   }, YHS_QUOTA_POLL_MS);
@@ -978,7 +1071,7 @@ async function runMinuteCloseBackfill(
   minuteCloseBackfillTimer = null;
   minuteCloseBackfillKey = null;
   if (activeProvider !== provider || activeSymbol !== symbol) return;
-  if (provider === 'yehangshe' && !yehangsheApiKey) return;
+  if (provider === 'yehangshe' && !hasEffectiveYhsKey('market')) return;
   if (provider === 'futu' && !getStoredFutuOAuth() && !latestTransport?.oauthAuthorized) return;
 
   minuteCloseBackfillDoneKey = key;
@@ -991,7 +1084,7 @@ async function runMinuteCloseBackfill(
       'scope=minute',
     ];
     if (provider === 'yehangshe') {
-      headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
+      if (yehangsheApiKey) headers['X-Yehangshe-Api-Key'] = yehangsheApiKey;
       const includeSpy =
         symbol !== 'US..SPX' || volSourceYhs === 'etf' || dataFilter === 'with-synth';
       qsParts.push(`includeSpy=${includeSpy ? '1' : '0'}`);
@@ -1030,9 +1123,17 @@ async function runMinuteCloseBackfill(
  * Switching to a stock parks the index preferences and shows both overlays as OFF; the user turns them on
  * explicitly. Switching back to an index/ETF family symbol restores the parked preferences.
  */
+function isTickerInAccountHeatmapWatchlist(sym: ChartSymbol): boolean {
+  if (!isStockSymbol(sym)) return false;
+  const tk = stockSymbolToTicker(sym);
+  const wl = accountProfile?.settings.heatmapWatchlist ?? DEFAULT_HEATMAP_WATCHLIST;
+  return wl.some((x) => x.toUpperCase() === tk.toUpperCase());
+}
+
 function enforceStockExtrasPolicy(): void {
   if (!heatmapUiSyncHook || !straddleUiSyncHook) return;
   if (isStockSymbol(activeSymbol)) {
+    const allowStockHeatmap = isTickerInAccountHeatmapWatchlist(activeSymbol);
     if (!stockExtrasSaved) {
       stockExtrasSaved = {
         heatmap: heatmapOpts.enabled,
@@ -1040,7 +1141,7 @@ function enforceStockExtrasPolicy(): void {
         straddle: panel.isStraddleVisible(),
       };
     }
-    heatmapOpts.enabled = false;
+    heatmapOpts.enabled = allowStockHeatmap ? stockExtrasSaved.heatmap : false;
     heatmapOpts.dte = 'all';
     heatmapUiSyncHook();
     straddleUiSyncHook(false);
@@ -1063,7 +1164,7 @@ function scheduleMinuteCloseBackfill(
   // Single stocks are re-polled every few seconds; no minute-close server backfill needed.
   if (isStockSymbol(symbol)) return;
   if (snap.live.marketPhase === 'CLOSED') return;
-  if (provider === 'yehangshe' && !yehangsheApiKey) return;
+  if (provider === 'yehangshe' && !hasEffectiveYhsKey('market')) return;
   if (provider === 'futu' && !snap.transport.oauthAuthorized && !getStoredFutuOAuth()) return;
 
   const loadedMinuteSec = Math.floor(requestStartedAtMs / 60_000) * 60;
@@ -1395,17 +1496,28 @@ function initToolbarControls(): void {
   const mobStockGrid = document.getElementById('mob-stock-grid')!;
 
   let recentStocks: string[] = [];
+  const defaultRecentStocks = DEFAULT_SPOT_WATCHLIST.filter(
+    (t) => t !== 'SPX' && t !== 'NDX' && t !== 'SPY' && t !== 'QQQ',
+  );
   try {
-    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY_STOCK_TICKERS) ?? '[]') as unknown;
-    if (Array.isArray(raw)) {
-      for (const item of raw) {
-        const tk = typeof item === 'string' ? normalizeStockTicker(item) : null;
-        if (tk && !recentStocks.includes(tk)) recentStocks.push(tk);
+    const storedRaw = localStorage.getItem(STORAGE_KEY_STOCK_TICKERS);
+    if (storedRaw === null) {
+      recentStocks = [...defaultRecentStocks];
+    } else {
+      const raw = JSON.parse(storedRaw) as unknown;
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          const tk = typeof item === 'string' ? normalizeStockTicker(item) : null;
+          if (tk && !recentStocks.includes(tk)) recentStocks.push(tk);
+        }
+        recentStocks = recentStocks.slice(0, MAX_RECENT_STOCKS);
       }
-      recentStocks = recentStocks.slice(0, MAX_RECENT_STOCKS);
+      if (recentStocks.length === 0) {
+        recentStocks = [...defaultRecentStocks];
+      }
     }
   } catch {
-    recentStocks = [];
+    recentStocks = [...defaultRecentStocks];
   }
   if (isStockSymbol(activeSymbol) && !recentStocks.includes(stockSymbolToTicker(activeSymbol))) {
     recentStocks.unshift(stockSymbolToTicker(activeSymbol));
@@ -1552,10 +1664,10 @@ function initToolbarControls(): void {
   const syncSymbolButtonsForProvider = () => {
     const isYhs = activeProvider === 'yehangshe';
     symFamilyDiv.classList.toggle('hidden', isYhs);
-    stockDiv.classList.toggle('hidden', isYhs);
-    stockPickerBtn.classList.toggle('hidden', isYhs);
-    if (isYhs) stockPopover.classList.add('hidden');
-    mobStockSection.classList.toggle('hidden', isYhs);
+    // Keep M7/SNDK/MU quick chips & +个股 search active in both Yehangshe and Futu modes
+    stockDiv.classList.remove('hidden');
+    stockPickerBtn.classList.remove('hidden');
+    mobStockSection.classList.remove('hidden');
     for (const btn of symButtons) {
       const sym = btn.dataset.sym as TrackedSymbol | undefined;
       const supported = !isYhs || (sym !== undefined && isYehangsheChartSymbol(sym));
@@ -1638,10 +1750,16 @@ function initToolbarControls(): void {
       renderYehangsheQuota(yehangsheQuota);
       renderYehangsheConnectionStatus();
       void loadYehangsheSnapshot();
-      if (yehangsheApiKey) {
+      if (isDoCollectorRuntime) {
+        yhsWsClient.stop('由云端 DO 托管 WS');
+        collectorWsClient?.start();
+        if (hasEffectiveYhsKey('market')) {
+          startYehangsheQuotaHourlyPolling();
+        }
+      } else if (yehangsheApiKey) {
         yhsWsClient.start(yehangsheApiKey);
         startYehangsheQuotaHourlyPolling();
-      } else if (interactive) {
+      } else if (interactive && !hasEffectiveYhsKey('market')) {
         levelsPopover.classList.add('hidden');
         storagePopover.classList.add('hidden');
         heatmapPopover.classList.add('hidden');
@@ -1712,7 +1830,94 @@ function initToolbarControls(): void {
     yehangsheKeyInput.type = showing ? 'password' : 'text';
     yhsToggleVisBtn.textContent = showing ? '显示' : '隐藏';
   });
-  yhsSaveKeyBtn.addEventListener('click', () => {
+  const saveAccountCredentials = async (payload: {
+    yehangsheApiKey?: string | null;
+    yehangsheHeatmapApiKey?: string | null;
+    settings?: { spotWatchlist?: string[]; heatmapWatchlist?: string[] };
+  }): Promise<AccountProfileResponse | null> => {
+    try {
+      const res = await fetch('/api/account/credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        window.alert(`保存失败: ${err.error ?? `HTTP ${res.status}`}`);
+        return null;
+      }
+      const nextProfile = (await res.json()) as AccountProfileResponse;
+      accountProfile = nextProfile;
+      accountUsernameBadge.textContent = nextProfile.username;
+      accSpotWatchlistInput.value = nextProfile.settings.spotWatchlist.join(',');
+      accHmWatchlistInput.value = nextProfile.settings.heatmapWatchlist.join(',');
+      hmPoller.configure({
+        serverManaged: isDoCollectorRuntime,
+        hasServerKey: Boolean(nextProfile.hasYehangsheKey || nextProfile.hasYehangsheHeatmapKey),
+      });
+      renderYehangsheConnectionStatus();
+      syncTopCreditBtn();
+      return nextProfile;
+    } catch (err) {
+      window.alert(`保存异常: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  };
+
+  accountLogoutBtn.addEventListener('click', async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+    window.location.reload();
+  });
+
+  accSaveWatchlistBtn.addEventListener('click', async () => {
+    const parseList = (raw: string) =>
+      raw
+        .split(/[,\s]+/)
+        .map((x) => normalizeStockTicker(x))
+        .filter((x): x is string => Boolean(x));
+    const spotWatchlist = parseList(accSpotWatchlistInput.value);
+    const heatmapWatchlist = parseList(accHmWatchlistInput.value);
+    accSaveWatchlistBtn.disabled = true;
+    try {
+      const prof = await saveAccountCredentials({
+        settings: {
+          spotWatchlist: spotWatchlist.length ? spotWatchlist : [...DEFAULT_SPOT_WATCHLIST],
+          heatmapWatchlist: heatmapWatchlist.length ? heatmapWatchlist : [...DEFAULT_HEATMAP_WATCHLIST],
+        },
+      });
+      if (prof) {
+        for (const tk of prof.settings.spotWatchlist.filter(
+          (t) => t !== 'SPX' && t !== 'NDX' && t !== 'SPY' && t !== 'QQQ',
+        )) {
+          if (!recentStocks.includes(tk)) recentStocks.push(tk);
+        }
+        recentStocks = recentStocks.slice(0, MAX_RECENT_STOCKS);
+        persistRecentStocks();
+        renderStockChips();
+      }
+    } finally {
+      accSaveWatchlistBtn.disabled = false;
+    }
+  });
+
+  const runCollectorControl = async (action: 'flush' | 'force_wake_30m' | 'reload' | 'wake') => {
+    try {
+      const res = await fetch('/api/collector/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { status?: CollectorStatusResponse };
+      if (data.status) renderCollectorStatusSummary(data.status);
+    } catch {
+      // ignore
+    }
+  };
+  doFlushBtn.addEventListener('click', () => void runCollectorControl('flush'));
+  doWake30Btn.addEventListener('click', () => void runCollectorControl('force_wake_30m'));
+  doReloadBtn.addEventListener('click', () => void runCollectorControl('reload'));
+
+  yhsSaveKeyBtn.addEventListener('click', async () => {
     const val = yehangsheKeyInput.value.trim();
     yehangsheApiKey = val;
     panel.setYehangsheApiKey(val);
@@ -1722,7 +1927,10 @@ function initToolbarControls(): void {
     } catch {
       // ignore
     }
-    if (!val) {
+    if (val && accountProfile) {
+      await saveAccountCredentials({ yehangsheApiKey: val });
+    }
+    if (!hasEffectiveYhsKey('market')) {
       yhsWsClient.stop('未配置 API Key');
       stopYehangsheQuotaHourlyPolling();
       renderYehangsheQuota(null);
@@ -1731,14 +1939,18 @@ function initToolbarControls(): void {
     }
     renderYehangsheConnectionStatus();
     if (activeProvider === 'yehangshe') {
-      yhsWsClient.start(val);
+      if (isDoCollectorRuntime) {
+        collectorWsClient?.start();
+      } else if (val) {
+        yhsWsClient.start(val);
+      }
       startYehangsheQuotaHourlyPolling('save_market_key');
       void loadYehangsheSnapshot();
     } else {
       void fetchYehangsheQuota(false, 'save_market_key');
     }
   });
-  yhsClearKeyBtn.addEventListener('click', () => {
+  yhsClearKeyBtn.addEventListener('click', async () => {
     yehangsheKeyInput.value = '';
     yehangsheApiKey = '';
     panel.setYehangsheApiKey('');
@@ -1746,6 +1958,9 @@ function initToolbarControls(): void {
       localStorage.removeItem(STORAGE_KEY_YHS_API_KEY);
     } catch {
       // ignore
+    }
+    if (accountProfile && window.confirm('是否同时从云端账号清除已加密保存的行情 Key？')) {
+      await saveAccountCredentials({ yehangsheApiKey: '' });
     }
     yhsWsClient.stop('已清除 API Key');
     stopYehangsheQuotaHourlyPolling();
@@ -1771,7 +1986,7 @@ function initToolbarControls(): void {
     yehangsheHmKeyInput.value = q;
     yhsHmSaveKeyBtn.click();
   });
-  yhsHmSaveKeyBtn.addEventListener('click', () => {
+  yhsHmSaveKeyBtn.addEventListener('click', async () => {
     const val = yehangsheHmKeyInput.value.trim();
     yehangsheHeatmapApiKey = val;
     try {
@@ -1780,15 +1995,18 @@ function initToolbarControls(): void {
     } catch {
       // ignore
     }
+    if (val && accountProfile) {
+      await saveAccountCredentials({ yehangsheHeatmapApiKey: val });
+    }
     renderHeatmapQuota(null);
-    if (val) {
+    if (hasEffectiveYhsKey('heatmap')) {
       void fetchHeatmapKeyQuota(false, 'save_heatmap_key');
       attemptedAutoHeatmapKeys.clear();
     }
-    hmPoller.configure({ apiKey: val });
-    if (val) panel.triggerHeatmapViewportGapCheck(true);
+    hmPoller.configure({ apiKey: val, hasServerKey: hasEffectiveYhsKey('heatmap') });
+    if (hasEffectiveYhsKey('heatmap')) panel.triggerHeatmapViewportGapCheck(true);
   });
-  yhsHmClearKeyBtn.addEventListener('click', () => {
+  yhsHmClearKeyBtn.addEventListener('click', async () => {
     yehangsheHmKeyInput.value = '';
     yehangsheHeatmapApiKey = '';
     try {
@@ -1796,16 +2014,38 @@ function initToolbarControls(): void {
     } catch {
       // ignore
     }
+    if (accountProfile && window.confirm('是否同时清除云端账号中的独立 Heatmap Key？')) {
+      await saveAccountCredentials({ yehangsheHeatmapApiKey: '' });
+    }
     renderHeatmapQuota(null);
-    hmPoller.configure({ apiKey: '' });
+    hmPoller.configure({ apiKey: '', hasServerKey: hasEffectiveYhsKey('heatmap') });
   });
   yhsHmCheckQuotaBtn.addEventListener('click', () => {
     void fetchHeatmapKeyQuota(false);
   });
 
   // Apply initial provider after controls are wired (deferred to end of initToolbarControls)
-  (window as unknown as { __applyInitialProvider?: () => void }).__applyInitialProvider = () => {
+  (window as unknown as {
+    __applyInitialProvider?: () => void;
+    __mergeAccountWatchlistStocks?: (wl: string[]) => void;
+  }).__applyInitialProvider = () => {
     applyProvider(activeProvider, false);
+  };
+  (window as unknown as {
+    __mergeAccountWatchlistStocks?: (wl: string[]) => void;
+  }).__mergeAccountWatchlistStocks = (wl: string[]) => {
+    let changed = false;
+    for (const rawTk of wl) {
+      const tk = normalizeStockTicker(rawTk);
+      if (tk && tk !== 'SPX' && tk !== 'NDX' && tk !== 'SPY' && tk !== 'QQQ' && !recentStocks.includes(tk)) {
+        recentStocks.push(tk);
+        changed = true;
+      }
+    }
+    if (changed) {
+      recentStocks = recentStocks.slice(0, MAX_RECENT_STOCKS);
+      renderStockChips();
+    }
   };
 
   // Timeframes (default 5m for clean 24h overview matching TradingView)
@@ -2272,7 +2512,7 @@ async function fetchStorageStats(): Promise<void> {
 }
 
 async function triggerBackfill(symbols: string[], days: number): Promise<void> {
-  if (activeProvider === 'yehangshe' && !yehangsheApiKey) {
+  if (activeProvider === 'yehangshe' && !hasEffectiveYhsKey('market')) {
     storagePopover.classList.add('hidden');
     yehangshePopover.classList.remove('hidden');
     yehangsheKeyInput.focus();
@@ -2303,7 +2543,7 @@ async function triggerBackfill(symbols: string[], days: number): Promise<void> {
     else if (!res.ok) window.alert(data.error ?? '回填启动失败');
   } finally {
     await fetchStorageStats();
-    if (activeProvider === 'yehangshe' && yehangsheApiKey) {
+    if (activeProvider === 'yehangshe' && hasEffectiveYhsKey('market')) {
       void fetchYehangsheQuota(true);
     }
   }
@@ -2551,7 +2791,7 @@ function connectStream(repairVol = false): void {
 }
 
 refreshBtn.addEventListener('click', async () => {
-  if (activeProvider === 'yehangshe' && !yehangsheApiKey) {
+  if (activeProvider === 'yehangshe' && !hasEffectiveYhsKey('market')) {
     levelsPopover.classList.add('hidden');
     storagePopover.classList.add('hidden');
     heatmapPopover.classList.add('hidden');
@@ -2596,7 +2836,7 @@ refreshBtn.addEventListener('click', async () => {
 
 oauthFastBtn.addEventListener('click', async () => {
   if (activeProvider === 'yehangshe') {
-    if (yehangsheApiKey && (yehangsheWsState === 'error' || yehangsheWsState === 'disconnected')) {
+    if (!isDoCollectorRuntime && yehangsheApiKey && (yehangsheWsState === 'error' || yehangsheWsState === 'disconnected')) {
       yhsWsClient.start(yehangsheApiKey);
       return;
     }
@@ -2872,7 +3112,7 @@ function initHeatmapControls(): void {
   });
 
   hmFetchOpeningGexBtn.addEventListener('click', async () => {
-    if (!yehangsheHeatmapApiKey) {
+    if (!hasEffectiveYhsKey('heatmap')) {
       heatmapPopover.classList.add('hidden');
       yehangshePopover.classList.remove('hidden');
       yehangsheHmKeyInput.focus();
@@ -2884,12 +3124,11 @@ function initHeatmapControls(): void {
     const origText = hmFetchOpeningGexBtn.textContent;
     hmFetchOpeningGexBtn.textContent = '拉取中...';
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (yehangsheHeatmapApiKey) headers['X-Yehangshe-Api-Key'] = yehangsheHeatmapApiKey;
       const res = await fetch('/api/heatmap/opening-gex/fetch', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
-        },
+        headers,
         body: JSON.stringify({ ticker, sessionDate, slot: 'open' }),
       });
       const data = (await res.json().catch(() => ({}))) as Partial<OpeningDealerGexFetchResponse> & {
@@ -2923,10 +3162,18 @@ function initHeatmapControls(): void {
   });
 
   hmPollNowBtn.addEventListener('click', () => {
-    if (!yehangsheHeatmapApiKey) {
+    if (!hasEffectiveYhsKey('heatmap')) {
       heatmapPopover.classList.add('hidden');
       yehangshePopover.classList.remove('hidden');
       yehangsheHmKeyInput.focus();
+      return;
+    }
+    if (isDoCollectorRuntime) {
+      void fetch('/api/collector/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'flush' }),
+      }).then(() => panel.invalidateHeatmapCache());
       return;
     }
     attemptedAutoHeatmapKeys.clear();
@@ -3033,7 +3280,7 @@ function initHeatmapControls(): void {
           heatmapBackfillTimer = null;
           panel.invalidateHeatmapCache();
           void refreshBackfillEstimate();
-          if (yehangsheHeatmapApiKey) void fetchHeatmapKeyQuota(true);
+          if (hasEffectiveYhsKey('heatmap')) void fetchHeatmapKeyQuota(true);
         }
       }
     } catch (err) {
@@ -3057,7 +3304,7 @@ function initHeatmapControls(): void {
       hmBfProgress.textContent = clientBackfillProgress;
       return;
     }
-    if (!yehangsheHeatmapApiKey) {
+    if (!hasEffectiveYhsKey('heatmap')) {
       heatmapPopover.classList.add('hidden');
       yehangshePopover.classList.remove('hidden');
       yehangsheHmKeyInput.focus();
@@ -3115,12 +3362,11 @@ function initHeatmapControls(): void {
             clientBackfillProgress = `${task.ticker} 到期 ${task.expiration} (${ti + 1}/${plan.tasks.length}) · 已写 ${totalBuckets} 桶 · 消耗 ${totalCredits} credits`;
             hmBfProgress.textContent = clientBackfillProgress;
 
+            const bfStepHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (yehangsheHeatmapApiKey) bfStepHeaders['X-Yehangshe-Api-Key'] = yehangsheHeatmapApiKey;
             const stepRes = await fetch('/api/heatmap/backfill/step', {
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Yehangshe-Api-Key': yehangsheHeatmapApiKey,
-              },
+              headers: bfStepHeaders,
               body: JSON.stringify({
                 ...task,
                 cursor,
@@ -3166,7 +3412,7 @@ function initHeatmapControls(): void {
         panel.invalidateHeatmapCache();
         void fetchHeatmapStats();
         void refreshBackfillEstimate();
-        if (yehangsheHeatmapApiKey) void fetchHeatmapKeyQuota(true);
+        if (hasEffectiveYhsKey('heatmap')) void fetchHeatmapKeyQuota(true);
       }
     })();
   });
@@ -3254,6 +3500,9 @@ function initFlowPulseControls(): void {
   });
 
   syncFpUi(fpOpts);
+  liveFlowPulseHandler = (res: FlowPulseResult) => {
+    ingestResult(res);
+  };
 
   toggleFlowPulseBtn.addEventListener('click', () => {
     syncFpUi({ ...fpOpts, enabled: !fpOpts.enabled });
@@ -3522,7 +3771,9 @@ function initMobileLifecycleRecovery(): void {
         connectStream(false);
       }
     } else {
-      if (yehangsheApiKey) {
+      if (isDoCollectorRuntime) {
+        collectorWsClient?.start();
+      } else if (yehangsheApiKey) {
         yhsWsClient.reconnectIfNeeded();
       }
       void loadYehangsheSnapshot();
@@ -3531,6 +3782,97 @@ function initMobileLifecycleRecovery(): void {
   document.addEventListener('visibilitychange', handleWake);
   window.addEventListener('pageshow', handleWake);
   window.addEventListener('online', handleWake);
+}
+
+async function hydrateAccountAndCollector(): Promise<void> {
+  collectorWsClient = new CollectorWsClient(['ticks', 'heatmap', 'flow', 'status'], {
+    onTick: (msg) => {
+      if (activeProvider === 'yehangshe' || futuBrowserWsState !== 'connected') {
+        panel.applyLiveExternalTick({
+          symbol: msg.symbol,
+          price: msg.price,
+          size: msg.size,
+          timeMs: msg.timeMs,
+        });
+      }
+    },
+    onHeatmap: (msg) => {
+      if (heatmapOpts.enabled && symbolToHeatmapTicker(activeSymbol) === msg.ticker) {
+        panel.invalidateHeatmapCache();
+      }
+    },
+    onFlowPulse: (msg) => {
+      liveFlowPulseHandler?.(msg.result);
+    },
+    onStatus: (st) => {
+      const prevDo = isDoCollectorRuntime;
+      isDoCollectorRuntime = st.runtime === 'worker-do';
+      renderCollectorStatusSummary(st);
+      if (isDoCollectorRuntime && !prevDo) {
+        yhsWsClient.stop('已切换至 CF Durable Object 采集');
+        hmPoller.configure({
+          serverManaged: true,
+          hasServerKey: hasEffectiveYhsKey('heatmap'),
+        });
+      }
+    },
+  });
+
+  try {
+    const [meRes, stRes] = await Promise.all([
+      fetch('/api/account/me'),
+      fetch('/api/collector/status'),
+    ]);
+    if (meRes.ok) {
+      const me = (await meRes.json()) as AccountProfileResponse;
+      if (me.ok) {
+        accountProfile = me;
+        accountUsernameBadge.textContent = me.username;
+        accSpotWatchlistInput.value = me.settings.spotWatchlist.join(',');
+        accHmWatchlistInput.value = me.settings.heatmapWatchlist.join(',');
+        const mergeStocks = (
+          window as unknown as { __mergeAccountWatchlistStocks?: (wl: string[]) => void }
+        ).__mergeAccountWatchlistStocks;
+        mergeStocks?.(me.settings.spotWatchlist);
+        if (me.hasYehangsheHeatmapKey || me.hasYehangsheKey) {
+          yhsHmStatusLine.textContent = me.hasYehangsheHeatmapKey
+            ? `状态：账号已保存独立 Heatmap Key (${me.yehangsheHeatmapKeyHint ?? '已配置'})`
+            : `状态：账号默认复用行情 Key (${me.yehangsheKeyHint ?? '已配置'})`;
+        }
+      }
+    }
+    if (stRes.ok) {
+      const st = (await stRes.json()) as CollectorStatusResponse;
+      if (st.ok) {
+        isDoCollectorRuntime = st.runtime === 'worker-do';
+        renderCollectorStatusSummary(st);
+      }
+    }
+  } catch {
+    // non-fatal during cold startup
+  }
+
+  hmPoller.configure({
+    serverManaged: isDoCollectorRuntime,
+    hasServerKey: hasEffectiveYhsKey('heatmap'),
+  });
+
+  if (isDoCollectorRuntime) {
+    yhsWsClient.stop('由云端 DO 托管 WS');
+    collectorWsClient.start();
+  }
+  enforceStockExtrasPolicy();
+  renderYehangsheConnectionStatus();
+  syncTopCreditBtn();
+  if (hasEffectiveYhsKey('market')) {
+    void fetchYehangsheQuota(true);
+    if (activeProvider === 'yehangshe') {
+      void loadYehangsheSnapshot();
+    }
+  }
+  if (hasEffectiveYhsKey('heatmap')) {
+    void fetchHeatmapKeyQuota(true);
+  }
 }
 
 initMobileViewportZoomGuard();
@@ -3551,3 +3893,4 @@ if (applyInitProvider) {
 } else {
   connectStream();
 }
+void hydrateAccountAndCollector();

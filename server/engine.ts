@@ -2,6 +2,7 @@ import type {
   AtmStraddlePoint,
   BackfillRequest,
   CandleBar,
+  ChartSymbol,
   DailyHistoryResponse,
   DailyMapping,
   DashboardSnapshot,
@@ -51,6 +52,7 @@ import type {
   WsIngestResponse,
   YehangsheQuotaInfo,
 } from '../shared/types.ts';
+import { isStockSymbol } from '../shared/types.ts';
 import {
   parseGenericKeyLevels,
   serializeKeyLevelsToText,
@@ -263,7 +265,7 @@ function isFutureSymbol(sym: TrackedSymbol): boolean {
   return sym === 'US.ESmain' || sym === 'US.NQmain';
 }
 
-function isIndexSymbol(sym: TrackedSymbol): boolean {
+function isIndexSymbol(sym: ChartSymbol): boolean {
   return sym === 'US..SPX' || sym === 'US..NDX';
 }
 
@@ -334,6 +336,8 @@ export class MarketEngine {
     this.rest = opts.rest;
     this.stocks = new StockFeed(
       opts.rest,
+      opts.store,
+      this.yehangshe,
       () => this.getTransportStatus(),
       () => this.polling,
     );
@@ -936,7 +940,8 @@ export class MarketEngine {
             '1m',
             fromDate,
             expectedDate,
-            6,
+            3,
+            0,
           );
           if (res.bars.length > 0) {
             await this.upsert1mBarsRespectingOpenMinute(t, res.bars, 'yehangshe-1m', false);
@@ -951,7 +956,7 @@ export class MarketEngine {
         // For SPY / QQQ, also grab latest 1m pre/regular/postmarket candles via stocks.ohlc (1 unit total!)
         if (t === 'US.SPY' || t === 'US.QQQ') {
           try {
-            const ohlcBars = await this.yehangshe.fetchLatestOhlc1m(yehangsheApiKey, t);
+            const ohlcBars = await this.yehangshe.fetchLatestOhlc1m(yehangsheApiKey, t, 0);
             if (ohlcBars.length > 0) {
               await this.upsert1mBarsRespectingOpenMinute(t, ohlcBars, 'yehangshe-1m', false);
               totalNew1m += ohlcBars.length;
@@ -980,6 +985,7 @@ export class MarketEngine {
             from1d,
             expectedDate,
             2,
+            0,
           );
           if (res1d.bars.length > 0) {
             await this.store.upsertBars(t, 2, res1d.bars, 'yehangshe-1d');
@@ -1267,7 +1273,7 @@ export class MarketEngine {
   }
 
   private async upsert1mBarsRespectingOpenMinute(
-    symbol: TrackedSymbol,
+    symbol: ChartSymbol,
     bars: readonly CandleBar[],
     officialSource: string,
     seedFutuAggregator = false,
@@ -1322,6 +1328,7 @@ export class MarketEngine {
       close: item.bar.close,
       volume: item.bar.volume,
       complete: item.complete,
+      recvTsMs: item.bar.recvTsMs,
     }));
     await this.ingestWsBars(provider, items);
   }
@@ -1422,8 +1429,9 @@ export class MarketEngine {
     }
 
     const deduped = new Map<string, WsIngestBar>();
+    const defaultRecvTs = Date.now();
     for (const raw of rawItems) {
-      if (!raw || !VALID_TRACKED_SET.has(raw.symbol)) continue;
+      if (!raw || (!VALID_TRACKED_SET.has(raw.symbol) && !isStockSymbol(raw.symbol))) continue;
       if (provider === 'yehangshe' && !isYehangsheSupportedSymbol(raw.symbol)) continue;
       if (!Number.isInteger(raw.time) || raw.time <= 0 || raw.time % 60 !== 0) continue;
       if (
@@ -1449,6 +1457,7 @@ export class MarketEngine {
             ? raw.volume
             : 0;
       const complete = Boolean(raw.complete);
+      const recvTsMs = typeof raw.recvTsMs === 'number' && Number.isFinite(raw.recvTsMs) ? raw.recvTsMs : defaultRecvTs;
       const key = `${raw.symbol}|${raw.time}`;
       const prev = deduped.get(key);
       if (!prev) {
@@ -1461,6 +1470,7 @@ export class MarketEngine {
           close: raw.close,
           volume,
           complete,
+          recvTsMs,
         });
       } else if (complete && !prev.complete) {
         deduped.set(key, {
@@ -1472,6 +1482,7 @@ export class MarketEngine {
           close: raw.close,
           volume: volume > 0 ? volume : prev.volume,
           complete: true,
+          recvTsMs,
         });
       } else if (complete === prev.complete) {
         deduped.set(key, {
@@ -1483,6 +1494,7 @@ export class MarketEngine {
           close: raw.close,
           volume: complete ? (volume > 0 ? volume : prev.volume) : Math.max(prev.volume, volume),
           complete,
+          recvTsMs,
         });
       }
     }
@@ -1491,8 +1503,8 @@ export class MarketEngine {
       return { ok: true, inserted: 0, completeCount: 0, partialCount: 0 };
     }
 
-    const partialBySym = new Map<TrackedSymbol, WsIngestBar[]>();
-    const completeBySym = new Map<TrackedSymbol, WsIngestBar[]>();
+    const partialBySym = new Map<ChartSymbol, WsIngestBar[]>();
+    const completeBySym = new Map<ChartSymbol, WsIngestBar[]>();
     let completeCount = 0;
     let partialCount = 0;
 
@@ -1520,12 +1532,16 @@ export class MarketEngine {
         low: i.low,
         close: i.close,
         volume: i.volume,
+        recvTsMs: i.recvTsMs,
       }));
       inserted += await this.store.upsertBars(sym, 1, bars, `${prefix}-partial`);
-      if (provider === 'yehangshe') {
-        this.mergeWsBarsIntoTrack(sym, items);
+      if (VALID_TRACKED_SET.has(sym)) {
+        const tracked = sym as TrackedSymbol;
+        if (provider === 'yehangshe') {
+          this.mergeWsBarsIntoTrack(tracked, items);
+        }
+        touchedFamilies.add(getFamilySpec(tracked).family);
       }
-      touchedFamilies.add(getFamilySpec(sym).family);
     }
 
     for (const [sym, items] of completeBySym.entries()) {
@@ -1536,12 +1552,16 @@ export class MarketEngine {
         low: i.low,
         close: i.close,
         volume: i.volume,
+        recvTsMs: i.recvTsMs,
       }));
       inserted += await this.store.upsertBars(sym, 1, bars, prefix);
-      if (provider === 'yehangshe') {
-        this.mergeWsBarsIntoTrack(sym, items);
+      if (VALID_TRACKED_SET.has(sym)) {
+        const tracked = sym as TrackedSymbol;
+        if (provider === 'yehangshe') {
+          this.mergeWsBarsIntoTrack(tracked, items);
+        }
+        touchedFamilies.add(getFamilySpec(tracked).family);
       }
-      touchedFamilies.add(getFamilySpec(sym).family);
     }
 
     if (provider === 'yehangshe') {
@@ -2425,7 +2445,7 @@ export class MarketEngine {
         Array.isArray(reqBody.symbols) && reqBody.symbols.length > 0
           ? reqBody.symbols
           : ['US..SPX', 'US.SPY', 'US.QQQ']
-      ).filter((s): s is TrackedSymbol => isYehangsheSupportedSymbol(s as TrackedSymbol));
+      ).filter((s): s is ChartSymbol => isYehangsheSupportedSymbol(s));
       const days = Math.max(1, Math.min(90, Number(reqBody.days ?? 5) || 5));
       const includeDaily = reqBody.includeDaily !== false;
       const toDate = formatEtDate(Date.now());
@@ -2684,7 +2704,8 @@ export class MarketEngine {
     }
 
     const parsedMs = Date.parse(res.generatedAt);
-    const bucketSec = Math.floor((Number.isFinite(parsedMs) ? parsedMs : Date.now()) / 1000 / 300) * 300;
+    const publishedTsMs = Number.isFinite(parsedMs) ? parsedMs : res.recvTsMs;
+    const bucketSec = Math.floor(publishedTsMs / 1000 / 300) * 300;
     const byExp = new Map<string, Array<{ strike: number; gex: number }>>();
     for (const c of res.cells) {
       let arr = byExp.get(c.expiration);
@@ -2706,6 +2727,8 @@ export class MarketEngine {
         dteTd: computeTradingDaysDte(res.sessionDate, expiration),
         spotUsd: res.spotUsd,
         source: 'yehangshe-5m-live',
+        publishedTsMs,
+        recvTsMs: res.recvTsMs,
         cells,
       });
     }
@@ -3092,12 +3115,14 @@ export class MarketEngine {
           putWallStrikeUsd: liveRes.putWallStrikeUsd ?? null,
           regime: liveRes.regime ?? 'UNKNOWN',
           source: 'yehangshe-1m-live',
+          recvTsMs: nowMs,
           closeSnapshotAt: existing?.closeSnapshotAt ?? null,
           closeSnapshotTimeEt: existing?.closeSnapshotTimeEt ?? null,
           closeTotalGexUsd: existing?.closeTotalGexUsd ?? null,
           closeSpotUsd: existing?.closeSpotUsd ?? null,
           closeRegime: existing?.closeRegime ?? null,
           closeSource: existing?.closeSource ?? null,
+          closeRecvTsMs: existing?.closeRecvTsMs ?? null,
         };
         await this.heatmapStore.upsertOpeningDealerGex([openRec]);
         const merged = (await this.heatmapStore.getOpeningDealerGex(req.ticker, req.sessionDate)) ?? openRec;

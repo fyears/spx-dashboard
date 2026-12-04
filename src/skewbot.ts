@@ -1,4 +1,5 @@
 import { installApiAuthFetchInterceptor } from './apiAuth.ts';
+import { CollectorWsClient } from './collectorWs.ts';
 import {
   computeSkewbotFrame,
   createEmptySessionState,
@@ -202,6 +203,44 @@ let scrubberFollowLive = true;
 let scrubberCursor = -1;
 let lastDbFlushMs = 0;
 const savedTimeSecs = new Set<number>();
+let latestTakerNetUsd: number | null = null;
+let doRuntimeActive = false;
+let collectorWsClient: CollectorWsClient | null = null;
+
+function upsertPointSorted(series: SkewbotSeriesPoint[], pt: SkewbotSeriesPoint): SkewbotSeriesPoint[] {
+  const sec = Math.floor(pt.timeMs / 1000);
+  const idx = series.findIndex((p) => Math.floor(p.timeMs / 1000) === sec);
+  const next = [...series];
+  if (idx >= 0) next[idx] = pt;
+  else {
+    next.push(pt);
+    next.sort((a, b) => a.timeMs - b.timeMs);
+  }
+  return next.slice(-2400);
+}
+
+function updateTakerAndFwdKpis(p: SkewbotSeriesPoint, frameView: SkewbotComputedFrame | null): void {
+  const fwdEl = document.getElementById('kpi-fwd');
+  if (fwdEl) {
+    const fwd = p.impliedForward ?? frameView?.impliedForward;
+    fwdEl.textContent = fwd && fwd > 0 ? fwd.toFixed(2) : '--';
+  }
+  const takerEl = document.getElementById('kpi-taker');
+  if (takerEl) {
+    const net =
+      p.flow !== undefined
+        ? p.flow.netCallUsd + p.flow.netPutUsd
+        : latestTakerNetUsd;
+    if (net !== null && net !== undefined && Number.isFinite(net)) {
+      const m = net / 1e6;
+      takerEl.textContent = `${m >= 0 ? '+' : ''}${m.toFixed(2)}M`;
+      takerEl.style.color = net >= 0 ? '#22c55e' : '#ef4444';
+    } else {
+      takerEl.textContent = '--';
+      takerEl.style.removeProperty('color');
+    }
+  }
+}
 
 function loadLocalSession(sessionDate: string, frontExpiry: string): SkewbotSessionState {
   try {
@@ -346,6 +385,7 @@ function updateDiagnostics(
 
   const tStr = etHmsFmt.format(new Date(p.timeMs));
   $<HTMLElement>('kpi-spot').textContent = p.spot.toFixed(2);
+  updateTakerAndFwdKpis(p, frameView);
   $<HTMLElement>('kpi-straddle').textContent = p.atmStraddleIv !== null ? `${(p.atmStraddleIv * 100).toFixed(2)}%` : '--';
   $<HTMLElement>('kpi-tilt').textContent = `${f3(p.tilt.callDealer)} / ${f3(p.tilt.putDealer)}`;
   $<HTMLElement>('kpi-flex').textContent = `${f2(p.flex.fullDealer)}`;
@@ -493,6 +533,15 @@ async function pollSnapshot(forceTerm = false): Promise<void> {
   if (inFlight || reviewDate !== null) return;
   const rthNow = isRthEt(Date.now());
   if (!rthNow && !forceTerm) return;
+  const etTodayCheck = getEtToday();
+  if (session.sessionDate !== etTodayCheck && !offHoursDisplayDate) {
+    session = createEmptySessionState(etTodayCheck, frontSelect.value || '');
+    savedTimeSecs.clear();
+    void fetchExpirations().catch(() => undefined);
+  }
+  if (doRuntimeActive && rthNow && !forceTerm && frontSelect.value === etTodayCheck) {
+    return;
+  }
   inFlight = true;
   try {
     if (expirations.length === 0) await fetchExpirations();
@@ -544,6 +593,10 @@ async function pollSnapshot(forceTerm = false): Promise<void> {
     connDot.className = 'sb-dot live';
     authBanner.classList.add('hidden');
   } catch (err) {
+    if (doRuntimeActive) {
+      renderAll();
+      return;
+    }
     connDot.className = 'sb-dot err';
     const status = (err as { status?: number })?.status;
     if (status === 401 || status === 403) {
@@ -976,13 +1029,103 @@ clearBtn.addEventListener('click', () => {
 });
 window.addEventListener('resize', renderAll);
 
+async function fetchDoLiveSkewbot(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/skewbot/spx/live');
+    if (!res.ok) return false;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      frame?: SkewbotComputedFrame | null;
+      sessionDate?: string;
+      frontExpiry?: string;
+    };
+    if (!data.ok || !data.frame) return false;
+    doRuntimeActive = true;
+    const badge = document.getElementById('sb-provider-badge');
+    if (badge) badge.textContent = 'DO NBBO + FLOW';
+    const frame = data.frame;
+    if (reviewDate === null) {
+      const targetDate = data.sessionDate || getEtToday();
+      if (offHoursDisplayDate !== null && isRthEt(Date.now())) {
+        offHoursDisplayDate = null;
+      }
+      if (session.sessionDate !== targetDate) {
+        session = createEmptySessionState(targetDate, frame.frontExpiry);
+        savedTimeSecs.clear();
+      }
+      if (!session.frontExpiry) session.frontExpiry = frame.frontExpiry;
+      session.series = upsertPointSorted(session.series, frame.latestPoint);
+      latestFrame = frame;
+      connDot.className = 'sb-dot live';
+      authBanner.classList.add('hidden');
+      renderAll();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensureCollectorWsStarted(): void {
+  if (collectorWsClient) {
+    collectorWsClient.start();
+    return;
+  }
+  collectorWsClient = new CollectorWsClient(['skewbot', 'flow', 'status'], {
+    onStatus: (st) => {
+      if (st.runtime === 'worker-do') {
+        doRuntimeActive = true;
+        const badge = document.getElementById('sb-provider-badge');
+        if (badge) {
+          badge.textContent =
+            st.streamWsState === 'connected' ? 'DO NBBO · LIVE' : `DO · ${st.marketWindow}`;
+        }
+        if (st.streamWsState === 'connected' && reviewDate === null) {
+          connDot.className = 'sb-dot live';
+          authBanner.classList.add('hidden');
+        }
+      }
+    },
+    onFlowPulse: (msg) => {
+      if (msg.result) {
+        latestTakerNetUsd = msg.result.fastNet60sUsd ?? null;
+      }
+    },
+    onSkewbot: (msg) => {
+      if (reviewDate !== null) return;
+      doRuntimeActive = true;
+      offHoursDisplayDate = null;
+      if (session.sessionDate !== msg.sessionDate) {
+        session = createEmptySessionState(msg.sessionDate, msg.frontExpiry);
+        savedTimeSecs.clear();
+        void fetchExpirations().catch(() => undefined);
+      }
+      if (!session.frontExpiry) session.frontExpiry = msg.frontExpiry;
+      session.series = upsertPointSorted(session.series, msg.frame.latestPoint);
+      savedTimeSecs.add(Math.floor(msg.frame.latestPoint.timeMs / 1000));
+      dbBadge.textContent = `DB ${Math.max(savedTimeSecs.size, session.series.length)} pts`;
+      latestFrame = msg.frame;
+      connDot.className = 'sb-dot live';
+      authBanner.classList.add('hidden');
+      saveLocalSession(session);
+      renderAll();
+    },
+  });
+  collectorWsClient.start();
+}
+
 async function initLiveSession(): Promise<void> {
   offHoursDisplayDate = null;
   const today = getEtToday();
   session = loadLocalSession(today, '');
   renderAll();
-  await fetchBackendHistory(today);
-  if (!isRthEt(Date.now())) {
+  ensureCollectorWsStarted();
+  await Promise.all([
+    fetchExpirations().catch(() => undefined),
+    fetchBackendHistory(today),
+    fetchDoLiveSkewbot(),
+  ]);
+  if (!isRthEt(Date.now()) && !doRuntimeActive) {
     const latest = historyDates[0]?.sessionDate;
     if (latest) {
       offHoursDisplayDate = latest;
@@ -993,7 +1136,9 @@ async function initLiveSession(): Promise<void> {
       }
     }
   }
-  void pollSnapshot(true);
+  if (!doRuntimeActive || !isRthEt(Date.now())) {
+    void pollSnapshot(true);
+  }
 }
 
 renderDateSelect();

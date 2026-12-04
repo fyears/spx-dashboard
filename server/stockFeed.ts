@@ -2,6 +2,7 @@ import type {
   CandleBar,
   DailyHistoryResponse,
   DashboardSnapshot,
+  DataProvider,
   HistoryPageResponse,
   LiveFeedSummary,
   MarketPhase,
@@ -10,21 +11,27 @@ import type {
   StockSymbol,
   TransportStatus,
 } from '../shared/types.ts';
+import { stockSymbolToTicker } from '../shared/types.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
-import { determineMarketPhase, extractLiveSpyPrice, getTradingDayKey } from './synth.ts';
+import type { MarketStore } from './store/types.ts';
+import {
+  determineMarketPhase,
+  extractLiveSpyPrice,
+  getTradingDayKey,
+  inferUsMarketPhaseFromClock,
+} from './synth.ts';
+import { YehangsheRestClient, formatEtDate } from './yehangsheRest.ts';
 
 /**
- * Generic (family-less) single-stock market feed.
- *
- * Unlike the SPX/NDX families it does NOT synthesize across index/future/ETF legs and it does
- * not persist anything: every call pulls official bars + quote straight from Futu Cloud REST, so
- * it works unchanged on both the Node server and the stateless Cloudflare Worker runtime.
- * Heatmap and ATM straddle data are intentionally NOT part of this feed (opt-in, loaded on demand).
+ * Single-stock market feed supporting both Yehangshe (D1 + REST/OHLC) and Futu Cloud REST.
+ * Falls back gracefully to D1/Yehangshe when Futu OAuth is not authorized so M7 / SNDK / MU
+ * and arbitrary stocks always load cleanly when backed by DO collector or Yehangshe API.
  */
 
 const QUOTE_TTL_MS = 3_000;
 const BARS_TTL_MS = 5_000;
 const DAILY_TTL_MS = 10 * 60_000;
+const YHS_CATCHUP_COOLDOWN_MS = 30_000;
 const MAX_CACHED_TICKERS = 24;
 /** Futu `extended_time`: 1 = pre + regular + after-hours, 2 = overnight + regular. Union is the full 24h session. */
 const EXT_MODES = [1, 2] as const;
@@ -33,7 +40,15 @@ interface StockCache {
   quote?: { at: number; quote: QuoteData; state: string };
   bars?: { at: number; bars: CandleBar[] };
   daily?: { at: number; bars: CandleBar[] };
+  yhsCatchupAt?: number;
+  yhsDailyAt?: number;
   touchedAt: number;
+}
+
+export interface StockFeedRequestOpts {
+  provider?: DataProvider;
+  yehangsheApiKey?: string;
+  hasFutuAuth?: boolean;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -44,20 +59,40 @@ function markReal(bars: readonly CandleBar[]): CandleBar[] {
   return bars.map((b) => ({ ...b, source: 'spx' as const, synthetic: false }));
 }
 
+function mergeBarLists(a: readonly CandleBar[], b: readonly CandleBar[]): CandleBar[] {
+  const map = new Map<number, CandleBar>();
+  for (const bar of a) map.set(bar.time, bar);
+  for (const bar of b) map.set(bar.time, bar);
+  return Array.from(map.values()).sort((x, y) => x.time - y.time);
+}
+
+function addCalendarDays(dateStr: string, deltaDays: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y!, m! - 1, d!));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
 export class StockFeed {
   private readonly cache = new Map<string, StockCache>();
   private readonly inflight = new Map<string, Promise<unknown>>();
 
   private readonly rest: FutuCloudRestClient;
+  private readonly store: MarketStore;
+  private readonly yehangshe: YehangsheRestClient;
   private readonly getTransport: () => TransportStatus;
   private readonly getPolling: () => PollingConfig;
 
   constructor(
     rest: FutuCloudRestClient,
+    store: MarketStore,
+    yehangshe: YehangsheRestClient,
     getTransport: () => TransportStatus,
     getPolling: () => PollingConfig,
   ) {
     this.rest = rest;
+    this.store = store;
+    this.yehangshe = yehangshe;
     this.getTransport = getTransport;
     this.getPolling = getPolling;
   }
@@ -89,6 +124,18 @@ export class StockFeed {
     const p = fn().finally(() => this.inflight.delete(key));
     this.inflight.set(key, p);
     return p;
+  }
+
+  private async ensureInstrumentRegistered(code: StockSymbol): Promise<void> {
+    const ticker = stockSymbolToTicker(code);
+    await this.store.registerInstrument({
+      symbol: code,
+      name: ticker,
+      assetClass: 'stock',
+      underlying: null,
+      extendedTime: 1,
+      tickSize: 0.01,
+    });
   }
 
   private async loadQuote(code: string, force: boolean): Promise<{ quote: QuoteData; state: string }> {
@@ -138,6 +185,155 @@ export class StockFeed {
       c.bars = { at: Date.now(), bars: capped };
       return capped;
     });
+  }
+
+  private async loadYehangsheAndStoredBars(
+    code: StockSymbol,
+    yehangsheApiKey?: string,
+    force = false,
+  ): Promise<{ bars1m: CandleBar[]; dailyBars: CandleBar[] }> {
+    const c = this.slot(code);
+    const [stored1m, stored1d] = await Promise.all([
+      this.store.getLatestBars(code, 1, 3000).catch(() => [] as CandleBar[]),
+      this.store.getLatestBars(code, 2, 1000).catch(() => [] as CandleBar[]),
+    ]);
+
+    let bars1m = stored1m;
+    let dailyBars = stored1d;
+    const nowMs = Date.now();
+    const todayEt = formatEtDate(nowMs);
+    const latestSec = bars1m.length > 0 ? bars1m[bars1m.length - 1]!.time : 0;
+    const staleSec = nowMs / 1000 - latestSec;
+    const shouldCatchup =
+      Boolean(yehangsheApiKey) &&
+      (force ||
+        bars1m.length < 30 ||
+        (staleSec > 120 && (!c.yhsCatchupAt || nowMs - c.yhsCatchupAt >= YHS_CATCHUP_COOLDOWN_MS)));
+
+    if (shouldCatchup && yehangsheApiKey) {
+      c.yhsCatchupAt = nowMs;
+      try {
+        await this.ensureInstrumentRegistered(code);
+        const retryBudget = bars1m.length > 0 ? 0 : 1;
+        const ohlc = await this.yehangshe.fetchLatestOhlc1m(yehangsheApiKey, code, retryBudget);
+        if (ohlc.length > 0) {
+          await this.store.upsertBars(code, 1, ohlc, 'yehangshe-1m');
+          bars1m = mergeBarLists(bars1m, ohlc);
+        } else if (bars1m.length < 10) {
+          const fromDate = addCalendarDays(todayEt, -2);
+          const rangeRes = await this.yehangshe.fetchBarsRange(
+            yehangsheApiKey,
+            code,
+            '1m',
+            fromDate,
+            todayEt,
+            2,
+            0,
+          );
+          if (rangeRes.bars.length > 0) {
+            await this.store.upsertBars(code, 1, rangeRes.bars, 'yehangshe-1m');
+            bars1m = mergeBarLists(bars1m, rangeRes.bars);
+          }
+        }
+      } catch (err) {
+        if (bars1m.length === 0) {
+          console.warn(`[stockFeed:1m:${code}]`, err instanceof Error ? err.message : err);
+        }
+      }
+    }
+
+    const latestDailySec = dailyBars.length > 0 ? dailyBars[dailyBars.length - 1]!.time : 0;
+    const shouldDaily =
+      Boolean(yehangsheApiKey) &&
+      (dailyBars.length === 0 || (nowMs / 1000 - latestDailySec > 7 * 86400 && (!c.yhsDailyAt || nowMs - c.yhsDailyAt >= DAILY_TTL_MS)));
+
+    if (shouldDaily && yehangsheApiKey) {
+      c.yhsDailyAt = nowMs;
+      try {
+        await this.ensureInstrumentRegistered(code);
+        const from1d = addCalendarDays(todayEt, -360);
+        const res1d = await this.yehangshe.fetchBarsRange(
+          yehangsheApiKey,
+          code,
+          '1d',
+          from1d,
+          todayEt,
+          1,
+          0,
+        );
+        if (res1d.bars.length > 0) {
+          await this.store.upsertBars(code, 2, res1d.bars, 'yehangshe-1d');
+          dailyBars = mergeBarLists(dailyBars, res1d.bars);
+        }
+      } catch {
+        // Non-fatal if daily REST unavailable
+      }
+    }
+
+    return { bars1m, dailyBars };
+  }
+
+  private buildLiveFromBars(
+    code: StockSymbol,
+    bars1m: readonly CandleBar[],
+    dailyBars: readonly CandleBar[],
+  ): LiveFeedSummary {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const last = bars1m[bars1m.length - 1] ?? null;
+    const phase = inferUsMarketPhaseFromClock(Date.now());
+    const lastDay = last ? formatEtDate(last.time * 1000) : '';
+    const prevDaily = [...dailyBars].reverse().find((b) => formatEtDate(b.time * 1000) < lastDay);
+    const prevClose = prevDaily?.close ?? null;
+    const price = last?.close ?? null;
+    const changeVal = price !== null && prevClose !== null ? +(price - prevClose).toFixed(4) : null;
+    const changeRate =
+      changeVal !== null && prevClose !== null && prevClose > 0
+        ? +((changeVal / prevClose) * 100).toFixed(4)
+        : null;
+
+    return {
+      activeSymbol: code,
+      family: 'spx',
+      indexSymbol: 'US..SPX',
+      futureSymbol: 'US.ESmain',
+      etfSymbol: 'US.SPY',
+
+      spxPrice: null,
+      spxPrevClose: null,
+      spxChangeVal: null,
+      spxChangeRate: null,
+      spxOpen: null,
+      spxHigh: null,
+      spxLow: null,
+      spxVolume: null,
+      spxDataTimeMs: last ? last.time * 1000 : Date.now(),
+      spxSource: phase === 'CLOSED' ? 'closed' : 'spx-ws',
+      spxLatencyMs: null,
+
+      esPrice: null,
+      esObservedPrice: null,
+      esImpliedPrice: null,
+      esHalted: false,
+      esPrevClose: null,
+      esChangeVal: null,
+      esChangeRate: null,
+      esLatencyMs: null,
+
+      spyPrice: price,
+      spyPrevClose: prevClose,
+      spyChangeVal: changeVal,
+      spyChangeRate: changeRate,
+      spySessionChangeVal: null,
+      spySessionChangeRate: null,
+      spySessionLabel: phase === 'PRE_MARKET' ? '盘前' : phase === 'AFTER_HOURS' ? '盘后' : phase === 'OVERNIGHT' ? '夜盘' : '常规',
+      spyLatencyMs: null,
+
+      liveBasis: null,
+      liveRatio: null,
+      marketPhase: phase,
+      marketStates: {} as LiveFeedSummary['marketStates'],
+      liveTradingDate: getTradingDayKey(last ? last.time : nowSec),
+    };
   }
 
   private buildLive(code: StockSymbol, quote: QuoteData, state: string, bars: CandleBar[]): LiveFeedSummary {
@@ -192,13 +388,41 @@ export class StockFeed {
     };
   }
 
-  async getSnapshot(code: StockSymbol, force = false): Promise<DashboardSnapshot> {
-    const [{ quote, state }, bars] = await Promise.all([
+  async getSnapshot(
+    code: StockSymbol,
+    force = false,
+    opts?: StockFeedRequestOpts,
+  ): Promise<DashboardSnapshot> {
+    const preferYehangshe = opts?.provider === 'yehangshe' || !opts?.hasFutuAuth;
+    if (preferYehangshe) {
+      const { bars1m, dailyBars } = await this.loadYehangsheAndStoredBars(
+        code,
+        opts?.yehangsheApiKey,
+        force,
+      );
+      const marked = markReal(bars1m);
+      const live = this.buildLiveFromBars(code, marked, dailyBars);
+      return {
+        activeSymbol: code,
+        provider: 'yehangshe',
+        serverTimeMs: Date.now(),
+        polling: { ...this.getPolling() },
+        transport: this.getTransport(),
+        live,
+        dailyMappings: {},
+        bars: marked,
+        lastBar: marked[marked.length - 1] ?? null,
+      };
+    }
+
+    const [{ quote, state }, futuBars, stored1m] = await Promise.all([
       this.loadQuote(code, force),
       this.loadRecentBars(code, force),
+      this.store.getLatestBars(code, 1, 2000).catch(() => [] as CandleBar[]),
     ]);
-    const marked = markReal(bars);
-    const live = this.buildLive(code, quote, state, bars);
+    const mergedBars = stored1m.length > 0 ? mergeBarLists(stored1m, futuBars) : futuBars;
+    const marked = markReal(mergedBars);
+    const live = this.buildLive(code, quote, state, mergedBars);
     if (live.marketPhase !== 'CLOSED' && live.spyPrice !== null && live.spyPrice > 0) {
       const liveMinSec = Math.floor((live.spxDataTimeMs || Date.now()) / 60_000) * 60;
       if (marked.length > 0) {
@@ -234,9 +458,43 @@ export class StockFeed {
     };
   }
 
-  async getHistoryBefore(code: StockSymbol, beforeSec: number, num: number): Promise<HistoryPageResponse> {
+  async getHistoryBefore(
+    code: StockSymbol,
+    beforeSec: number,
+    num: number,
+    opts?: StockFeedRequestOpts,
+  ): Promise<HistoryPageResponse> {
     const started = performance.now();
     const target = Math.max(360, Math.min(2880, num));
+    const preferYehangshe = opts?.provider === 'yehangshe' || !opts?.hasFutuAuth;
+    if (preferYehangshe) {
+      let bars = await this.store.getBarsBefore(code, 1, beforeSec, target).catch(() => [] as CandleBar[]);
+      if (bars.length < 120 && opts?.yehangsheApiKey) {
+        const endDate = formatEtDate(beforeSec * 1000);
+        const startDate = addCalendarDays(endDate, -10);
+        try {
+          await this.ensureInstrumentRegistered(code);
+          const res = await this.yehangshe.fetchBarsRange(opts.yehangsheApiKey, code, '1m', startDate, endDate, 6);
+          if (res.bars.length > 0) {
+            await this.store.upsertBars(code, 1, res.bars, 'yehangshe-1m');
+            bars = mergeBarLists(bars, res.bars.filter((b) => b.time < beforeSec));
+          }
+        } catch {
+          // Return stored bars if any
+        }
+      }
+      const marked = markReal(bars);
+      return {
+        symbol: code,
+        dataSource: bars.length > 0 && !opts?.yehangsheApiKey ? 'sqlite' : 'yehangshe-api',
+        bars: marked,
+        dailyMappings: {},
+        hasMore: marked.length > 0 && Boolean(opts?.yehangsheApiKey),
+        nextBeforeSec: marked.length > 0 ? marked[0]!.time : null,
+        latencyMs: Math.round(performance.now() - started),
+      };
+    }
+
     const merged = new Map<number, CandleBar>();
     let hasMore = false;
     for (const ext of EXT_MODES) {
@@ -269,8 +527,34 @@ export class StockFeed {
     };
   }
 
-  async getDaily(code: StockSymbol): Promise<DailyHistoryResponse> {
+  async getDaily(code: StockSymbol, opts?: StockFeedRequestOpts): Promise<DailyHistoryResponse> {
     const started = performance.now();
+    const preferYehangshe = opts?.provider === 'yehangshe' || !opts?.hasFutuAuth;
+    if (preferYehangshe) {
+      let bars = await this.store.getLatestBars(code, 2, 1000).catch(() => [] as CandleBar[]);
+      if (bars.length < 30 && opts?.yehangsheApiKey) {
+        const todayEt = formatEtDate(Date.now());
+        const from1d = addCalendarDays(todayEt, -365);
+        try {
+          await this.ensureInstrumentRegistered(code);
+          const res = await this.yehangshe.fetchBarsRange(opts.yehangsheApiKey, code, '1d', from1d, todayEt, 6);
+          if (res.bars.length > 0) {
+            await this.store.upsertBars(code, 2, res.bars, 'yehangshe-1d');
+            bars = mergeBarLists(bars, res.bars);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        symbol: code,
+        dataSource: bars.length > 0 && !opts?.yehangsheApiKey ? 'sqlite' : 'yehangshe-api',
+        bars: markReal(bars),
+        dailyMappings: {},
+        latencyMs: Math.round(performance.now() - started),
+      };
+    }
+
     const c = this.slot(code);
     if (c.daily && Date.now() - c.daily.at < DAILY_TTL_MS) {
       return {

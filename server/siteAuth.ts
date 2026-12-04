@@ -1,4 +1,11 @@
 import type { VisitAction } from '../shared/types.ts';
+import {
+  bytesToHex,
+  hexToBytes,
+  timingSafeEqual,
+  verifyPasswordHash,
+} from './accountCrypto.ts';
+import type { MarketStore } from './store/types.ts';
 import type { AuthRateLimitRecord, AuthRateLimitStore } from './store/visitsTypes.ts';
 import { extractRequestVisitorInfo } from './store/visitsTypes.ts';
 
@@ -12,34 +19,6 @@ const GLOBAL_LOCKOUT_MS = 10 * 60_000; // 10 minutes
 const DEFAULT_FAIL_DELAY_MS = 500;
 
 const encoder = new TextEncoder();
-
-function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    diff |= a[i]! ^ b[i]!;
-  }
-  return diff === 0;
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    out += bytes[i]!.toString(16).padStart(2, '0');
-  }
-  return out;
-}
-
-function hexToBytes(hex: string): Uint8Array | null {
-  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) {
-    return null;
-  }
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i += 1) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
 
 async function sha256(text: string): Promise<Uint8Array> {
   const buf = await crypto.subtle.digest('SHA-256', encoder.encode(text));
@@ -70,9 +49,14 @@ export async function verifyPassword(input: string, expected: string): Promise<b
   return timingSafeEqual(a, b);
 }
 
-export async function signSessionToken(password: string, expSec: number): Promise<string> {
-  const sig = await hmacSha256(password, `spx-site-auth-v1:${expSec}`);
-  return `${expSec}.${bytesToHex(sig)}`;
+export async function signAccountSessionToken(
+  sessionSecret: string,
+  username: string,
+  expSec: number,
+): Promise<string> {
+  const payload = `v2:${username}:${expSec}`;
+  const sig = await hmacSha256(sessionSecret, `spx-account-auth-v2:${payload}`);
+  return `${payload}.${bytesToHex(sig)}`;
 }
 
 function parseCookieHeader(cookieHeader: string | null, name: string): string | null {
@@ -89,22 +73,29 @@ function parseCookieHeader(cookieHeader: string | null, name: string): string | 
   return null;
 }
 
-export async function verifySessionCookie(request: Request, password: string): Promise<boolean> {
+export async function verifySessionCookieUser(
+  request: Request,
+  sessionSecret: string,
+): Promise<string | null> {
   const token = parseCookieHeader(request.headers.get('cookie'), AUTH_COOKIE_NAME);
-  if (!token) return false;
-  const dotIdx = token.indexOf('.');
-  if (dotIdx <= 0) return false;
-  const expRaw = token.slice(0, dotIdx);
+  if (!token) return null;
+  const dotIdx = token.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const payload = token.slice(0, dotIdx);
   const sigHex = token.slice(dotIdx + 1);
-  if (!/^\d+$/.test(expRaw)) return false;
+  const parts = payload.split(':');
+  if (parts.length !== 3 || parts[0] !== 'v2') return null;
+  const username = parts[1] ?? '';
+  const expRaw = parts[2] ?? '';
+  if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(username) || !/^\d+$/.test(expRaw)) return null;
   const expSec = Number(expRaw);
   if (!Number.isSafeInteger(expSec) || expSec <= Math.floor(Date.now() / 1000)) {
-    return false;
+    return null;
   }
   const actualBytes = hexToBytes(sigHex);
-  if (!actualBytes) return false;
-  const expectedBytes = await hmacSha256(password, `spx-site-auth-v1:${expSec}`);
-  return timingSafeEqual(actualBytes, expectedBytes);
+  if (!actualBytes) return null;
+  const expectedBytes = await hmacSha256(sessionSecret, `spx-account-auth-v2:${payload}`);
+  return timingSafeEqual(actualBytes, expectedBytes) ? username : null;
 }
 
 function isHttpsRequest(request: Request, url: URL): boolean {
@@ -219,14 +210,14 @@ function jsonNoStore(data: unknown, status: number, extraHeaders?: Record<string
   });
 }
 
-function renderPasswordGateHtml(): string {
+function renderAccountLoginHtml(): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>Access Restricted</title>
+  <title>SPX Dashboard 登录</title>
   <style>
     :root {
       color-scheme: dark;
@@ -245,7 +236,7 @@ function renderPasswordGateHtml(): string {
     }
     .gate-card {
       width: 100%;
-      max-width: 360px;
+      max-width: 380px;
       background: #161b22;
       border: 1px solid #30363d;
       border-radius: 12px;
@@ -305,27 +296,37 @@ function renderPasswordGateHtml(): string {
 </head>
 <body>
   <main class="gate-card">
-    <h1 class="gate-title">访问受限</h1>
-    <p class="gate-sub">请输入访问密码以继续</p>
-    <form id="gateForm" class="gate-form" autocomplete="off">
+    <h1 class="gate-title">SPX Dashboard 账号登录</h1>
+    <p class="gate-sub">登录后自动加载账号绑定的夜航社 / Futu 凭证与采集服务</p>
+    <form id="gateForm" class="gate-form" autocomplete="on">
+      <input
+        id="usernameInput"
+        class="gate-input"
+        type="text"
+        name="username"
+        placeholder="用户名"
+        autocomplete="username"
+        autofocus
+        required
+      />
       <input
         id="passwordInput"
         class="gate-input"
         type="password"
         name="password"
-        placeholder="输入密码"
+        placeholder="密码"
         autocomplete="current-password"
-        autofocus
         required
       />
-      <button id="submitBtn" class="gate-btn" type="submit">验证并进入</button>
+      <button id="submitBtn" class="gate-btn" type="submit">登录</button>
       <p id="errorMsg" class="gate-error" role="alert"></p>
     </form>
   </main>
   <script>
     (function () {
       var form = document.getElementById('gateForm');
-      var input = document.getElementById('passwordInput');
+      var userInput = document.getElementById('usernameInput');
+      var pwInput = document.getElementById('passwordInput');
       var btn = document.getElementById('submitBtn');
       var err = document.getElementById('errorMsg');
       form.addEventListener('submit', async function (e) {
@@ -337,20 +338,20 @@ function renderPasswordGateHtml(): string {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ password: input.value })
+            body: JSON.stringify({ username: userInput.value.trim(), password: pwInput.value })
           });
           if (res.ok) {
             window.location.reload();
             return;
           }
-          var msg = '密码错误';
+          var msg = '用户名或密码错误';
           try {
             var data = await res.json();
             if (data && data.error) msg = data.error;
           } catch (_) {}
           err.textContent = msg;
-          input.select();
-          input.focus();
+          pwInput.select();
+          pwInput.focus();
         } catch (_) {
           err.textContent = '网络请求失败，请重试';
         } finally {
@@ -364,7 +365,13 @@ function renderPasswordGateHtml(): string {
 }
 
 export interface SiteAuthGateOptions {
+  /** Secret used to sign HMAC session cookies (`ACCOUNT_SECRET || SITE_PASSWORD`). */
+  sessionSecret?: string | null;
+  /** Account lookup store for username + PBKDF2 password login. */
+  accountStore?: Pick<MarketStore, 'getAccount'> | null;
+  /** Optional legacy password (only used when allowLegacySinglePassword=true and no matching DB user). */
   password?: string | null;
+  allowLegacySinglePassword?: boolean;
   failClosedIfUnset: boolean;
   recordVisit?: (request: Request, action: VisitAction) => void;
   fallbackIp?: string;
@@ -373,34 +380,44 @@ export interface SiteAuthGateOptions {
   failDelayMs?: number;
 }
 
+export interface SiteAuthGateResult {
+  response: Response | null;
+  username: string | null;
+}
+
 /**
- * Enforces whole-site password authentication on every HTTP/WebSocket request.
- * Returns `null` when the request is authorized to continue to application routing,
- * or a `Response` (login page, login/logout API result, or 401/429/503 rejection).
+ * Enforces whole-site account authentication on every HTTP/WebSocket request.
+ * Returns `{ response: null, username }` when authorized, or `{ response, username: null }`.
  */
 export async function handleSiteAuthGate(
   request: Request,
   opts: SiteAuthGateOptions,
-): Promise<Response | null> {
-  const password = opts.password?.trim() ?? '';
+): Promise<SiteAuthGateResult> {
+  const sessionSecret = opts.sessionSecret?.trim() || opts.password?.trim() || '';
   const url = new URL(request.url);
   const { pathname } = url;
   const method = request.method.toUpperCase();
   const secure = isHttpsRequest(request, url);
 
-  if (!password) {
+  if (!sessionSecret) {
     if (opts.failClosedIfUnset) {
-      return jsonNoStore({ ok: false, error: 'Site password is not configured' }, 503);
+      return {
+        response: jsonNoStore({ ok: false, error: 'Account secret is not configured' }, 503),
+        username: null,
+      };
     }
-    return null;
+    return { response: null, username: 'local' };
   }
 
   if (method === 'POST' && pathname === '/api/auth/logout') {
-    return jsonNoStore(
-      { ok: true },
-      200,
-      { 'Set-Cookie': buildClearAuthCookie(secure) },
-    );
+    return {
+      response: jsonNoStore(
+        { ok: true },
+        200,
+        { 'Set-Cookie': buildClearAuthCookie(secure) },
+      ),
+      username: null,
+    };
   }
 
   if (method === 'POST' && pathname === '/api/auth/login') {
@@ -418,51 +435,84 @@ export async function handleSiteAuthGate(
     if (globalRec && globalRec.lockedUntilMs > nowMs) {
       const retryAfterSec = Math.max(1, Math.ceil((globalRec.lockedUntilMs - nowMs) / 1000));
       opts.recordVisit?.(request, 'auth_password_fail');
-      return jsonNoStore(
-        {
-          ok: false,
-          error: formatWaitMessage('触发全局防爆破保护', retryAfterSec),
-          retryAfterSec,
-        },
-        429,
-        { 'Retry-After': String(retryAfterSec) },
-      );
+      return {
+        response: jsonNoStore(
+          {
+            ok: false,
+            error: formatWaitMessage('触发全局防爆破保护', retryAfterSec),
+            retryAfterSec,
+          },
+          429,
+          { 'Retry-After': String(retryAfterSec) },
+        ),
+        username: null,
+      };
     }
 
     if (ipRec && ipRec.lockedUntilMs > nowMs) {
       const retryAfterSec = Math.max(1, Math.ceil((ipRec.lockedUntilMs - nowMs) / 1000));
       opts.recordVisit?.(request, 'auth_password_fail');
-      return jsonNoStore(
-        {
-          ok: false,
-          error: formatWaitMessage('密码错误次数过多', retryAfterSec),
-          retryAfterSec,
-        },
-        429,
-        { 'Retry-After': String(retryAfterSec) },
-      );
+      return {
+        response: jsonNoStore(
+          {
+            ok: false,
+            error: formatWaitMessage('登录失败次数过多', retryAfterSec),
+            retryAfterSec,
+          },
+          429,
+          { 'Retry-After': String(retryAfterSec) },
+        ),
+        username: null,
+      };
     }
 
-    let submitted = '';
+    let submittedUser = '';
+    let submittedPassword = '';
     try {
-      const body = (await request.json()) as { password?: unknown } | null;
+      const body = (await request.json()) as { username?: unknown; password?: unknown } | null;
+      if (body && typeof body.username === 'string') {
+        submittedUser = body.username.trim();
+      }
       if (body && typeof body.password === 'string') {
-        submitted = body.password;
+        submittedPassword = body.password;
       }
     } catch {
-      submitted = '';
+      submittedUser = '';
+      submittedPassword = '';
     }
 
-    if (submitted.length > 0 && (await verifyPassword(submitted, password))) {
+    let authedUser: string | null = null;
+    if (submittedPassword.length > 0 && submittedUser.length > 0 && opts.accountStore) {
+      const rec = await opts.accountStore.getAccount(submittedUser).catch(() => null);
+      const valid = await verifyPasswordHash(submittedPassword, rec?.passwordHash);
+      if (valid && rec) {
+        authedUser = rec.username;
+      }
+    } else if (
+      opts.allowLegacySinglePassword &&
+      opts.password &&
+      submittedPassword.length > 0 &&
+      (await verifyPassword(submittedPassword, opts.password))
+    ) {
+      authedUser = submittedUser || 'local';
+    } else if (submittedPassword.length > 0) {
+      // Constant-time parity delay even on malformed login request
+      await verifyPasswordHash(submittedPassword, null);
+    }
+
+    if (authedUser) {
       await safeDeleteRateLimit(store, ipKey);
       opts.recordVisit?.(request, 'auth_password_success');
       const expSec = Math.floor(nowMs / 1000) + SESSION_TTL_SEC;
-      const token = await signSessionToken(password, expSec);
-      return jsonNoStore(
-        { ok: true },
-        200,
-        { 'Set-Cookie': buildSetAuthCookie(token, secure) },
-      );
+      const token = await signAccountSessionToken(sessionSecret, authedUser, expSec);
+      return {
+        response: jsonNoStore(
+          { ok: true, username: authedUser },
+          200,
+          { 'Set-Cookie': buildSetAuthCookie(token, secure) },
+        ),
+        username: authedUser,
+      };
     }
 
     const resetIpStreak =
@@ -507,35 +557,45 @@ export async function handleSiteAuthGate(
 
     if (nextGlobalLockedUntilMs > nowMs) {
       const retryAfterSec = Math.max(1, Math.ceil((nextGlobalLockedUntilMs - nowMs) / 1000));
-      return jsonNoStore(
-        {
-          ok: false,
-          error: formatWaitMessage('触发全局防爆破保护', retryAfterSec),
-          retryAfterSec,
-        },
-        429,
-        { 'Retry-After': String(retryAfterSec) },
-      );
+      return {
+        response: jsonNoStore(
+          {
+            ok: false,
+            error: formatWaitMessage('触发全局防爆破保护', retryAfterSec),
+            retryAfterSec,
+          },
+          429,
+          { 'Retry-After': String(retryAfterSec) },
+        ),
+        username: null,
+      };
     }
 
     if (nextIpLockedUntilMs > nowMs) {
       const retryAfterSec = Math.max(1, Math.ceil((nextIpLockedUntilMs - nowMs) / 1000));
-      return jsonNoStore(
-        {
-          ok: false,
-          error: formatWaitMessage('密码错误次数过多', retryAfterSec),
-          retryAfterSec,
-        },
-        429,
-        { 'Retry-After': String(retryAfterSec) },
-      );
+      return {
+        response: jsonNoStore(
+          {
+            ok: false,
+            error: formatWaitMessage('登录失败次数过多', retryAfterSec),
+            retryAfterSec,
+          },
+          429,
+          { 'Retry-After': String(retryAfterSec) },
+        ),
+        username: null,
+      };
     }
 
-    return jsonNoStore({ ok: false, error: '密码错误' }, 401);
+    return {
+      response: jsonNoStore({ ok: false, error: '用户名或密码错误' }, 401),
+      username: null,
+    };
   }
 
-  if (await verifySessionCookie(request, password)) {
-    return null;
+  const verifiedUser = await verifySessionCookieUser(request, sessionSecret);
+  if (verifiedUser) {
+    return { response: null, username: verifiedUser };
   }
 
   if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
@@ -549,34 +609,47 @@ export async function handleSiteAuthGate(
     !pathname.startsWith('/assets/') &&
     (pathname === '/' ||
       pathname === '/index.html' ||
+      pathname === '/skewbot' ||
+      pathname === '/skewbot/' ||
+      pathname === '/skewbot.html' ||
       pathname === '/visits' ||
       pathname === '/visits/' ||
+      pathname === '/visits.html' ||
       accept.includes('text/html'));
 
   if (isHtmlNav) {
-    return new Response(renderPasswordGateHtml(), {
-      status: 401,
-      headers: {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Robots-Tag': 'noindex, nofollow',
-      },
-    });
+    return {
+      response: new Response(renderAccountLoginHtml(), {
+        status: 401,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Robots-Tag': 'noindex, nofollow',
+        },
+      }),
+      username: null,
+    };
   }
 
   if (pathname.startsWith('/api/')) {
-    return jsonNoStore(
-      { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
-      401,
-      { 'X-Site-Auth-Required': '1' },
-    );
+    return {
+      response: jsonNoStore(
+        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+        401,
+        { 'X-Site-Auth-Required': '1' },
+      ),
+      username: null,
+    };
   }
 
-  return new Response('Unauthorized', {
-    status: 401,
-    headers: {
-      'Content-Type': 'text/plain; charset=utf-8',
-      'Cache-Control': 'no-store',
-    },
-  });
+  return {
+    response: new Response('Unauthorized', {
+      status: 401,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
+    }),
+    username: null,
+  };
 }

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS bars (
   volume REAL NOT NULL DEFAULT 0,
   source TEXT NOT NULL DEFAULT 'futu',
   updated_at INTEGER NOT NULL,
+  recv_ts_ms INTEGER,
   PRIMARY KEY (symbol, ktype, time_sec)
 );
 
@@ -78,13 +79,15 @@ CREATE TABLE IF NOT EXISTS atm_straddle_1m (
   put_iv REAL,
   source TEXT NOT NULL DEFAULT 'futu-1m',
   updated_at INTEGER NOT NULL,
+  event_ts_ms INTEGER,
+  recv_ts_ms INTEGER,
   PRIMARY KEY (ticker, time_sec)
 );
 
 CREATE INDEX IF NOT EXISTS idx_atm_straddle_lookup
   ON atm_straddle_1m(ticker, session_date, time_sec);
 
--- Persisted SPX Skewbot series snapshots (pure Futu derived metrics)
+-- Persisted SPX Skewbot series snapshots (bi-temporal event_ts_ms + recv_ts_ms)
 CREATE TABLE IF NOT EXISTS skewbot_points (
   session_date TEXT NOT NULL,
   front_expiry TEXT NOT NULL,
@@ -92,8 +95,21 @@ CREATE TABLE IF NOT EXISTS skewbot_points (
   spot REAL NOT NULL,
   payload_json TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
+  event_ts_ms INTEGER,
+  recv_ts_ms INTEGER,
   PRIMARY KEY (session_date, front_expiry, time_sec)
 );
 
 CREATE INDEX IF NOT EXISTS idx_skewbot_points_date
   ON skewbot_points(session_date, time_sec);
+
+-- Authenticated user accounts and AES-GCM encrypted API credentials
+CREATE TABLE IF NOT EXISTS accounts (
+  username TEXT PRIMARY KEY,
+  password_hash TEXT NOT NULL,
+  yehangshe_key_enc TEXT,
+  yehangshe_heatmap_key_enc TEXT,
+  futu_oauth_enc TEXT,
+  settings_json TEXT,
+  updated_at INTEGER NOT NULL
+);

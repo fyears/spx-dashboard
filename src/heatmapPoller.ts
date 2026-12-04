@@ -191,6 +191,8 @@ export class HeatmapLivePoller {
   private activeSymbol: ChartSymbol = 'US..SPX';
   private stockLoad = false;
   private apiKey = '';
+  private serverManaged = false;
+  private hasServerKey = false;
   private timer: number | null = null;
   private stoppedWithAuthErr: string | null = null;
 
@@ -228,10 +230,14 @@ export class HeatmapLivePoller {
     /** True once the user turned the heatmap overlay on for a single stock. */
     stockLoad?: boolean;
     apiKey?: string;
+    serverManaged?: boolean;
+    hasServerKey?: boolean;
   }): void {
     if (opts.selection) this.selection = { ...opts.selection };
     if (opts.stockLoad !== undefined) this.stockLoad = opts.stockLoad;
     if (opts.activeSymbol) this.activeSymbol = opts.activeSymbol;
+    if (opts.serverManaged !== undefined) this.serverManaged = opts.serverManaged;
+    if (opts.hasServerKey !== undefined) this.hasServerKey = opts.hasServerKey;
     if (opts.apiKey !== undefined) {
       const trimmed = opts.apiKey.trim();
       if (trimmed !== this.apiKey) {
@@ -251,12 +257,17 @@ export class HeatmapLivePoller {
     const selected = resolveSelectedHeatmapTickers(this.selection, this.activeSymbol, this.stockLoad);
     const anyToggleOn =
       this.selection.followCurrent || this.selection.spx || this.selection.spy || this.selection.qqq;
-    const active = anyToggleOn && selected.length > 0 && this.apiKey.length > 0 && !this.stoppedWithAuthErr;
+    const hasKey = this.apiKey.length > 0 || this.hasServerKey;
+    const active = anyToggleOn && selected.length > 0 && hasKey && !this.stoppedWithAuthErr && !this.serverManaged;
 
     let stateLabel = '已关闭（0 消耗）';
-    if (this.stoppedWithAuthErr) {
+    if (this.serverManaged) {
+      stateLabel = hasKey
+        ? '云端 DO 自动采集 (5m 12标的 + 开收盘 GEX)'
+        : '云端 DO 待配置夜航社 Key';
+    } else if (this.stoppedWithAuthErr) {
       stateLabel = `已暂停: ${this.stoppedWithAuthErr}`;
-    } else if (anyToggleOn && !this.apiKey) {
+    } else if (anyToggleOn && !hasKey) {
       stateLabel = '已勾选，待填写 Heatmap Key';
     } else if (anyToggleOn && selected.length === 0) {
       stateLabel = '当前标的无 Heatmap（请切换 SPX/ES/SPY/QQQ 或直接勾选）';
@@ -292,11 +303,14 @@ export class HeatmapLivePoller {
     this.clearTimer();
     const status = this.getStatus();
     const infoTickers = Array.from(new Set<string>(['SPX', 'SPY', 'QQQ', ...status.selectedTickers]));
+    const hasKey = this.apiKey.length > 0 || this.hasServerKey;
     for (const t of infoTickers) {
       if (this.infoByTicker[t] === undefined) this.infoByTicker[t] = '未启用';
-      if (!status.selectedTickers.includes(t)) {
+      if (this.serverManaged) {
+        this.infoByTicker[t] = hasKey ? 'DO 云端 5m' : '待配 Key';
+      } else if (!status.selectedTickers.includes(t)) {
         this.infoByTicker[t] = '未启用';
-      } else if (!this.apiKey) {
+      } else if (!hasKey) {
         this.infoByTicker[t] = '待配置 Key';
       } else if (this.infoByTicker[t] === '未启用' || this.infoByTicker[t] === '待配置 Key') {
         this.infoByTicker[t] = '等待探测';
@@ -304,7 +318,7 @@ export class HeatmapLivePoller {
     }
     this.emitStatus();
 
-    if (!status.active) return;
+    if (this.serverManaged || !status.active) return;
 
     const nowMs = Date.now();
     const clk = getEtClockInfo(nowMs);
@@ -369,12 +383,11 @@ export class HeatmapLivePoller {
     }
 
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (this.apiKey) headers['X-Yehangshe-Api-Key'] = this.apiKey;
       const res = await fetch('/api/heatmap/opening-gex/fetch', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Yehangshe-Api-Key': this.apiKey,
-        },
+        headers,
         body: JSON.stringify({ ticker, sessionDate, slot: 'open' }),
       });
       const data = (await res.json().catch(() => ({}))) as Partial<OpeningDealerGexFetchResponse> & {
@@ -461,12 +474,11 @@ export class HeatmapLivePoller {
       }
 
       try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (this.apiKey) headers['X-Yehangshe-Api-Key'] = this.apiKey;
         const res = await fetch('/api/heatmap/poll-snapshot', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Yehangshe-Api-Key': this.apiKey,
-          },
+          headers,
           body: JSON.stringify({
             ticker,
             targetBucketSec: targetSec,

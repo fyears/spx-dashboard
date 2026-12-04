@@ -1,4 +1,4 @@
-import type { CandleBar, TrackedSymbol } from './types.ts';
+import type { CandleBar, ChartSymbol } from './types.ts';
 
 const etWeekdayHmFmt = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York',
@@ -29,14 +29,14 @@ export function isUsRegularTradingHour(timeSec: number): boolean {
 }
 
 export interface WsAggregatedBar {
-  symbol: TrackedSymbol;
+  symbol: ChartSymbol;
   bar: CandleBar;
   complete: boolean;
   tickCount: number;
 }
 
 export interface WsTickInput {
-  symbol: TrackedSymbol;
+  symbol: ChartSymbol;
   price: number;
   volumeDelta?: number;
   timeMs: number;
@@ -44,7 +44,7 @@ export interface WsTickInput {
 }
 
 interface ActiveMinuteState {
-  symbol: TrackedSymbol;
+  symbol: ChartSymbol;
   minuteSec: number;
   open: number;
   high: number;
@@ -53,6 +53,7 @@ interface ActiveMinuteState {
   volume: number;
   firstTickMs: number;
   lastTickMs: number;
+  recvTsMs: number;
   tickCount: number;
   startedClean: boolean;
   dirty: boolean;
@@ -63,7 +64,7 @@ interface RecentlyClosedState extends ActiveMinuteState {
   closedAtMs: number;
 }
 
-function isIndexSymbol(sym: TrackedSymbol): boolean {
+function isIndexSymbol(sym: ChartSymbol): boolean {
   return sym === 'US..SPX' || sym === 'US..NDX';
 }
 
@@ -79,6 +80,7 @@ function toAggregatedBar(state: ActiveMinuteState, complete: boolean): WsAggrega
       volume: state.volume,
       source: 'spx',
       synthetic: false,
+      recvTsMs: state.recvTsMs,
     },
     complete,
     tickCount: state.tickCount,
@@ -93,7 +95,7 @@ export class WsBarAggregator {
   private readonly graceMs: number;
   private readonly lateTickWindowMs: number;
   private connectedSinceMs: number | null = null;
-  private readonly active = new Map<TrackedSymbol, ActiveMinuteState>();
+  private readonly active = new Map<ChartSymbol, ActiveMinuteState>();
   private readonly recentlyClosed = new Map<string, RecentlyClosedState>();
 
   constructor(opts?: { graceMs?: number; lateTickWindowMs?: number }) {
@@ -113,7 +115,7 @@ export class WsBarAggregator {
    * so that WS ticks completing that minute can emit a complete bar without losing the early ticks.
    */
   seedOpenBar(
-    symbol: TrackedSymbol,
+    symbol: ChartSymbol,
     bar: CandleBar,
     fromOfficialRest = false,
     nowMs = Date.now(),
@@ -131,6 +133,7 @@ export class WsBarAggregator {
       existing.high = Math.max(existing.high, bar.high);
       existing.low = Math.min(existing.low, bar.low);
       existing.volume = Math.max(existing.volume, vol);
+      existing.recvTsMs = Math.max(existing.recvTsMs, nowMs);
       if (fromOfficialRest) {
         existing.startedClean = true;
       }
@@ -152,6 +155,7 @@ export class WsBarAggregator {
       volume: vol,
       firstTickMs: bar.time * 1000,
       lastTickMs: nowMs,
+      recvTsMs: nowMs,
       tickCount: 1,
       startedClean: fromOfficialRest,
       dirty: false,
@@ -196,6 +200,7 @@ export class WsBarAggregator {
         if (price > closed.high) closed.high = price;
         if (price < closed.low) closed.low = price;
         closed.volume += safeDelta;
+        closed.recvTsMs = nowMs;
         closed.tickCount += 1;
         return [toAggregatedBar(closed, closed.complete)];
       }
@@ -216,6 +221,7 @@ export class WsBarAggregator {
         volume: safeDelta,
         firstTickMs: timeMs,
         lastTickMs: timeMs,
+        recvTsMs: nowMs,
         tickCount: 1,
         startedClean,
         dirty: true,
@@ -239,6 +245,7 @@ export class WsBarAggregator {
       if (price > current.high) current.high = price;
       if (price < current.low) current.low = price;
       current.volume += safeDelta;
+      current.recvTsMs = nowMs;
       current.tickCount += 1;
       current.dirty = true;
       return [];
@@ -265,6 +272,7 @@ export class WsBarAggregator {
       volume: safeDelta,
       firstTickMs: timeMs,
       lastTickMs: timeMs,
+      recvTsMs: nowMs,
       tickCount: 1,
       startedClean: nextStartedClean,
       dirty: true,

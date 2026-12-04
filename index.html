@@ -147,24 +147,26 @@
         </div>
       </header>
 
-      <!-- Floating Yehangshe Dual API Keys & Credits Popover (Browser localStorage ONLY) -->
+      <!-- Floating Account Credentials, Watchlists & Cloud Collector Popover -->
       <div class="tv-popover compact hidden" id="yehangshe-popover">
         <div class="tv-pop-header">
           <div class="tv-pop-title-row">
-            <strong>夜航社 API Keys（行情 &amp; Heatmap 独立管理）</strong>
+            <strong>账号凭证 &amp; 云端采集器 (DO)</strong>
+            <span class="tv-meta-pill" id="account-username-badge">未加载</span>
           </div>
           <div class="tv-pop-actions">
+            <button type="button" class="tv-btn-sm" id="account-logout-btn" title="退出当前登录会话">退出登录</button>
             <button type="button" class="tv-close-btn" id="yehangshe-popover-close">✕</button>
           </div>
         </div>
         <div class="tv-pop-body yhs-pop-body">
           <div class="storage-note">
-            🔒 <strong>安全与独立配额</strong>：两个 API Key <strong>仅保存在当前浏览器 localStorage</strong>（绝不落盘到服务器或 DB）。K 线切到 <strong>Futu</strong> 时，仅使用下方 Heatmap Key 拉取热力图，绝不触发夜航社行情接口；两个输入框可填相同或不同 Key。
+            🔒 <strong>账号加密同步</strong>：API Key 与 Futu 授权使用 AES-256-GCM 加密保存在您的 D1 账号下；Cloudflare Durable Object 仅维持单一夜航社 WS（0 冲突 · 自动压缩归档到永久 R2），浏览器通过同源 <code>/api/ws/live</code> 接收推送。
           </div>
 
           <div class="hm-subcard">
             <div class="hm-subcard-head">
-              <strong>1. K 线行情 Key（仅数据源选「夜航社」时使用）</strong>
+              <strong>1. 夜航社行情 Key（SPX/SPY/QQQ + 个股 + 0DTE 期权 NBBO）</strong>
               <div class="tv-pop-actions">
                 <span class="tv-meta-pill" id="yhs-quota-pill">未查询额度</span>
                 <button type="button" class="tv-btn-sm" id="yhs-check-quota-btn" title="调用 /v1/discover（零额度消耗）">查余额</button>
@@ -177,18 +179,18 @@
                 class="yhs-key-input"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="输入夜航社 行情 Key (如 sk_live_...)"
+                placeholder="输入夜航社 行情 Key (留空则保留账号已保存 Key)"
               />
               <button type="button" class="tv-btn-sm" id="yhs-toggle-vis-btn">显示</button>
               <button type="button" class="primary-btn" id="yhs-save-key-btn">保存行情 Key</button>
               <button type="button" class="tv-btn-sm" id="yhs-clear-key-btn">清除</button>
             </div>
-            <div class="yhs-status-line" id="yhs-status-line">状态：尚未配置行情 API Key</div>
+            <div class="yhs-status-line" id="yhs-status-line">状态：等待账号状态加载...</div>
           </div>
 
           <div class="hm-subcard">
             <div class="hm-subcard-head">
-              <strong>2. Heatmap 专用 Key（Futu 行情下也可独立使用）</strong>
+              <strong>2. Heatmap 专用 Key（可选独立配额，留空复用行情 Key）</strong>
               <div class="tv-pop-actions">
                 <span class="tv-meta-pill" id="yhs-hm-quota-pill">未查询额度</span>
                 <button type="button" class="tv-btn-sm" id="yhs-hm-check-quota-btn" title="调用 /v1/discover（零额度消耗）">查余额</button>
@@ -201,14 +203,43 @@
                 class="yhs-key-input"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="输入夜航社 Heatmap Key（可与行情相同或不同）"
+                placeholder="输入夜航社 Heatmap Key（可选，留空同上）"
               />
               <button type="button" class="tv-btn-sm" id="yhs-hm-toggle-vis-btn">显示</button>
               <button type="button" class="tv-btn-sm" id="yhs-hm-copy-quote-btn" title="将上方行情 Key 复制到此处">同行情Key</button>
               <button type="button" class="primary-btn" id="yhs-hm-save-key-btn">保存 Heatmap Key</button>
               <button type="button" class="tv-btn-sm" id="yhs-hm-clear-key-btn">清除</button>
             </div>
-            <div class="yhs-status-line" id="yhs-hm-status-line">状态：尚未配置 Heatmap API Key</div>
+            <div class="yhs-status-line" id="yhs-hm-status-line">状态：尚未独立配置 Heatmap Key</div>
+          </div>
+
+          <div class="hm-subcard">
+            <div class="hm-subcard-head">
+              <strong>3. 云端监控列表与 DO 采集器控制</strong>
+              <div class="tv-pop-actions">
+                <button type="button" class="tv-btn-sm" id="do-flush-btn" title="立即将内存 Tick/NBBO/Flow/Heatmap 落盘到 D1 与永久 R2">立即落盘</button>
+                <button type="button" class="tv-btn-sm" id="do-wake30-btn" title="闭市时段临时唤醒 DO 30 分钟">唤醒 30m</button>
+                <button type="button" class="tv-btn-sm" id="do-reload-btn" title="重新加载账号凭证与列表并重连 WS">重载</button>
+              </div>
+            </div>
+            <div class="yhs-key-row" style="margin-bottom:4px">
+              <input
+                type="text"
+                id="acc-spot-watchlist-input"
+                class="yhs-key-input"
+                spellcheck="false"
+                placeholder="行情监控 (如 SPX,SPY,QQQ,AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,SNDK,MU)"
+              />
+              <input
+                type="text"
+                id="acc-hm-watchlist-input"
+                class="yhs-key-input"
+                spellcheck="false"
+                placeholder="Heatmap 5m 监控列表"
+              />
+              <button type="button" class="primary-btn" id="acc-save-watchlist-btn">保存列表</button>
+            </div>
+            <div class="yhs-status-line" id="do-status-summary">DO 状态：检测中...</div>
           </div>
         </div>
       </div>

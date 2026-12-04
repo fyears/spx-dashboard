@@ -111,6 +111,24 @@ export interface LatestBarMeta {
   isPartial: boolean;
 }
 
+export interface StoredAccountRecord {
+  username: string;
+  passwordHash: string;
+  yehangsheKeyEnc: string | null;
+  yehangsheHeatmapKeyEnc: string | null;
+  futuOAuthEnc: string | null;
+  settingsJson: string | null;
+  updatedAt: number;
+}
+
+export interface AccountCredentialsPatch {
+  yehangsheKeyEnc?: string | null;
+  yehangsheHeatmapKeyEnc?: string | null;
+  futuOAuthEnc?: string | null;
+  settingsJson?: string | null;
+  passwordHash?: string;
+}
+
 /**
  * Runtime-agnostic async MarketStore interface.
  * Implemented by:
@@ -191,4 +209,9 @@ export interface MarketStore {
     frontExpiry?: string,
   ): Promise<{ frontExpiry: string; points: StoredSkewbotPoint[] }>;
   listSkewbotDates(limit?: number): Promise<SkewbotHistoryDateInfo[]>;
+
+  getAccount(username: string): Promise<StoredAccountRecord | null>;
+  listAccountUsernames(): Promise<string[]>;
+  upsertAccount(account: StoredAccountRecord): Promise<void>;
+  updateAccountCredentials(username: string, patch: AccountCredentialsPatch): Promise<void>;
 }

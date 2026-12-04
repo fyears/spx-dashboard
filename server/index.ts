@@ -4,8 +4,16 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync 
 import { extname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { KeyLevelExtension } from '../shared/levelExtension.ts';
-import type { SymbolFamily, TrackedSymbol } from '../shared/types.ts';
-import { handleApiRequest } from './apiCore.ts';
+import {
+  DEFAULT_HEATMAP_WATCHLIST,
+  DEFAULT_SPOT_WATCHLIST,
+  type CollectorStatusResponse,
+  type SymbolFamily,
+  type TrackedSymbol,
+} from '../shared/types.ts';
+import { decryptSecret, hashPassword } from './accountCrypto.ts';
+import { handleApiRequest, normalizeWatchlist, type AccountContext } from './apiCore.ts';
+import { getUsMarketWindowState } from './marketSchedule.ts';
 import { MarketEngine, WS_SYMBOLS, getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import { FutuApiError, FutuCloudRestClient } from './futuRest.ts';
 import { FutuQuoteWsClient } from './futuWs.ts';
@@ -26,6 +34,9 @@ import { handleVisitsStatsRequest, recordVisitNonBlocking } from './visitsApi.ts
 const PORT = Number(process.env.PORT ?? 3001);
 const HOST = process.env.HOST ?? '127.0.0.1';
 const SITE_PASSWORD = process.env.SITE_PASSWORD?.trim() || '';
+const ACCOUNT_SECRET = process.env.ACCOUNT_SECRET?.trim() || SITE_PASSWORD || 'local-dev-secret';
+const AUTH_BOOTSTRAP_USER = process.env.AUTH_BOOTSTRAP_USER?.trim() || '';
+const AUTH_BOOTSTRAP_PASSWORD = process.env.AUTH_BOOTSTRAP_PASSWORD?.trim() || '';
 const DIST_DIR = resolve(process.cwd(), 'dist');
 const EXTENSIONS_DIR = resolve(process.cwd(), 'extensions');
 const AUTH_STORE_PATH = resolve(process.cwd(), '.futu-dashboard-auth.json');
@@ -309,6 +320,67 @@ async function bootstrap(): Promise<void> {
   console.log(`[store] Backend: ${store.backendName} (${store.locationLabel})`);
   console.log(`[heatmap-store] Backend: ${heatmapStore.backendName} (${heatmapStore.locationLabel})`);
 
+  if (AUTH_BOOTSTRAP_USER && AUTH_BOOTSTRAP_PASSWORD) {
+    const existingAcc = await store.getAccount(AUTH_BOOTSTRAP_USER);
+    if (!existingAcc) {
+      await store.upsertAccount({
+        username: AUTH_BOOTSTRAP_USER,
+        passwordHash: await hashPassword(AUTH_BOOTSTRAP_PASSWORD),
+        yehangsheKeyEnc: null,
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: [...DEFAULT_SPOT_WATCHLIST],
+          heatmapWatchlist: [...DEFAULT_HEATMAP_WATCHLIST],
+        }),
+        updatedAt: Date.now(),
+      });
+      console.log(`[auth] Bootstrapped local account: ${AUTH_BOOTSTRAP_USER}`);
+    }
+  }
+
+  const resolveLocalAccountContext = async (
+    username: string | null,
+  ): Promise<AccountContext | undefined> => {
+    if (!username || username === 'local') return undefined;
+    const rec = await store.getAccount(username);
+    if (!rec) return undefined;
+    const [yhsKey, hmKey, futuPlain] = await Promise.all([
+      decryptSecret(rec.yehangsheKeyEnc, ACCOUNT_SECRET),
+      decryptSecret(rec.yehangsheHeatmapKeyEnc, ACCOUNT_SECRET),
+      decryptSecret(rec.futuOAuthEnc, ACCOUNT_SECRET),
+    ]);
+    let settings = {
+      spotWatchlist: [...DEFAULT_SPOT_WATCHLIST],
+      heatmapWatchlist: [...DEFAULT_HEATMAP_WATCHLIST],
+    };
+    if (rec.settingsJson) {
+      try {
+        const p = JSON.parse(rec.settingsJson) as {
+          spotWatchlist?: unknown;
+          heatmapWatchlist?: unknown;
+        };
+        settings = {
+          spotWatchlist: normalizeWatchlist(p.spotWatchlist, DEFAULT_SPOT_WATCHLIST),
+          heatmapWatchlist: normalizeWatchlist(p.heatmapWatchlist, DEFAULT_HEATMAP_WATCHLIST),
+        };
+      } catch {
+        // ignore invalid settings
+      }
+    }
+    return {
+      username: rec.username,
+      yehangsheApiKey: yhsKey?.trim() || null,
+      yehangsheHeatmapApiKey: hmKey?.trim() || null,
+      hasFutuOAuth: Boolean(futuPlain),
+      futuExpiresAtMs: null,
+      futuScope: null,
+      settings,
+      updatedAt: rec.updatedAt,
+      masterSecret: ACCOUNT_SECRET,
+    };
+  };
+
   let syncTimer: ReturnType<typeof setTimeout> | null = null;
   let syncInFlight = false;
 
@@ -363,7 +435,8 @@ async function bootstrap(): Promise<void> {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
 
-    if (SITE_PASSWORD) {
+    let authUsername: string | null = 'local';
+    if (SITE_PASSWORD || AUTH_BOOTSTRAP_USER) {
       const fallbackIp = req.socket.remoteAddress ?? undefined;
       let authReq: Request;
       if ((req.method ?? 'GET').toUpperCase() === 'POST' && url.pathname === '/api/auth/login') {
@@ -376,18 +449,99 @@ async function bootstrap(): Promise<void> {
         }
         authReq = new Request(url, { method: req.method ?? 'GET', headers });
       }
-      const authRes = await handleSiteAuthGate(authReq, {
+      const authGate = await handleSiteAuthGate(authReq, {
+        sessionSecret: ACCOUNT_SECRET,
+        accountStore: store,
         password: SITE_PASSWORD,
+        allowLegacySinglePassword: Boolean(SITE_PASSWORD && !AUTH_BOOTSTRAP_USER),
         failClosedIfUnset: false,
         fallbackIp,
         rateLimitStore: visitStore,
         recordVisit: (request, action) =>
           recordVisitNonBlocking(visitStore, request, action, undefined, fallbackIp),
       });
-      if (authRes) {
-        await writeWebResponse(authRes, res);
+      if (authGate.response) {
+        await writeWebResponse(authGate.response, res);
         return;
       }
+      authUsername = authGate.username;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/collector/status') {
+      const win = getUsMarketWindowState(Date.now(), oauth.getState().authorized, 0);
+      const localAcc = await resolveLocalAccountContext(authUsername);
+      const status: CollectorStatusResponse = {
+        ok: true,
+        runtime: 'node-local',
+        mode: win.shouldBeAwake ? 'active' : 'sleeping',
+        marketWindow: win.window,
+        etDate: win.clock.dateStr,
+        etTimeHms: win.clock.hms,
+        hasApiKey: Boolean(localAcc?.yehangsheApiKey),
+        hasFutuOAuth: oauth.getState().authorized,
+        streamWsState: 'sleeping',
+        streamWsDetail: 'Node local runtime uses browser/engine polling',
+        flowWsState: 'sleeping',
+        flowWsDetail: 'Node local runtime',
+        futuWsState: engine.getTransportStatus().wsState === 'connected' ? 'connected' : 'disconnected',
+        futuWsDetail: engine.getTransportStatus().wsError ?? 'Node Futu WS',
+        spotWatchlist: localAcc?.settings.spotWatchlist ?? [...DEFAULT_SPOT_WATCHLIST],
+        heatmapWatchlist: localAcc?.settings.heatmapWatchlist ?? [...DEFAULT_HEATMAP_WATCHLIST],
+        subscribedContractsCount: 0,
+        subscribedCenterStrike: null,
+        frontExpiry: win.clock.dateStr,
+        latestSpot: engine.getSnapshot('US..SPX', 'yehangshe').live.spxPrice ?? null,
+        lastEventTsMs: null,
+        lastRecvTsMs: null,
+        lastBiTemporalLagMs: null,
+        lastSkewbotAtMs: null,
+        lastHeatmapAtMs: null,
+        lastFlushAtMs: null,
+        buffered: { nbbo: 0, flow: 0, ticks: 0, heatmap: 0, skewbot: 0, d1Skewbot: 0 },
+        dailyStats: {
+          date: win.clock.dateStr,
+          activeSec: 0,
+          activeSecLimit: 86_400,
+          estEgressBytes: 0,
+          estEgressLimitBytes: 15 * 1024 * 1024 * 1024,
+          d1RowsWritten: 0,
+          d1RowsLimit: 80_000,
+          r2Puts: 0,
+          r2PutsLimit: 25_000,
+          r2BytesWritten: 0,
+          nbboRowsArchived: 0,
+          flowRowsArchived: 0,
+          tickRowsArchived: 0,
+          heatmapCreditsUsed: 0,
+          capTrippedReason: null,
+        },
+        forceWakeUntilMs: null,
+        connectedBrowsers: sseClients.size,
+        nextAlarmMs: null,
+      };
+      await writeWebResponse(Response.json(status), res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/collector/control') {
+      await writeWebResponse(
+        Response.json({ ok: true, action: 'noop-node-local' }),
+        res,
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/skewbot/spx/live') {
+      await writeWebResponse(Response.json({ ok: true, frame: null }), res);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/archive/list') {
+      await writeWebResponse(
+        Response.json({ ok: true, prefix: '', truncated: false, cursor: null, objects: [] }),
+        res,
+      );
+      return;
     }
 
     if (req.method === 'GET' && url.pathname === '/api/visits/stats') {
@@ -419,7 +573,9 @@ async function bootstrap(): Promise<void> {
       try {
         const webReq = await toWebRequest(req);
         const fallbackIp = req.socket.remoteAddress ?? undefined;
+        const account = await resolveLocalAccountContext(authUsername);
         const webRes = await handleApiRequest(webReq, engine, {
+          account,
           onOAuthAuthorized: () => {
             console.log('[futu-oauth] Authorized (quote:read). Starting pure cloud WS + REST.');
             void wsClient.start();

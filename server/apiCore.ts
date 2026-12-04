@@ -1,4 +1,6 @@
 import type {
+  AccountProfileResponse,
+  AccountWatchlistSettings,
   BackfillRequest,
   DataProvider,
   HeatmapBackfillEstimateRequest,
@@ -21,7 +23,19 @@ import type {
   VisitAction,
   WsIngestRequest,
 } from '../shared/types.ts';
-import { isStockSymbol, normalizeStockTicker } from '../shared/types.ts';
+import {
+  DEFAULT_HEATMAP_WATCHLIST,
+  DEFAULT_SPOT_WATCHLIST,
+  isStockSymbol,
+  normalizeStockTicker,
+} from '../shared/types.ts';
+import { addUsTradingDays, isUsTradingDayStr } from '../shared/usHolidays.ts';
+import {
+  encryptSecret,
+  hashPassword,
+  maskApiKeyHint,
+  verifyPasswordHash,
+} from './accountCrypto.ts';
 import type { PendingOAuthFlow, StoredOAuthData } from './oauth.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import { getFamilySpec, parseTrackedSymbol } from './engine.ts';
@@ -145,14 +159,67 @@ function parseProvider(raw: string | null | undefined): DataProvider {
   return raw === 'yehangshe' ? 'yehangshe' : 'futu';
 }
 
-function getYehangsheApiKey(request: Request): string | undefined {
-  const key = request.headers.get('x-yehangshe-api-key')?.trim();
-  return key && key.length > 0 ? key : undefined;
+export interface AccountContext {
+  username: string;
+  yehangsheApiKey: string | null;
+  yehangsheHeatmapApiKey: string | null;
+  hasFutuOAuth: boolean;
+  futuExpiresAtMs: number | null;
+  futuScope: string | null;
+  settings: AccountWatchlistSettings;
+  updatedAt: number;
+  masterSecret: string;
+}
+
+export function normalizeWatchlist(raw: unknown, fallback: readonly string[]): string[] {
+  if (!Array.isArray(raw)) return [...fallback];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const t = normalizeStockTicker(item);
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out.length > 0 ? out.slice(0, 40) : [...fallback];
+}
+
+export function buildCalendarSpxwExpirations(nowMs = Date.now(), count = 12): SkewbotExpirationInfo[] {
+  let d = formatEtDate(nowMs);
+  if (!isUsTradingDayStr(d)) {
+    d = addUsTradingDays(d, 1);
+  }
+  const out: SkewbotExpirationInfo[] = [];
+  let cur = d;
+  for (let i = 0; i < count; i++) {
+    out.push({
+      strikeTime: cur,
+      cycle: i === 0 ? '0DTE SPXW' : `${i}DTE SPXW`,
+      dteDays: i,
+    });
+    cur = addUsTradingDays(cur, 1);
+  }
+  return out;
+}
+
+function getYehangsheApiKey(
+  request: Request,
+  hooks: ApiHooks,
+  kind: 'market' | 'heatmap' = 'market',
+): string | undefined {
+  const headerKey = request.headers.get('x-yehangshe-api-key')?.trim();
+  if (headerKey && headerKey.length > 0) return headerKey;
+  if (kind === 'heatmap') {
+    const hm = hooks.account?.yehangsheHeatmapApiKey?.trim();
+    if (hm) return hm;
+  }
+  const mkt = hooks.account?.yehangsheApiKey?.trim();
+  return mkt && mkt.length > 0 ? mkt : undefined;
 }
 
 export interface ApiHooks {
+  account?: AccountContext;
   onOAuthAuthorized?: () => void;
   onOAuthLogout?: () => void;
+  onAccountCredentialsChanged?: () => Promise<void> | void;
   onConfigChanged?: () => void;
   waitUntil?: (promise: Promise<unknown>) => void;
   recordVisit?: (request: Request, action: VisitAction) => void;
@@ -212,27 +279,176 @@ async function routeApiRequest(
   engine: MarketEngine,
   hooks: ApiHooks,
 ): Promise<Response> {
+  if (method === 'GET' && pathname === '/api/account/me') {
+    const acc = hooks.account;
+    if (!acc) {
+      const oauthSt = engine.oauth.getState();
+      return jsonResponse({
+        ok: true,
+        username: 'local',
+        hasYehangsheKey: false,
+        yehangsheKeyHint: null,
+        hasYehangsheHeatmapKey: false,
+        yehangsheHeatmapKeyHint: null,
+        hasFutuOAuth: oauthSt.authorized,
+        futuExpiresAtMs: oauthSt.expiresAtMs,
+        futuScope: oauthSt.authorized ? oauthSt.scope : null,
+        settings: {
+          spotWatchlist: [...DEFAULT_SPOT_WATCHLIST],
+          heatmapWatchlist: [...DEFAULT_HEATMAP_WATCHLIST],
+        },
+        updatedAt: Date.now(),
+      } satisfies AccountProfileResponse);
+    }
+    const oauthSt = engine.oauth.getState();
+    const hmEffective = acc.yehangsheHeatmapApiKey ?? acc.yehangsheApiKey;
+    return jsonResponse({
+      ok: true,
+      username: acc.username,
+      hasYehangsheKey: Boolean(acc.yehangsheApiKey),
+      yehangsheKeyHint: maskApiKeyHint(acc.yehangsheApiKey),
+      hasYehangsheHeatmapKey: Boolean(acc.yehangsheHeatmapApiKey),
+      yehangsheHeatmapKeyHint: maskApiKeyHint(hmEffective),
+      hasFutuOAuth: oauthSt.authorized || acc.hasFutuOAuth,
+      futuExpiresAtMs: oauthSt.expiresAtMs ?? acc.futuExpiresAtMs,
+      futuScope: oauthSt.authorized ? oauthSt.scope : acc.futuScope,
+      settings: acc.settings,
+      updatedAt: acc.updatedAt,
+    } satisfies AccountProfileResponse);
+  }
+
+  if ((method === 'POST' || method === 'PUT') && pathname === '/api/account/credentials') {
+    const acc = hooks.account;
+    if (!acc || !acc.masterSecret) {
+      return jsonResponse({ ok: false, error: '当前运行模式未启用持久化账号存储' }, 400);
+    }
+    const body = (await request.json().catch(() => null)) as {
+      yehangsheApiKey?: string | null;
+      yehangsheHeatmapApiKey?: string | null;
+      clearFutuOAuth?: boolean;
+      settings?: Partial<AccountWatchlistSettings>;
+    } | null;
+    if (!body || typeof body !== 'object') {
+      return jsonResponse({ ok: false, error: 'Invalid credentials payload' }, 400);
+    }
+
+    const patch: {
+      yehangsheKeyEnc?: string | null;
+      yehangsheHeatmapKeyEnc?: string | null;
+      futuOAuthEnc?: string | null;
+      settingsJson?: string | null;
+    } = {};
+
+    let nextYhsKey = acc.yehangsheApiKey;
+    if ('yehangsheApiKey' in body) {
+      const val = typeof body.yehangsheApiKey === 'string' ? body.yehangsheApiKey.trim() : '';
+      patch.yehangsheKeyEnc = val ? await encryptSecret(val, acc.masterSecret) : null;
+      nextYhsKey = val || null;
+      hooks.recordVisit?.(request, 'yehangshe_market_key_save');
+    }
+
+    let nextHmKey = acc.yehangsheHeatmapApiKey;
+    if ('yehangsheHeatmapApiKey' in body) {
+      const val =
+        typeof body.yehangsheHeatmapApiKey === 'string'
+          ? body.yehangsheHeatmapApiKey.trim()
+          : '';
+      patch.yehangsheHeatmapKeyEnc = val ? await encryptSecret(val, acc.masterSecret) : null;
+      nextHmKey = val || null;
+      hooks.recordVisit?.(request, 'yehangshe_heatmap_key_save');
+    }
+
+    if (body.clearFutuOAuth) {
+      patch.futuOAuthEnc = null;
+      await engine.oauth.clearToken();
+    }
+
+    let nextSettings = acc.settings;
+    if (body.settings && typeof body.settings === 'object') {
+      nextSettings = {
+        spotWatchlist:
+          'spotWatchlist' in body.settings
+            ? normalizeWatchlist(body.settings.spotWatchlist, DEFAULT_SPOT_WATCHLIST)
+            : acc.settings.spotWatchlist,
+        heatmapWatchlist:
+          'heatmapWatchlist' in body.settings
+            ? normalizeWatchlist(body.settings.heatmapWatchlist, DEFAULT_HEATMAP_WATCHLIST)
+            : acc.settings.heatmapWatchlist,
+      };
+      patch.settingsJson = JSON.stringify(nextSettings);
+    }
+
+    await engine.store.updateAccountCredentials(acc.username, patch);
+    if (hooks.onAccountCredentialsChanged) {
+      await hooks.onAccountCredentialsChanged();
+    }
+    const oauthSt = engine.oauth.getState();
+    const hasFutu = body.clearFutuOAuth ? false : oauthSt.authorized || acc.hasFutuOAuth;
+    return jsonResponse({
+      ok: true,
+      username: acc.username,
+      hasYehangsheKey: Boolean(nextYhsKey),
+      yehangsheKeyHint: maskApiKeyHint(nextYhsKey),
+      hasYehangsheHeatmapKey: Boolean(nextHmKey),
+      yehangsheHeatmapKeyHint: maskApiKeyHint(nextHmKey ?? nextYhsKey),
+      hasFutuOAuth: hasFutu,
+      futuExpiresAtMs: hasFutu ? oauthSt.expiresAtMs ?? acc.futuExpiresAtMs : null,
+      futuScope: hasFutu ? oauthSt.scope ?? acc.futuScope : null,
+      settings: nextSettings,
+      updatedAt: Date.now(),
+    } satisfies AccountProfileResponse);
+  }
+
+  if (method === 'POST' && pathname === '/api/account/password') {
+    const acc = hooks.account;
+    if (!acc) {
+      return jsonResponse({ ok: false, error: '当前运行模式不支持修改密码' }, 400);
+    }
+    const body = (await request.json().catch(() => null)) as {
+      currentPassword?: string;
+      newPassword?: string;
+    } | null;
+    const cur = typeof body?.currentPassword === 'string' ? body.currentPassword : '';
+    const next = typeof body?.newPassword === 'string' ? body.newPassword : '';
+    if (next.length < 10 || next.length > 128) {
+      return jsonResponse({ ok: false, error: '新密码长度需在 10~128 位之间' }, 400);
+    }
+    const rec = await engine.store.getAccount(acc.username);
+    if (!rec || !(await verifyPasswordHash(cur, rec.passwordHash))) {
+      return jsonResponse({ ok: false, error: '当前密码错误' }, 401);
+    }
+    const passwordHash = await hashPassword(next);
+    await engine.store.updateAccountCredentials(acc.username, { passwordHash });
+    return jsonResponse({ ok: true });
+  }
 
   if (method === 'GET' && pathname === '/api/snapshot' && isStockSymbol(url.searchParams.get('symbol'))) {
     const code = url.searchParams.get('symbol') as StockSymbol;
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
     const sinceRaw = Number(url.searchParams.get('since') ?? 0);
     const sinceSec = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
     try {
-      const snap = await engine.stocks.getSnapshot(code);
+      const snap = await engine.stocks.getSnapshot(code, false, {
+        provider,
+        yehangsheApiKey,
+        hasFutuAuth: engine.oauth.getState().authorized,
+      });
       if (sinceSec > 0 && snap.bars.length > 0) {
         const filtered = snap.bars.filter((b) => b.time >= sinceSec);
         snap.bars = filtered.length > 0 ? filtered : [snap.bars[snap.bars.length - 1]!];
       }
       return jsonResponse(snap);
     } catch (err) {
-      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
     }
   }
 
   if (method === 'GET' && pathname === '/api/snapshot') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const provider = parseProvider(url.searchParams.get('provider'));
-    const yehangsheApiKey = getYehangsheApiKey(request);
+    const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
     const includeSpy = url.searchParams.get('includeSpy') !== '0';
     const sinceRaw = Number(url.searchParams.get('since') ?? 0);
     const sinceSec = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
@@ -250,9 +466,12 @@ async function routeApiRequest(
   }
 
   if (method === 'GET' && pathname === '/api/yehangshe/quota') {
-    const apiKey = getYehangsheApiKey(request);
+    const kind = url.searchParams.get('source') === 'save_heatmap_key' || url.searchParams.get('kind') === 'heatmap'
+      ? 'heatmap'
+      : 'market';
+    const apiKey = getYehangsheApiKey(request, hooks, kind);
     if (!apiKey) {
-      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+      return jsonResponse({ ok: false, error: '尚未配置夜航社 API Key' }, 401);
     }
     const source = url.searchParams.get('source');
     if (source === 'save_market_key') {
@@ -270,9 +489,9 @@ async function routeApiRequest(
   }
 
   if (method === 'POST' && pathname === '/api/yehangshe/stream-token') {
-    const apiKey = getYehangsheApiKey(request);
+    const apiKey = getYehangsheApiKey(request, hooks, 'market');
     if (!apiKey) {
-      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+      return jsonResponse({ ok: false, error: '尚未配置夜航社 API Key' }, 401);
     }
     try {
       const tokenInfo = await engine.yehangshe.fetchStreamToken(apiKey);
@@ -398,7 +617,7 @@ async function routeApiRequest(
     return htmlResponse(
       `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:32px;color:#131722">
         <h2 id="st" style="color:#089981">正在完成富途只读授权...</h2>
-        <p>Token 仅保存在您的浏览器 localStorage，不会存储至服务器。</p>
+        <p>Token 将加密保存至您的账号（多端自动同步）并同步到当前浏览器。</p>
         <p><a href="/" style="color:#2962ff">返回行情看板</a></p>
         <script>
           (async function(){
@@ -446,6 +665,8 @@ async function routeApiRequest(
 
   if (method === 'GET' && pathname === '/api/history' && isStockSymbol(url.searchParams.get('symbol'))) {
     const code = url.searchParams.get('symbol') as StockSymbol;
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
     const beforeSec = Number(url.searchParams.get('before'));
     const numParam = Number(url.searchParams.get('num') ?? 1440);
     const num = Math.max(60, Math.min(2880, Number.isFinite(numParam) ? Math.round(numParam) : 1440));
@@ -453,7 +674,13 @@ async function routeApiRequest(
       return jsonResponse({ error: 'Invalid before timestamp (seconds)' }, 400);
     }
     try {
-      return jsonResponse(await engine.stocks.getHistoryBefore(code, beforeSec, num));
+      return jsonResponse(
+        await engine.stocks.getHistoryBefore(code, beforeSec, num, {
+          provider,
+          yehangsheApiKey,
+          hasFutuAuth: engine.oauth.getState().authorized,
+        }),
+      );
     } catch (err) {
       return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
     }
@@ -462,7 +689,7 @@ async function routeApiRequest(
   if (method === 'GET' && pathname === '/api/history') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const provider = parseProvider(url.searchParams.get('provider'));
-    const yehangsheApiKey = getYehangsheApiKey(request);
+    const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
     const beforeSec = Number(url.searchParams.get('before'));
     const numParam = Number(url.searchParams.get('num') ?? 1440);
     const num = Math.max(60, Math.min(2880, Number.isFinite(numParam) ? Math.round(numParam) : 1440));
@@ -482,8 +709,16 @@ async function routeApiRequest(
   }
 
   if (method === 'GET' && pathname === '/api/daily' && isStockSymbol(url.searchParams.get('symbol'))) {
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
     try {
-      return jsonResponse(await engine.stocks.getDaily(url.searchParams.get('symbol') as StockSymbol));
+      return jsonResponse(
+        await engine.stocks.getDaily(url.searchParams.get('symbol') as StockSymbol, {
+          provider,
+          yehangsheApiKey,
+          hasFutuAuth: engine.oauth.getState().authorized,
+        }),
+      );
     } catch (err) {
       return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
     }
@@ -492,7 +727,7 @@ async function routeApiRequest(
   if (method === 'GET' && pathname === '/api/daily') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const provider = parseProvider(url.searchParams.get('provider'));
-    const yehangsheApiKey = getYehangsheApiKey(request);
+    const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
     try {
       const payload = await engine.fetchDailyHistory(symbol, { provider, yehangsheApiKey });
       return jsonResponse(payload);
@@ -515,7 +750,7 @@ async function routeApiRequest(
     }
     try {
       const body = (await request.json().catch(() => ({}))) as BackfillRequest;
-      const yehangsheApiKey = getYehangsheApiKey(request);
+      const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
       const job = engine.runBackfillJob(body, yehangsheApiKey);
       if (hooks.waitUntil) {
         hooks.waitUntil(job);
@@ -616,9 +851,9 @@ async function routeApiRequest(
   }
 
   if (method === 'POST' && pathname === '/api/heatmap/opening-gex/fetch') {
-    const apiKey = getYehangsheApiKey(request);
+    const apiKey = getYehangsheApiKey(request, hooks, 'heatmap');
     if (!apiKey) {
-      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+      return jsonResponse({ ok: false, error: '尚未配置 Heatmap API Key' }, 401);
     }
     const body = (await request.json().catch(() => null)) as Partial<OpeningDealerGexFetchRequest> | null;
     const sessionDate = typeof body?.sessionDate === 'string' ? body.sessionDate.trim() : '';
@@ -655,9 +890,9 @@ async function routeApiRequest(
   }
 
   if (method === 'POST' && pathname === '/api/heatmap/poll-snapshot') {
-    const apiKey = getYehangsheApiKey(request);
+    const apiKey = getYehangsheApiKey(request, hooks, 'heatmap');
     if (!apiKey) {
-      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+      return jsonResponse({ ok: false, error: '尚未配置 Heatmap API Key' }, 401);
     }
     const body = (await request.json().catch(() => null)) as Partial<HeatmapPollSnapshotRequest> | null;
     if (!body?.ticker) {
@@ -709,9 +944,9 @@ async function routeApiRequest(
   }
 
   if (method === 'POST' && pathname === '/api/heatmap/backfill/step') {
-    const apiKey = getYehangsheApiKey(request);
+    const apiKey = getYehangsheApiKey(request, hooks, 'heatmap');
     if (!apiKey) {
-      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+      return jsonResponse({ ok: false, error: '尚未配置 Heatmap API Key' }, 401);
     }
     const body = (await request.json().catch(() => null)) as Partial<HeatmapBackfillStepRequest> | null;
     const tickerRaw = typeof body?.ticker === 'string' ? body.ticker.trim().toUpperCase() : '';
@@ -749,9 +984,9 @@ async function routeApiRequest(
   }
 
   if (method === 'POST' && pathname === '/api/heatmap/backfill') {
-    const apiKey = getYehangsheApiKey(request);
+    const apiKey = getYehangsheApiKey(request, hooks, 'heatmap');
     if (!apiKey) {
-      return jsonResponse({ ok: false, error: 'Missing X-Yehangshe-Api-Key header' }, 401);
+      return jsonResponse({ ok: false, error: '尚未配置 Heatmap API Key' }, 401);
     }
     if (engine.isHeatmapBackfillRunning()) {
       return jsonResponse(
@@ -787,13 +1022,23 @@ async function routeApiRequest(
   }
 
   if (method === 'POST' && pathname === '/api/refresh' && isStockSymbol(url.searchParams.get('symbol'))) {
+    const code = url.searchParams.get('symbol') as StockSymbol;
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const yehangsheApiKey = getYehangsheApiKey(request, hooks, 'market');
     if (url.searchParams.get('auto') !== '1') {
       hooks.recordVisit?.(request, 'refresh_ticker');
     }
     try {
-      return jsonResponse(await engine.stocks.getSnapshot(url.searchParams.get('symbol') as StockSymbol, true));
+      return jsonResponse(
+        await engine.stocks.getSnapshot(code, true, {
+          provider,
+          yehangsheApiKey,
+          hasFutuAuth: engine.oauth.getState().authorized,
+        }),
+      );
     } catch (err) {
-      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
+      const status = err instanceof YehangsheApiError ? err.status : 502;
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, status);
     }
   }
 
@@ -806,9 +1051,9 @@ async function routeApiRequest(
       hooks.recordVisit?.(request, 'refresh_ticker');
     }
     if (provider === 'yehangshe') {
-      const apiKey = getYehangsheApiKey(request);
+      const apiKey = getYehangsheApiKey(request, hooks, 'market');
       if (!apiKey) {
-        return jsonResponse({ error: '请先输入夜航社 API Key' }, 401);
+        return jsonResponse({ error: '尚未配置夜航社 API Key' }, 401);
       }
       try {
         return jsonResponse(await engine.refreshYehangsheRecent(symbol, apiKey, { scope, includeSpy }));
@@ -950,34 +1195,29 @@ async function routeApiRequest(
 
   if (method === 'GET' && pathname === '/api/skewbot/spx/expirations') {
     const force = url.searchParams.get('refresh') === '1';
-    try {
-      const rest = await resolveSkewbotRest(request, engine);
-      const expirations = await getCachedSpxExpirations(rest, force);
-      return jsonResponse({
-        ok: true,
-        provider: 'futu',
-        quotaUsed: 0,
-        expirations,
-      });
-    } catch (err) {
-      if (err instanceof FutuApiError) {
-        const status = err.unauthorized ? 401 : err.rateLimited ? 429 : err.permissionDenied ? 403 : 502;
-        return jsonResponse(
-          { ok: false, provider: 'futu', quotaUsed: 0, expirations: [], error: err.message },
-          status,
-        );
+    const hasFutu = Boolean(await engine.oauth.getValidAccessToken());
+    if (hasFutu) {
+      try {
+        const rest = await resolveSkewbotRest(request, engine);
+        const expirations = await getCachedSpxExpirations(rest, force);
+        if (expirations.length > 0) {
+          return jsonResponse({
+            ok: true,
+            provider: 'futu',
+            quotaUsed: 0,
+            expirations,
+          });
+        }
+      } catch {
+        // Fall through to Yehangshe/calendar SPXW 0DTE expirations when Futu fails or lacks quote rights
       }
-      return jsonResponse(
-        {
-          ok: false,
-          provider: 'futu',
-          quotaUsed: 0,
-          expirations: [],
-          error: err instanceof Error ? err.message : String(err),
-        },
-        502,
-      );
     }
+    return jsonResponse({
+      ok: true,
+      provider: 'yehangshe',
+      quotaUsed: 0,
+      expirations: buildCalendarSpxwExpirations(),
+    });
   }
 
   if (method === 'GET' && pathname === '/api/skewbot/spx/snapshot') {
@@ -1164,12 +1404,33 @@ async function routeApiRequest(
         p.payloadJson.length > 2 &&
         p.payloadJson.length <= 16_384
       ) {
+        let eventTsMs = Math.floor(p.timeSec) * 1000;
+        let recvTsMs = Date.now();
+        try {
+          const parsedPayload = JSON.parse(p.payloadJson) as {
+            eventTimeMs?: number;
+            recvTimeMs?: number;
+            timeMs?: number;
+          };
+          if (typeof parsedPayload.eventTimeMs === 'number' && Number.isFinite(parsedPayload.eventTimeMs)) {
+            eventTsMs = parsedPayload.eventTimeMs;
+          } else if (typeof parsedPayload.timeMs === 'number' && Number.isFinite(parsedPayload.timeMs)) {
+            eventTsMs = parsedPayload.timeMs;
+          }
+          if (typeof parsedPayload.recvTimeMs === 'number' && Number.isFinite(parsedPayload.recvTimeMs)) {
+            recvTsMs = parsedPayload.recvTimeMs;
+          }
+        } catch {
+          // ignore
+        }
         clean.push({
           sessionDate: body.sessionDate,
           frontExpiry: body.frontExpiry,
           timeSec: Math.floor(p.timeSec),
           spot: p.spot,
           payloadJson: p.payloadJson,
+          eventTsMs,
+          recvTsMs,
         });
       }
     }

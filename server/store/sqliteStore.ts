@@ -17,7 +17,14 @@ import {
   DEFAULT_INSTRUMENTS,
   computeTradeDate,
 } from './types.ts';
-import type { Aligned1mSample, BarsRangeOptions, LatestBarMeta, MarketStore } from './types.ts';
+import type {
+  AccountCredentialsPatch,
+  Aligned1mSample,
+  BarsRangeOptions,
+  LatestBarMeta,
+  MarketStore,
+  StoredAccountRecord,
+} from './types.ts';
 
 export class SqliteMarketStore implements MarketStore {
   readonly backendName = 'node:sqlite';
@@ -62,6 +69,7 @@ export class SqliteMarketStore implements MarketStore {
         volume REAL NOT NULL DEFAULT 0,
         source TEXT NOT NULL DEFAULT 'futu',
         updated_at INTEGER NOT NULL,
+        recv_ts_ms INTEGER,
         PRIMARY KEY (symbol, ktype, time_sec)
       );
 
@@ -115,6 +123,8 @@ export class SqliteMarketStore implements MarketStore {
         put_iv REAL,
         source TEXT NOT NULL DEFAULT 'futu-1m',
         updated_at INTEGER NOT NULL,
+        event_ts_ms INTEGER,
+        recv_ts_ms INTEGER,
         PRIMARY KEY (ticker, time_sec)
       );
 
@@ -128,12 +138,34 @@ export class SqliteMarketStore implements MarketStore {
         spot REAL NOT NULL,
         payload_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
+        event_ts_ms INTEGER,
+        recv_ts_ms INTEGER,
         PRIMARY KEY (session_date, front_expiry, time_sec)
       );
 
       CREATE INDEX IF NOT EXISTS idx_skewbot_points_date
         ON skewbot_points(session_date, time_sec);
+
+      CREATE TABLE IF NOT EXISTS accounts (
+        username TEXT PRIMARY KEY,
+        password_hash TEXT NOT NULL,
+        yehangshe_key_enc TEXT,
+        yehangshe_heatmap_key_enc TEXT,
+        futu_oauth_enc TEXT,
+        settings_json TEXT,
+        updated_at INTEGER NOT NULL
+      );
     `);
+
+    this.ensureColumns('bars', [['recv_ts_ms', 'INTEGER']]);
+    this.ensureColumns('atm_straddle_1m', [
+      ['event_ts_ms', 'INTEGER'],
+      ['recv_ts_ms', 'INTEGER'],
+    ]);
+    this.ensureColumns('skewbot_points', [
+      ['event_ts_ms', 'INTEGER'],
+      ['recv_ts_ms', 'INTEGER'],
+    ]);
 
     const seedStmt = this.db.prepare(`
       INSERT OR IGNORE INTO instruments (symbol, name, asset_class, underlying, extended_time, tick_size, created_at)
@@ -157,6 +189,16 @@ export class SqliteMarketStore implements MarketStore {
       UPDATE instruments SET extended_time = 1 WHERE symbol IN ('US.SPY', 'US.QQQ');
       DELETE FROM bars WHERE source IN ('live-tick', 'es-synth', 'spy-synth', 'synthetic');
     `);
+  }
+
+  private ensureColumns(table: string, cols: ReadonlyArray<readonly [string, string]>): void {
+    const existing = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    const names = new Set(existing.map((c) => c.name));
+    for (const [col, colType] of cols) {
+      if (!names.has(col)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${colType};`);
+      }
+    }
   }
 
   async registerInstrument(inst: StorageInstrument): Promise<void> {
@@ -213,8 +255,8 @@ export class SqliteMarketStore implements MarketStore {
     const curRank = `CASE WHEN bars.source LIKE '%-partial' THEN 1 WHEN bars.source LIKE '%-ws-1m' THEN 2 ELSE 3 END`;
     const incRank = `CASE WHEN excluded.source LIKE '%-partial' THEN 1 WHEN excluded.source LIKE '%-ws-1m' THEN 2 ELSE 3 END`;
     const stmt = this.db.prepare(`
-      INSERT INTO bars (symbol, ktype, time_sec, trade_date, open, high, low, close, volume, source, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO bars (symbol, ktype, time_sec, trade_date, open, high, low, close, volume, source, updated_at, recv_ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(symbol, ktype, time_sec) DO UPDATE SET
         open = CASE
           WHEN (${incRank}) < (${curRank}) THEN bars.open
@@ -250,6 +292,10 @@ export class SqliteMarketStore implements MarketStore {
         updated_at = CASE
           WHEN (${incRank}) < (${curRank}) THEN bars.updated_at
           ELSE excluded.updated_at
+        END,
+        recv_ts_ms = CASE
+          WHEN (${incRank}) < (${curRank}) THEN bars.recv_ts_ms
+          ELSE COALESCE(excluded.recv_ts_ms, bars.recv_ts_ms)
         END
     `);
     const now = Date.now();
@@ -269,6 +315,7 @@ export class SqliteMarketStore implements MarketStore {
           b.volume ?? 0,
           source,
           now,
+          b.recvTsMs ?? now,
         );
       }
       this.db.exec('COMMIT');
@@ -756,15 +803,16 @@ export class SqliteMarketStore implements MarketStore {
     const now = Date.now();
     const stmt = this.db.prepare(`
       INSERT OR REPLACE INTO atm_straddle_1m
-        (ticker, time_sec, session_date, strike, spot, call_price, put_price, straddle, call_iv, put_iv, source, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (ticker, time_sec, session_date, strike, spot, call_price, put_price, straddle, call_iv, put_iv, source, updated_at, event_ts_ms, recv_ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     this.db.exec('BEGIN');
     try {
       for (const p of points) {
+        const timeSec = Math.floor(p.timeSec);
         stmt.run(
           p.ticker,
-          Math.floor(p.timeSec),
+          timeSec,
           p.sessionDate,
           p.strike,
           p.spot,
@@ -775,6 +823,8 @@ export class SqliteMarketStore implements MarketStore {
           p.putIv,
           p.source ?? 'futu-1m',
           now,
+          p.eventTsMs ?? timeSec * 1000,
+          p.recvTsMs ?? now,
         );
       }
       this.db.exec('COMMIT');
@@ -792,7 +842,7 @@ export class SqliteMarketStore implements MarketStore {
   ): Promise<AtmStraddlePoint[]> {
     const rows = this.db
       .prepare(
-        `SELECT ticker, time_sec, session_date, strike, spot, call_price, put_price, straddle, call_iv, put_iv, source
+        `SELECT ticker, time_sec, session_date, strike, spot, call_price, put_price, straddle, call_iv, put_iv, source, event_ts_ms, recv_ts_ms
          FROM atm_straddle_1m
          WHERE ticker = ? AND time_sec >= ? AND time_sec <= ?
          ORDER BY time_sec ASC`,
@@ -809,6 +859,8 @@ export class SqliteMarketStore implements MarketStore {
       call_iv: number | null;
       put_iv: number | null;
       source: string;
+      event_ts_ms: number | null;
+      recv_ts_ms: number | null;
     }>;
     return rows.map((r) => ({
       ticker: r.ticker,
@@ -822,6 +874,8 @@ export class SqliteMarketStore implements MarketStore {
       callIv: r.call_iv !== null ? Number(r.call_iv) : null,
       putIv: r.put_iv !== null ? Number(r.put_iv) : null,
       source: r.source,
+      eventTsMs: r.event_ts_ms !== null ? Number(r.event_ts_ms) : null,
+      recvTsMs: r.recv_ts_ms !== null ? Number(r.recv_ts_ms) : null,
     }));
   }
 
@@ -829,17 +883,29 @@ export class SqliteMarketStore implements MarketStore {
     if (points.length === 0) return 0;
     const now = Date.now();
     const stmt = this.db.prepare(`
-      INSERT INTO skewbot_points (session_date, front_expiry, time_sec, spot, payload_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO skewbot_points (session_date, front_expiry, time_sec, spot, payload_json, updated_at, event_ts_ms, recv_ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_date, front_expiry, time_sec) DO UPDATE SET
         spot = excluded.spot,
         payload_json = excluded.payload_json,
-        updated_at = excluded.updated_at
+        updated_at = excluded.updated_at,
+        event_ts_ms = excluded.event_ts_ms,
+        recv_ts_ms = COALESCE(excluded.recv_ts_ms, skewbot_points.recv_ts_ms)
     `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const p of points) {
-        stmt.run(p.sessionDate, p.frontExpiry, Math.floor(p.timeSec), p.spot, p.payloadJson, now);
+        const timeSec = Math.floor(p.timeSec);
+        stmt.run(
+          p.sessionDate,
+          p.frontExpiry,
+          timeSec,
+          p.spot,
+          p.payloadJson,
+          now,
+          p.eventTsMs ?? timeSec * 1000,
+          p.recvTsMs ?? now,
+        );
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -865,7 +931,7 @@ export class SqliteMarketStore implements MarketStore {
     if (!targetFront) return { frontExpiry: '', points: [] };
     const rows = this.db
       .prepare(
-        `SELECT session_date, front_expiry, time_sec, spot, payload_json
+        `SELECT session_date, front_expiry, time_sec, spot, payload_json, event_ts_ms, recv_ts_ms
          FROM skewbot_points
          WHERE session_date = ? AND front_expiry = ?
          ORDER BY time_sec ASC`,
@@ -876,6 +942,8 @@ export class SqliteMarketStore implements MarketStore {
       time_sec: number;
       spot: number;
       payload_json: string;
+      event_ts_ms: number | null;
+      recv_ts_ms: number | null;
     }>;
     return {
       frontExpiry: targetFront,
@@ -885,6 +953,8 @@ export class SqliteMarketStore implements MarketStore {
         timeSec: Number(r.time_sec),
         spot: Number(r.spot),
         payloadJson: r.payload_json,
+        eventTsMs: r.event_ts_ms !== null ? Number(r.event_ts_ms) : null,
+        recvTsMs: r.recv_ts_ms !== null ? Number(r.recv_ts_ms) : null,
       })),
     };
   }
@@ -910,5 +980,95 @@ export class SqliteMarketStore implements MarketStore {
       pointCount: Number(r.point_count),
       lastTimeSec: Number(r.last_time_sec),
     }));
+  }
+
+  async getAccount(username: string): Promise<StoredAccountRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT username, password_hash, yehangshe_key_enc, yehangshe_heatmap_key_enc, futu_oauth_enc, settings_json, updated_at
+         FROM accounts WHERE username = ? LIMIT 1`,
+      )
+      .get(username) as
+      | {
+          username: string;
+          password_hash: string;
+          yehangshe_key_enc: string | null;
+          yehangshe_heatmap_key_enc: string | null;
+          futu_oauth_enc: string | null;
+          settings_json: string | null;
+          updated_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      username: row.username,
+      passwordHash: row.password_hash,
+      yehangsheKeyEnc: row.yehangshe_key_enc,
+      yehangsheHeatmapKeyEnc: row.yehangshe_heatmap_key_enc,
+      futuOAuthEnc: row.futu_oauth_enc,
+      settingsJson: row.settings_json,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  async listAccountUsernames(): Promise<string[]> {
+    const rows = this.db
+      .prepare(`SELECT username FROM accounts ORDER BY username ASC`)
+      .all() as Array<{ username: string }>;
+    return rows.map((r) => r.username);
+  }
+
+  async upsertAccount(account: StoredAccountRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO accounts (username, password_hash, yehangshe_key_enc, yehangshe_heatmap_key_enc, futu_oauth_enc, settings_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(username) DO UPDATE SET
+           password_hash = excluded.password_hash,
+           yehangshe_key_enc = COALESCE(excluded.yehangshe_key_enc, accounts.yehangshe_key_enc),
+           yehangshe_heatmap_key_enc = COALESCE(excluded.yehangshe_heatmap_key_enc, accounts.yehangshe_heatmap_key_enc),
+           futu_oauth_enc = COALESCE(excluded.futu_oauth_enc, accounts.futu_oauth_enc),
+           settings_json = COALESCE(excluded.settings_json, accounts.settings_json),
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        account.username,
+        account.passwordHash,
+        account.yehangsheKeyEnc,
+        account.yehangsheHeatmapKeyEnc,
+        account.futuOAuthEnc,
+        account.settingsJson,
+        account.updatedAt || Date.now(),
+      );
+  }
+
+  async updateAccountCredentials(username: string, patch: AccountCredentialsPatch): Promise<void> {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    if ('yehangsheKeyEnc' in patch) {
+      sets.push('yehangshe_key_enc = ?');
+      params.push(patch.yehangsheKeyEnc ?? null);
+    }
+    if ('yehangsheHeatmapKeyEnc' in patch) {
+      sets.push('yehangshe_heatmap_key_enc = ?');
+      params.push(patch.yehangsheHeatmapKeyEnc ?? null);
+    }
+    if ('futuOAuthEnc' in patch) {
+      sets.push('futu_oauth_enc = ?');
+      params.push(patch.futuOAuthEnc ?? null);
+    }
+    if ('settingsJson' in patch) {
+      sets.push('settings_json = ?');
+      params.push(patch.settingsJson ?? null);
+    }
+    if ('passwordHash' in patch && patch.passwordHash) {
+      sets.push('password_hash = ?');
+      params.push(patch.passwordHash);
+    }
+    if (sets.length === 0) return;
+    sets.push('updated_at = ?');
+    params.push(Date.now());
+    params.push(username);
+    this.db.prepare(`UPDATE accounts SET ${sets.join(', ')} WHERE username = ?`).run(...params);
   }
 }

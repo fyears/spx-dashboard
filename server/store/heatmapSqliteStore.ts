@@ -26,6 +26,8 @@ interface RawBucketRow {
   codec: number;
   payload: string;
   source: string;
+  published_ts_ms: number | null;
+  recv_ts_ms: number | null;
 }
 
 /**
@@ -67,6 +69,8 @@ export class SqliteHeatmapStore implements HeatmapStore {
         payload TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'yehangshe-5m',
         updated_at INTEGER NOT NULL,
+        published_ts_ms INTEGER,
+        recv_ts_ms INTEGER,
         PRIMARY KEY (ticker, interval_sec, time_sec, expiration)
       );
 
@@ -89,12 +93,14 @@ export class SqliteHeatmapStore implements HeatmapStore {
         put_wall_strike_usd REAL,
         regime TEXT NOT NULL DEFAULT 'UNKNOWN',
         source TEXT NOT NULL DEFAULT 'yehangshe-1m',
+        recv_ts_ms INTEGER,
         close_snapshot_at TEXT,
         close_snapshot_time_et TEXT,
         close_total_gex_usd REAL,
         close_spot_usd REAL,
         close_regime TEXT,
         close_source TEXT,
+        close_recv_ts_ms INTEGER,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (ticker, session_date)
       );
@@ -102,23 +108,28 @@ export class SqliteHeatmapStore implements HeatmapStore {
       CREATE INDEX IF NOT EXISTS idx_opening_dealer_gex_lookup
         ON opening_dealer_gex(ticker, session_date);
     `);
-    this.ensureOpeningGexCloseColumns();
-  }
-
-  private ensureOpeningGexCloseColumns(): void {
-    const cols = this.db.prepare('PRAGMA table_info(opening_dealer_gex)').all() as Array<{ name: string }>;
-    const names = new Set(cols.map((c) => c.name));
-    const missing: Array<[string, string]> = [
+    this.ensureTableColumns('heatmap_buckets', [
+      ['published_ts_ms', 'INTEGER'],
+      ['recv_ts_ms', 'INTEGER'],
+    ]);
+    this.ensureTableColumns('opening_dealer_gex', [
+      ['recv_ts_ms', 'INTEGER'],
       ['close_snapshot_at', 'TEXT'],
       ['close_snapshot_time_et', 'TEXT'],
       ['close_total_gex_usd', 'REAL'],
       ['close_spot_usd', 'REAL'],
       ['close_regime', 'TEXT'],
       ['close_source', 'TEXT'],
-    ];
+      ['close_recv_ts_ms', 'INTEGER'],
+    ]);
+  }
+
+  private ensureTableColumns(table: string, missing: ReadonlyArray<readonly [string, string]>): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
     for (const [col, colType] of missing) {
       if (!names.has(col)) {
-        this.db.exec(`ALTER TABLE opening_dealer_gex ADD COLUMN ${col} ${colType};`);
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${colType};`);
       }
     }
   }
@@ -129,8 +140,9 @@ export class SqliteHeatmapStore implements HeatmapStore {
     const stmt = this.db.prepare(`
       INSERT INTO heatmap_buckets (
         ticker, interval_sec, time_sec, session_date, expiration, dte_td,
-        spot_usd, cell_count, codec, payload, source, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        spot_usd, cell_count, codec, payload, source, updated_at,
+        published_ts_ms, recv_ts_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(ticker, interval_sec, time_sec, expiration) DO UPDATE SET
         session_date = excluded.session_date,
         dte_td = excluded.dte_td,
@@ -139,7 +151,9 @@ export class SqliteHeatmapStore implements HeatmapStore {
         codec = excluded.codec,
         payload = excluded.payload,
         source = excluded.source,
-        updated_at = excluded.updated_at
+        updated_at = excluded.updated_at,
+        published_ts_ms = COALESCE(excluded.published_ts_ms, heatmap_buckets.published_ts_ms),
+        recv_ts_ms = COALESCE(heatmap_buckets.recv_ts_ms, excluded.recv_ts_ms)
     `);
 
     const chunkSize = 24;
@@ -171,6 +185,8 @@ export class SqliteHeatmapStore implements HeatmapStore {
             packed.payload,
             b.source,
             now,
+            b.publishedTsMs ?? null,
+            b.recvTsMs ?? now,
           );
         }
         this.db.exec('COMMIT');
@@ -213,7 +229,7 @@ export class SqliteHeatmapStore implements HeatmapStore {
     }
 
     const sql = `
-      SELECT ticker, interval_sec, time_sec, session_date, expiration, dte_td, spot_usd, codec, payload, source
+      SELECT ticker, interval_sec, time_sec, session_date, expiration, dte_td, spot_usd, codec, payload, source, published_ts_ms, recv_ts_ms
       FROM heatmap_buckets
       WHERE ${clauses.join(' AND ')}
       ORDER BY time_sec ASC, dte_td ASC, expiration ASC
@@ -229,6 +245,8 @@ export class SqliteHeatmapStore implements HeatmapStore {
         dteTd: r.dte_td,
         spotUsd: r.spot_usd,
         source: r.source,
+        publishedTsMs: r.published_ts_ms !== null ? Number(r.published_ts_ms) : null,
+        recvTsMs: r.recv_ts_ms !== null ? Number(r.recv_ts_ms) : null,
         cells: await decodeHeatmapPayload(r.codec, r.payload),
       })),
     );
@@ -316,8 +334,20 @@ export class SqliteHeatmapStore implements HeatmapStore {
     }
 
     for (const r of rows) {
-      const stat = byTicker.get(r.ticker);
-      if (!stat) continue;
+      let stat = byTicker.get(r.ticker);
+      if (!stat) {
+        stat = {
+          ticker: r.ticker,
+          bucket5mCount: 0,
+          bucket1mCount: 0,
+          dateCount5m: 0,
+          dateCount1m: 0,
+          minDate: null,
+          maxDate: null,
+          latestTimeSec: null,
+        };
+        byTicker.set(r.ticker, stat);
+      }
       if (r.interval_sec === 60) {
         stat.bucket1mCount = r.bucket_cnt;
         stat.dateCount1m = r.date_cnt;
@@ -347,10 +377,10 @@ export class SqliteHeatmapStore implements HeatmapStore {
       INSERT INTO opening_dealer_gex (
         ticker, session_date, snapshot_at, snapshot_time_et, total_gex_usd,
         spot_usd, gamma_flip_usd, king_strike_usd, call_wall_strike_usd,
-        put_wall_strike_usd, regime, source,
+        put_wall_strike_usd, regime, source, recv_ts_ms,
         close_snapshot_at, close_snapshot_time_et, close_total_gex_usd,
-        close_spot_usd, close_regime, close_source, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        close_spot_usd, close_regime, close_source, close_recv_ts_ms, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(ticker, session_date) DO UPDATE SET
         snapshot_at = COALESCE(excluded.snapshot_at, opening_dealer_gex.snapshot_at),
         snapshot_time_et = COALESCE(excluded.snapshot_time_et, opening_dealer_gex.snapshot_time_et),
@@ -368,12 +398,14 @@ export class SqliteHeatmapStore implements HeatmapStore {
           WHEN excluded.total_gex_usd IS NOT NULL THEN excluded.source
           ELSE opening_dealer_gex.source
         END,
+        recv_ts_ms = COALESCE(opening_dealer_gex.recv_ts_ms, excluded.recv_ts_ms),
         close_snapshot_at = COALESCE(excluded.close_snapshot_at, opening_dealer_gex.close_snapshot_at),
         close_snapshot_time_et = COALESCE(excluded.close_snapshot_time_et, opening_dealer_gex.close_snapshot_time_et),
         close_total_gex_usd = COALESCE(excluded.close_total_gex_usd, opening_dealer_gex.close_total_gex_usd),
         close_spot_usd = COALESCE(excluded.close_spot_usd, opening_dealer_gex.close_spot_usd),
         close_regime = COALESCE(excluded.close_regime, opening_dealer_gex.close_regime),
         close_source = COALESCE(excluded.close_source, opening_dealer_gex.close_source),
+        close_recv_ts_ms = COALESCE(opening_dealer_gex.close_recv_ts_ms, excluded.close_recv_ts_ms),
         updated_at = excluded.updated_at
     `);
     const now = Date.now();
@@ -393,12 +425,14 @@ export class SqliteHeatmapStore implements HeatmapStore {
           r.putWallStrikeUsd,
           r.regime,
           r.source,
+          r.recvTsMs ?? null,
           r.closeSnapshotAt,
           r.closeSnapshotTimeEt,
           r.closeTotalGexUsd,
           r.closeSpotUsd,
           r.closeRegime,
           r.closeSource,
+          r.closeRecvTsMs ?? null,
           now,
         );
       }
@@ -423,12 +457,14 @@ export class SqliteHeatmapStore implements HeatmapStore {
     put_wall_strike_usd: number | null;
     regime: string;
     source: string;
+    recv_ts_ms: number | null;
     close_snapshot_at: string | null;
     close_snapshot_time_et: string | null;
     close_total_gex_usd: number | null;
     close_spot_usd: number | null;
     close_regime: string | null;
     close_source: string | null;
+    close_recv_ts_ms: number | null;
   }): OpeningDealerGexRecord {
     const parseRegime = (val: string | null): GammaRegime =>
       val === 'POS_GAMMA' || val === 'NEG_GAMMA' ? val : 'UNKNOWN';
@@ -445,12 +481,14 @@ export class SqliteHeatmapStore implements HeatmapStore {
       putWallStrikeUsd: row.put_wall_strike_usd,
       regime: parseRegime(row.regime),
       source: row.source,
+      recvTsMs: row.recv_ts_ms !== null ? Number(row.recv_ts_ms) : null,
       closeSnapshotAt: row.close_snapshot_at,
       closeSnapshotTimeEt: row.close_snapshot_time_et,
       closeTotalGexUsd: row.close_total_gex_usd,
       closeSpotUsd: row.close_spot_usd,
       closeRegime: row.close_regime ? parseRegime(row.close_regime) : null,
       closeSource: row.close_source,
+      closeRecvTsMs: row.close_recv_ts_ms !== null ? Number(row.close_recv_ts_ms) : null,
     };
   }
 
@@ -462,9 +500,9 @@ export class SqliteHeatmapStore implements HeatmapStore {
       .prepare(
         `SELECT ticker, session_date, snapshot_at, snapshot_time_et, total_gex_usd,
                 spot_usd, gamma_flip_usd, king_strike_usd, call_wall_strike_usd,
-                put_wall_strike_usd, regime, source,
+                put_wall_strike_usd, regime, source, recv_ts_ms,
                 close_snapshot_at, close_snapshot_time_et, close_total_gex_usd,
-                close_spot_usd, close_regime, close_source
+                close_spot_usd, close_regime, close_source, close_recv_ts_ms
          FROM opening_dealer_gex
          WHERE ticker = ? AND session_date = ?
          LIMIT 1`,
@@ -483,12 +521,14 @@ export class SqliteHeatmapStore implements HeatmapStore {
           put_wall_strike_usd: number | null;
           regime: string;
           source: string;
+          recv_ts_ms: number | null;
           close_snapshot_at: string | null;
           close_snapshot_time_et: string | null;
           close_total_gex_usd: number | null;
           close_spot_usd: number | null;
           close_regime: string | null;
           close_source: string | null;
+          close_recv_ts_ms: number | null;
         }
       | undefined;
     return row ? this.mapOpeningGexRow(row) : null;
@@ -513,9 +553,9 @@ export class SqliteHeatmapStore implements HeatmapStore {
       .prepare(
         `SELECT ticker, session_date, snapshot_at, snapshot_time_et, total_gex_usd,
                 spot_usd, gamma_flip_usd, king_strike_usd, call_wall_strike_usd,
-                put_wall_strike_usd, regime, source,
+                put_wall_strike_usd, regime, source, recv_ts_ms,
                 close_snapshot_at, close_snapshot_time_et, close_total_gex_usd,
-                close_spot_usd, close_regime, close_source
+                close_spot_usd, close_regime, close_source, close_recv_ts_ms
          FROM opening_dealer_gex
          WHERE ${conds.join(' AND ')}
          ORDER BY session_date ASC`,
@@ -533,12 +573,14 @@ export class SqliteHeatmapStore implements HeatmapStore {
       put_wall_strike_usd: number | null;
       regime: string;
       source: string;
+      recv_ts_ms: number | null;
       close_snapshot_at: string | null;
       close_snapshot_time_et: string | null;
       close_total_gex_usd: number | null;
       close_spot_usd: number | null;
       close_regime: string | null;
       close_source: string | null;
+      close_recv_ts_ms: number | null;
     }>;
     return rows.map((r) => this.mapOpeningGexRow(r));
   }

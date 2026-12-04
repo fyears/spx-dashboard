@@ -27,3 +27,20 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 # binding = "VISITS_DB"
 # database_name = "spx-visits-db"
 # database_id = "REPLACE_WITH_YOUR_VISITS_D1_DATABASE_ID"
+
+# Optional permanent R2 bucket for bi-temporal market archive (`npx wrangler r2 bucket create spx-market-archive`):
+# [[r2_buckets]]
+# binding = "ARCHIVE_R2"
+# bucket_name = "spx-market-archive"
+
+# Durable Object collector (24x5 background collector + browser Hibernation WS hub):
+[[durable_objects.bindings]]
+name = "MARKET_COLLECTOR"
+class_name = "MarketCollectorDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MarketCollectorDO"]
+
+[triggers]
+crons = ["*/15 * * * *"]

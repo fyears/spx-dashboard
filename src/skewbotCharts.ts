@@ -1,5 +1,6 @@
 import {
   FDV_KEYS,
+  computeCausalFlexAlarmThreshold,
   detectCausalPeakSeries,
   type CurveErrorStat,
   type FdvKey,
@@ -60,11 +61,13 @@ export interface TermPin {
 export const FDV_COLORS: Record<FdvKey, string> = {
   P10: '#ef4444',
   P20: '#f87171',
+  P25: '#fb7185',
   P30: '#fb923c',
   P40: '#facc15',
   ATM: '#38bdf8',
   C40: '#a3e635',
   C30: '#22c55e',
+  C25: '#4ade80',
   C20: '#34d399',
   C10: '#10b981',
 };
@@ -315,12 +318,18 @@ function drawFloatingTooltip(
   p: SkewbotSeriesPoint,
   regime: string,
 ): void {
-  const boxW = 216;
-  const boxH = 74;
+  const boxW = 230;
+  const boxH = p.flow ? 88 : 74;
   const bx = hx + 12 + boxW > w - PAD.r ? Math.max(PAD.l + 4, hx - boxW - 12) : hx + 12;
   const by = PAD.t + Math.max(8, ph * 0.25);
   const f3 = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(3) : '--');
   const f2 = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(2) : '--');
+  const fUsd = (v: number) => {
+    const abs = Math.abs(v);
+    if (abs >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+    if (abs >= 1e3) return `${(v / 1e3).toFixed(0)}K`;
+    return `${v.toFixed(0)}`;
+  };
   ctx.save();
   ctx.fillStyle = 'rgba(11, 16, 27, 0.92)';
   ctx.strokeStyle = '#334155';
@@ -339,6 +348,10 @@ function drawFloatingTooltip(
   ctx.fillText(`Quote Flex ${f2(p.flex.fullDealer)} · Txn C/P ${f2(p.flex.callPaper)}/${f2(p.flex.putPaper)}`, bx + 7, by + 56);
   ctx.fillStyle = '#94a3b8';
   ctx.fillText(`Liq(压力) C ${f2(p.liquidity.otmCalls)} · P ${f2(p.liquidity.otmPuts)}`, bx + 7, by + 68);
+  if (p.flow) {
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText(`Taker Net C $${fUsd(p.flow.netCallUsd)} · P $${fUsd(p.flow.netPutUsd)} (${p.flow.tradeCount})`, bx + 7, by + 81);
+  }
   ctx.restore();
 }
 
@@ -425,11 +438,12 @@ function renderTimeChartCore(
   }
 
   if (opts.impulseBars) {
-    const baseY = toY(Math.max(minY, Math.min(maxY, 1.0)));
+    const baseY = toY(Math.max(minY, Math.min(maxY, opts.refLine ?? 0)));
     const bw = Math.max(1.8, Math.min(5, (pw / Math.max(1, scalePts.length)) * 0.65));
     pts.forEach((p, idx) => {
       const x = toX(p.timeMs), fut = idx > splitIdx;
-      const cVal = p.flex.callDealer ?? 1.0, pVal = p.flex.putDealer ?? 1.0;
+      const cVal = p.repricingImpulse?.call ?? p.flex.callDealer ?? 0;
+      const pVal = p.repricingImpulse?.put ?? p.flex.putDealer ?? 0;
       ctx.fillStyle = fut ? 'rgba(148, 163, 184, 0.11)' : 'rgba(34, 197, 94, 0.35)';
       ctx.fillRect(x - bw * 0.6, Math.min(baseY, toY(cVal)), bw * 0.6, Math.max(1, Math.abs(toY(cVal) - baseY)));
       ctx.fillStyle = fut ? 'rgba(148, 163, 184, 0.11)' : 'rgba(168, 85, 247, 0.38)';
@@ -649,10 +663,11 @@ export function renderFlexChart(
       s.push({ label: 'Txn P', color: '#ec4899', width: 1.2, getValue: (p) => p.flex.putPaper });
     }
   }
+  const alarmVal = ctrl.flexPeaks ? computeCausalFlexAlarmThreshold(pts) : undefined;
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(2),
-    refLine: 1.0,
-    alarmLine: ctrl.flexPeaks ? 1.25 : undefined,
+    refLine: 0,
+    alarmLine: alarmVal,
     impulseBars: ctrl.flexBars,
     showSpot: ctrl.flexSpot,
     showGex: ctrl.flexGex,
@@ -703,10 +718,10 @@ export function renderFdvChart(
     color: FDV_COLORS[k],
     width: k === 'ATM' ? 2.0 : 1.3,
     getValue: (p) => {
-      const v = p.fdvSmoothed[k];
+      const v = p.fdvSmoothed[k] ?? null;
       if (v === null) return null;
       if (!ctrl.fdvNorm) return v * 100;
-      const atm = p.fdvSmoothed.ATM;
+      const atm = p.fdvSmoothed.ATM ?? null;
       return atm && atm > 0 ? v / atm : null;
     },
   }));
@@ -945,7 +960,7 @@ export function renderTermChart(
   const vals: number[] = [];
   for (const n of nodes) {
     for (const k of keys) {
-      const v = n.deltas[k];
+      const v = n.deltas[k] ?? null;
       if (v !== null) vals.push(v * 100);
     }
   }
@@ -974,7 +989,7 @@ export function renderTermChart(
       ctx.beginPath();
       let open = false;
       nodes.forEach((n, i) => {
-        const v = n.deltas[b.key];
+        const v = n.deltas[b.key] ?? null;
         if (v === null) { open = false; return; }
         const x = toX(i);
         const y = toY(v * 100);
@@ -990,7 +1005,7 @@ export function renderTermChart(
   nodes.forEach((n, i) => {
     const x = toX(i);
     for (const k of keys) {
-      const v = n.deltas[k];
+      const v = n.deltas[k] ?? null;
       if (v === null) continue;
       const ivPct = v * 100;
       const y = toY(ivPct);

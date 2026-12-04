@@ -1,22 +1,44 @@
-import { handleApiRequest } from './apiCore.ts';
-import { isStockSymbol } from '../shared/types.ts';
+import { handleApiRequest, normalizeWatchlist, type AccountContext } from './apiCore.ts';
+import {
+  DEFAULT_HEATMAP_WATCHLIST,
+  DEFAULT_SPOT_WATCHLIST,
+  isStockSymbol,
+} from '../shared/types.ts';
+import { decryptSecret, encryptSecret } from './accountCrypto.ts';
+import { MarketCollectorDO } from './collectorDo.ts';
 import { MarketEngine, getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
+import type { R2BucketLike } from './r2Archive.ts';
 import { createD1BindingStore } from './store/d1Store.ts';
 import type { D1DatabaseLike } from './store/d1Store.ts';
 import { createD1BindingHeatmapStore } from './store/heatmapD1Store.ts';
+import type { MarketStore } from './store/types.ts';
 import { createD1BindingVisitStore } from './store/visitsD1Store.ts';
 import { handleSiteAuthGate } from './siteAuth.ts';
 import { handleVisitsStatsRequest, recordVisitNonBlocking } from './visitsApi.ts';
+
+export { MarketCollectorDO };
+
+interface DurableObjectStubLike {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+interface DurableObjectNamespaceLike {
+  idFromName(name: string): unknown;
+  get(id: unknown): DurableObjectStubLike;
+}
 
 export interface WorkerEnv {
   DB: D1DatabaseLike;
   HEATMAP_DB?: D1DatabaseLike;
   VISITS_DB?: D1DatabaseLike;
+  MARKET_COLLECTOR?: DurableObjectNamespaceLike;
+  ARCHIVE_R2?: R2BucketLike;
   ASSETS?: { fetch(req: Request): Promise<Response> };
   SITE_PASSWORD?: string;
+  ACCOUNT_SECRET?: string;
 }
 
 interface WorkerExecutionContext {
@@ -108,42 +130,170 @@ async function handleFutuWsProxy(request: Request): Promise<Response> {
  * (browser localStorage). Never reads from or writes to D1 `kv_store`, ensuring
  * unauthorized visitors can never use the site owner's Futu quota or permissions.
  */
-class RequestScopedTokenPersistence implements OAuthTokenPersistence {
-  private data: StoredOAuthData | null;
+const COLLECTOR_SINGLETON_NAME = 'global-collector-v1';
 
-  constructor(initial: StoredOAuthData | null) {
-    this.data = initial;
+function getCollectorStub(env: WorkerEnv): DurableObjectStubLike | null {
+  if (!env.MARKET_COLLECTOR) return null;
+  const id = env.MARKET_COLLECTOR.idFromName(COLLECTOR_SINGLETON_NAME);
+  return env.MARKET_COLLECTOR.get(id);
+}
+
+function getMasterSecret(env: WorkerEnv): string {
+  return env.ACCOUNT_SECRET?.trim() || env.SITE_PASSWORD?.trim() || '';
+}
+
+function notifyCollectorReload(env: WorkerEnv, waitUntil: (p: Promise<unknown>) => void): void {
+  const stub = getCollectorStub(env);
+  if (!stub) return;
+  waitUntil(
+    stub
+      .fetch('https://collector/internal/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'reload' }),
+      })
+      .catch(() => undefined),
+  );
+}
+
+class AccountBackedTokenPersistence implements OAuthTokenPersistence {
+  private readonly headerInitial: StoredOAuthData | null;
+  private readonly store: MarketStore;
+  private readonly username: string | null;
+  private readonly masterSecret: string;
+  private cached: StoredOAuthData | null = null;
+  private loaded = false;
+
+  constructor(opts: {
+    headerInitial: StoredOAuthData | null;
+    store: MarketStore;
+    username: string | null;
+    masterSecret: string;
+  }) {
+    this.headerInitial = opts.headerInitial;
+    this.store = opts.store;
+    this.username = opts.username;
+    this.masterSecret = opts.masterSecret;
   }
 
   async load(): Promise<StoredOAuthData | null> {
-    return this.data;
+    if (this.headerInitial) return this.headerInitial;
+    if (this.loaded) return this.cached;
+    this.loaded = true;
+    if (!this.username || !this.masterSecret) return null;
+    const acc = await this.store.getAccount(this.username);
+    if (!acc?.futuOAuthEnc) return null;
+    const plain = await decryptSecret(acc.futuOAuthEnc, this.masterSecret);
+    if (!plain) return null;
+    try {
+      const parsed = JSON.parse(plain) as Partial<StoredOAuthData>;
+      if (parsed && parsed.accessToken && parsed.refreshToken) {
+        this.cached = parsed as StoredOAuthData;
+        return this.cached;
+      }
+    } catch {
+      // ignore invalid stored payload
+    }
+    return null;
   }
 
   async save(data: StoredOAuthData): Promise<void> {
-    this.data = data;
+    this.cached = data;
+    this.loaded = true;
+    if (!this.username || !this.masterSecret) return;
+    const enc = await encryptSecret(JSON.stringify(data), this.masterSecret);
+    await this.store.updateAccountCredentials(this.username, { futuOAuthEnc: enc });
   }
 
   async clear(): Promise<void> {
-    this.data = null;
+    this.cached = null;
+    this.loaded = true;
+    if (!this.username) return;
+    await this.store.updateAccountCredentials(this.username, { futuOAuthEnc: null });
   }
+}
+
+async function resolveAccountContext(
+  store: MarketStore,
+  username: string | null,
+  masterSecret: string,
+): Promise<AccountContext | undefined> {
+  if (!username || !masterSecret) return undefined;
+  const rec = await store.getAccount(username);
+  if (!rec) return undefined;
+  const [yhsKey, hmKey, futuPlain] = await Promise.all([
+    decryptSecret(rec.yehangsheKeyEnc, masterSecret),
+    decryptSecret(rec.yehangsheHeatmapKeyEnc, masterSecret),
+    decryptSecret(rec.futuOAuthEnc, masterSecret),
+  ]);
+  let futuParsed: StoredOAuthData | null = null;
+  if (futuPlain) {
+    try {
+      const p = JSON.parse(futuPlain) as Partial<StoredOAuthData>;
+      if (p && p.accessToken && p.refreshToken) {
+        futuParsed = p as StoredOAuthData;
+      }
+    } catch {
+      futuParsed = null;
+    }
+  }
+  let settings = {
+    spotWatchlist: [...DEFAULT_SPOT_WATCHLIST],
+    heatmapWatchlist: [...DEFAULT_HEATMAP_WATCHLIST],
+  };
+  if (rec.settingsJson) {
+    try {
+      const parsed = JSON.parse(rec.settingsJson) as {
+        spotWatchlist?: unknown;
+        heatmapWatchlist?: unknown;
+      };
+      settings = {
+        spotWatchlist: normalizeWatchlist(parsed.spotWatchlist, DEFAULT_SPOT_WATCHLIST),
+        heatmapWatchlist: normalizeWatchlist(parsed.heatmapWatchlist, DEFAULT_HEATMAP_WATCHLIST),
+      };
+    } catch {
+      // keep defaults
+    }
+  }
+  return {
+    username: rec.username,
+    yehangsheApiKey: yhsKey?.trim() || null,
+    yehangsheHeatmapApiKey: hmKey?.trim() || null,
+    hasFutuOAuth: Boolean(futuParsed),
+    futuExpiresAtMs: futuParsed?.expiresAtMs ?? null,
+    futuScope: futuParsed?.scope ?? null,
+    settings,
+    updatedAt: rec.updatedAt,
+    masterSecret,
+  };
 }
 
 async function createWorkerEngine(
   env: WorkerEnv,
   request: Request,
+  username: string | null,
   opts?: { skipMarketHydrate?: boolean; skipHeatmapInit?: boolean },
-): Promise<MarketEngine> {
+): Promise<{ engine: MarketEngine; store: MarketStore; account?: AccountContext }> {
   const store = createD1BindingStore(env.DB, 'spx-dashboard-db');
   const heatmapStore = createD1BindingHeatmapStore(
     env.HEATMAP_DB ?? env.DB,
     env.HEATMAP_DB ? 'spx-heatmap-db' : 'spx-dashboard-db',
   );
+  const masterSecret = getMasterSecret(env);
   const headerToken = FutuOAuthManager.parseHeaderToken(request.headers.get('x-futu-oauth'));
-  const oauth = new FutuOAuthManager(new RequestScopedTokenPersistence(headerToken));
+  const oauth = new FutuOAuthManager(
+    new AccountBackedTokenPersistence({
+      headerInitial: headerToken,
+      store,
+      username,
+      masterSecret,
+    }),
+  );
   const rest = new FutuCloudRestClient(() => oauth.getValidAccessToken());
   const engine = new MarketEngine({ store, heatmapStore, oauth, rest });
   await engine.init(opts);
-  return engine;
+  const account = await resolveAccountContext(store, username, masterSecret);
+  return { engine, store, account };
 }
 
 const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -182,18 +332,24 @@ async function handleWorkerRequest(
 ): Promise<Response> {
   const url = new URL(request.url);
   const visitStore = env.VISITS_DB ? createD1BindingVisitStore(env.VISITS_DB, 'spx-visits-db') : null;
+  const authStore = createD1BindingStore(env.DB, 'spx-dashboard-db');
+  await authStore.init();
+  const masterSecret = getMasterSecret(env);
   const waitUntil = (p: Promise<unknown>) => ctx.waitUntil(p);
 
-  const authRes = await handleSiteAuthGate(request, {
+  const authGate = await handleSiteAuthGate(request, {
+    sessionSecret: masterSecret,
+    accountStore: authStore,
     password: env.SITE_PASSWORD,
     failClosedIfUnset: true,
     rateLimitStore: visitStore,
     recordVisit: (req, action) => recordVisitNonBlocking(visitStore, req, action, waitUntil),
   });
-  if (authRes) {
-    authRes.headers.set('X-Dashboard-Runtime', 'worker');
-    return authRes;
+  if (authGate.response) {
+    authGate.response.headers.set('X-Dashboard-Runtime', 'worker');
+    return authGate.response;
   }
+  const authUsername = authGate.username;
 
   // Standalone visits analytics API (uses dedicated VISITS_DB only; never touches market/heatmap DBs)
   if (request.method === 'GET' && url.pathname === '/api/visits/stats') {
@@ -220,11 +376,107 @@ async function handleWorkerRequest(
     return new Response('Skewbot page assets unavailable.', { status: 404 });
   }
 
-  // Lightweight SSE compatibility on CF Workers: pushes fresh snapshot from D1 + caller's own header token
+  // Collector DO live WebSocket hub + control/status/skewbot endpoints
+  if (url.pathname === '/api/ws/live') {
+    const stub = getCollectorStub(env);
+    if (!stub) {
+      return Response.json({ ok: false, error: 'MARKET_COLLECTOR binding unavailable' }, { status: 503 });
+    }
+    const doUrl = new URL(`https://collector/ws${url.search}`);
+    return stub.fetch(new Request(doUrl, request));
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/collector/status') {
+    const stub = getCollectorStub(env);
+    if (!stub) {
+      return Response.json({ ok: false, error: 'MARKET_COLLECTOR binding unavailable' }, { status: 503 });
+    }
+    const res = await stub.fetch('https://collector/internal/status');
+    const out = new Response(res.body, res);
+    out.headers.set('X-Dashboard-Runtime', 'worker');
+    return out;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/collector/control') {
+    const stub = getCollectorStub(env);
+    if (!stub) {
+      return Response.json({ ok: false, error: 'MARKET_COLLECTOR binding unavailable' }, { status: 503 });
+    }
+    const res = await stub.fetch('https://collector/internal/control', {
+      method: 'POST',
+      headers: request.headers,
+      body: request.body,
+    });
+    const out = new Response(res.body, res);
+    out.headers.set('X-Dashboard-Runtime', 'worker');
+    return out;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/skewbot/spx/live') {
+    const stub = getCollectorStub(env);
+    if (!stub) {
+      return Response.json({ ok: true, frame: null });
+    }
+    const res = await stub.fetch('https://collector/internal/skewbot-live');
+    const out = new Response(res.body, res);
+    out.headers.set('X-Dashboard-Runtime', 'worker');
+    return out;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/archive/list') {
+    if (!env.ARCHIVE_R2) {
+      return Response.json({ ok: false, prefix: '', truncated: false, cursor: null, objects: [], error: 'ARCHIVE_R2 unavailable' }, { status: 503 });
+    }
+    const prefix = (url.searchParams.get('prefix') || '').replace(/^\/+/, '');
+    const limitRaw = Number(url.searchParams.get('limit') || 50);
+    const limit = Math.max(1, Math.min(200, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 50));
+    const cursor = url.searchParams.get('cursor') || undefined;
+    const listed = await env.ARCHIVE_R2.list({ prefix: prefix || undefined, limit, cursor });
+    return Response.json({
+      ok: true,
+      prefix,
+      truncated: listed.truncated,
+      cursor: listed.cursor ?? null,
+      objects: listed.objects.map((o) => ({
+        key: o.key,
+        size: o.size,
+        uploadedAt: o.uploaded instanceof Date ? o.uploaded.toISOString() : null,
+        customMetadata: o.customMetadata,
+      })),
+    });
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/archive/download') {
+    if (!env.ARCHIVE_R2) {
+      return Response.json({ ok: false, error: 'ARCHIVE_R2 unavailable' }, { status: 503 });
+    }
+    const key = (url.searchParams.get('key') || '').trim();
+    if (!key || key.startsWith('/') || key.includes('..')) {
+      return Response.json({ ok: false, error: 'Invalid archive key' }, { status: 400 });
+    }
+    const obj = await env.ARCHIVE_R2.get(key);
+    if (!obj) {
+      return Response.json({ ok: false, error: 'Archive object not found' }, { status: 404 });
+    }
+    const buf = await obj.arrayBuffer();
+    const filename = key.split('/').pop() || 'archive.ndjson.gz';
+    return new Response(buf, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/gzip',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'private, no-store',
+        'X-Archive-Meta': JSON.stringify(obj.customMetadata ?? {}),
+        'X-Dashboard-Runtime': 'worker',
+      },
+    });
+  }
+
+  // Lightweight SSE compatibility on CF Workers: pushes fresh snapshot from D1 + account/header token
   if (request.method === 'GET' && url.pathname === '/api/stream') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const family = getFamilySpec(symbol).family;
-    const engine = await createWorkerEngine(env, request);
+    const { engine } = await createWorkerEngine(env, request, authUsername);
     await engine.syncMarketStates();
     await engine.runBackgroundSync(false, { family, skipFreshDaily: true });
     const snap = engine.getSnapshot(symbol);
@@ -255,10 +507,15 @@ async function handleWorkerRequest(
       isStockSymbol(url.searchParams.get('symbol')) &&
       ['/api/snapshot', '/api/history', '/api/daily', '/api/refresh'].includes(url.pathname);
     const skipMarketHydrate =
-      isLease || isStraddle || isSkewbot || isStockReq || url.pathname.startsWith('/api/heatmap/');
-    const engine = await createWorkerEngine(env, request, {
+      isLease ||
+      isStraddle ||
+      isSkewbot ||
+      isStockReq ||
+      url.pathname.startsWith('/api/heatmap/') ||
+      url.pathname.startsWith('/api/account/');
+    const { engine, account } = await createWorkerEngine(env, request, authUsername, {
       skipMarketHydrate,
-      skipHeatmapInit: isLease || isStraddle || isSkewbot || isStockReq,
+      skipHeatmapInit: isLease || isStraddle || isSkewbot || isStockReq || url.pathname.startsWith('/api/account/'),
     });
     if (url.pathname === '/api/snapshot' && !isStockReq && url.searchParams.get('provider') !== 'yehangshe') {
       const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
@@ -270,6 +527,10 @@ async function handleWorkerRequest(
       }
     }
     const apiRes = await handleApiRequest(request, engine, {
+      account,
+      onOAuthAuthorized: () => notifyCollectorReload(env, waitUntil),
+      onOAuthLogout: () => notifyCollectorReload(env, waitUntil),
+      onAccountCredentialsChanged: () => notifyCollectorReload(env, waitUntil),
       waitUntil,
       recordVisit: (req, action) => recordVisitNonBlocking(visitStore, req, action, waitUntil),
     });
@@ -329,5 +590,15 @@ export default {
 
     const res = await handleWorkerRequest(request, env, ctx);
     return withHttpsSecurityHeaders(res, isHttps);
+  },
+
+  async scheduled(_event: unknown, env: WorkerEnv, ctx: WorkerExecutionContext): Promise<void> {
+    const stub = getCollectorStub(env);
+    if (!stub) return;
+    ctx.waitUntil(
+      stub
+        .fetch('https://collector/internal/watchdog', { method: 'POST' })
+        .catch(() => undefined),
+    );
   },
 };
