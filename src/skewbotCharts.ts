@@ -1,10 +1,13 @@
 import {
   FDV_KEYS,
+  detectCausalPeakSeries,
   type CurveErrorStat,
   type FdvKey,
   type SkewbotComputedFrame,
   type SkewbotSeriesPoint,
 } from '../shared/skewbotMath.ts';
+
+const GAP_BREAK_MS = 5 * 60 * 1000;
 
 export interface ChartHoverState {
   normX: number;
@@ -245,6 +248,7 @@ function drawSpotRightAxis(
   ph: number,
   showSpot: boolean,
   spotRange?: AxisRange | null,
+  splitIdx?: number,
 ): AxisRange | null {
   if (!showSpot || pts.length === 0) return null;
   const spots = pts.map((p) => p.spot).filter((v) => v > 0);
@@ -257,21 +261,31 @@ function drawSpotRightAxis(
   }
   const spanS = Math.max(0.1, maxS - minS);
   const toY = (s: number) => PAD.t + ph - ((s - minS) / spanS) * ph;
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(PAD.l, PAD.t, pw, ph);
-  ctx.clip();
-  ctx.strokeStyle = 'rgba(248, 250, 252, 0.72)';
-  ctx.lineWidth = 1.25;
-  ctx.beginPath();
-  pts.forEach((p, i) => {
-    const x = toX(p.timeMs);
-    const y = toY(p.spot);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-  ctx.restore();
+  const endPast = splitIdx !== undefined && splitIdx >= 0 && splitIdx < pts.length ? splitIdx : pts.length - 1;
+  const strokeSpotSeg = (from: number, to: number, color: string, dashed: boolean) => {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PAD.l, PAD.t, pw, ph);
+    ctx.clip();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = dashed ? 1.0 : 1.25;
+    if (dashed) ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    let prevMs: number | null = null;
+    for (let i = from; i <= to; i++) {
+      const p = pts[i]!;
+      const x = toX(p.timeMs), y = toY(p.spot);
+      if (prevMs === null || p.timeMs - prevMs > GAP_BREAK_MS) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+      prevMs = p.timeMs;
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+  strokeSpotSeg(0, endPast, 'rgba(248, 250, 252, 0.78)', false);
+  if (endPast < pts.length - 1) {
+    strokeSpotSeg(endPast, pts.length - 1, 'rgba(148, 163, 184, 0.25)', true);
+  }
   ctx.save();
   ctx.fillStyle = '#60a5fa';
   ctx.font = '10px ui-monospace, monospace';
@@ -386,30 +400,32 @@ function renderTimeChartCore(
   ctx.rect(PAD.l, PAD.t, pw, ph);
   ctx.clip();
 
+  const isReplay = opts.scrubberIdx !== undefined && opts.scrubberIdx >= 0 && opts.scrubberIdx < n - 1;
+  const splitIdx = isReplay ? opts.scrubberIdx! : n - 1;
+
   if (opts.showGex) {
     const gexMax = Math.max(1, ...scalePts.map((p) => Math.abs(p.netGexUsd)));
     const midY = PAD.t + ph * 0.5;
-    const bw = Math.max(2, pw / Math.max(1, scalePts.length));
-    for (const p of pts) {
+    const bw = Math.max(2, Math.min(8, pw / Math.max(1, scalePts.length)));
+    pts.forEach((p, idx) => {
       const g = p.netGexUsd;
       const barH = (Math.abs(g) / gexMax) * (ph * 0.36);
-      ctx.fillStyle = g >= 0 ? 'rgba(34, 197, 94, 0.2)' : 'rgba(168, 85, 247, 0.24)';
+      ctx.fillStyle = idx > splitIdx ? 'rgba(148, 163, 184, 0.08)' : g >= 0 ? 'rgba(34, 197, 94, 0.2)' : 'rgba(168, 85, 247, 0.24)';
       ctx.fillRect(toX(p.timeMs) - bw * 0.5, g >= 0 ? midY - barH : midY, bw, barH);
-    }
+    });
   }
 
   if (opts.impulseBars) {
     const baseY = toY(Math.max(minY, Math.min(maxY, 1.0)));
     const bw = Math.max(1.8, Math.min(5, (pw / Math.max(1, scalePts.length)) * 0.65));
-    for (const p of pts) {
-      const x = toX(p.timeMs);
-      const cVal = p.flex.callDealer ?? 1.0;
-      const pVal = p.flex.putDealer ?? 1.0;
-      ctx.fillStyle = 'rgba(34, 197, 94, 0.35)';
+    pts.forEach((p, idx) => {
+      const x = toX(p.timeMs), fut = idx > splitIdx;
+      const cVal = p.flex.callDealer ?? 1.0, pVal = p.flex.putDealer ?? 1.0;
+      ctx.fillStyle = fut ? 'rgba(148, 163, 184, 0.11)' : 'rgba(34, 197, 94, 0.35)';
       ctx.fillRect(x - bw * 0.6, Math.min(baseY, toY(cVal)), bw * 0.6, Math.max(1, Math.abs(toY(cVal) - baseY)));
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.38)';
+      ctx.fillStyle = fut ? 'rgba(148, 163, 184, 0.11)' : 'rgba(168, 85, 247, 0.38)';
       ctx.fillRect(x, Math.min(baseY, toY(pVal)), bw * 0.6, Math.max(1, Math.abs(toY(pVal) - baseY)));
-    }
+    });
   }
 
   if (opts.alarmLine !== undefined && opts.alarmLine >= minY && opts.alarmLine <= maxY) {
@@ -428,30 +444,36 @@ function renderTimeChartCore(
     ctx.restore();
   }
 
-  for (const s of series) {
+  const strokeSeriesSeg = (s: SeriesDef, from: number, to: number, color: string, lw: number, dash?: number[]) => {
     ctx.save();
-    ctx.strokeStyle = s.color;
-    ctx.lineWidth = s.width ?? 1.5;
-    if (s.dashed) ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    if (dash) ctx.setLineDash(dash);
     ctx.beginPath();
-    let open = false;
-    pts.forEach((p) => {
+    let prevMs: number | null = null;
+    for (let i = from; i <= to; i++) {
+      const p = pts[i]!;
       const v = s.getValue(p);
-      if (v === null || !Number.isFinite(v)) { open = false; return; }
-      const x = toX(p.timeMs);
-      const y = toY(v);
-      if (!open) { ctx.moveTo(x, y); open = true; }
-      else { ctx.lineTo(x, y); }
-    });
+      if (v === null || !Number.isFinite(v)) { prevMs = null; continue; }
+      const x = toX(p.timeMs), y = toY(v);
+      if (prevMs === null || p.timeMs - prevMs > GAP_BREAK_MS) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+      prevMs = p.timeMs;
+    }
     ctx.stroke();
     ctx.restore();
+  };
+
+  for (const s of series) {
+    strokeSeriesSeg(s, 0, splitIdx, s.color, s.width ?? 1.5, s.dashed ? [4, 3] : undefined);
+    if (isReplay) strokeSeriesSeg(s, splitIdx, n - 1, 'rgba(148, 163, 184, 0.25)', 1.1, [3, 3]);
   }
 
   if (opts.peakKind) {
-    for (const p of pts) {
-      const hit = opts.peakKind === 'flex' ? p.flexPeak : p.shearPeak;
-      if (!hit) continue;
-      const x = toX(p.timeMs);
+    const peaks = detectCausalPeakSeries(pts, opts.peakKind);
+    for (let i = 0; i <= splitIdx; i++) {
+      if (!peaks[i]) continue;
+      const x = toX(pts[i]!.timeMs);
       ctx.save();
       ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
       ctx.setLineDash([3, 3]);
@@ -471,10 +493,10 @@ function renderTimeChartCore(
   ctx.restore(); // end plot clip
 
   if (series.length <= 4) {
-    const lastPt = scalePts[scalePts.length - 1];
-    if (lastPt) {
+    const activePt = pts[splitIdx];
+    if (activePt) {
       for (const s of series) {
-        const lv = s.getValue(lastPt);
+        const lv = s.getValue(activePt);
         if (lv !== null && Number.isFinite(lv)) {
           drawRightTag(ctx, PAD.l + pw, toY(lv), opts.fmtY(lv), s.color, s.color);
         }
@@ -482,15 +504,7 @@ function renderTimeChartCore(
     }
   }
 
-  const spotBounds = drawSpotRightAxis(
-    ctx,
-    pts,
-    toX,
-    pw,
-    ph,
-    opts.showSpot,
-    opts.zoom?.spotRange,
-  );
+  const spotBounds = drawSpotRightAxis(ctx, pts, toX, pw, ph, opts.showSpot, opts.zoom?.spotRange, splitIdx);
   ctx.fillStyle = '#64748b';
   ctx.font = '10px ui-monospace, monospace';
   ctx.textAlign = 'center';
@@ -499,19 +513,22 @@ function renderTimeChartCore(
     ctx.fillText(formatEtHm(tMs), toX(tMs), h - 6);
   }
 
-  const scrubPt =
-    opts.scrubberIdx !== undefined && opts.scrubberIdx >= 0 && opts.scrubberIdx < n
-      ? pts[opts.scrubberIdx]!
-      : null;
-  if (scrubPt && scrubPt.timeMs >= xMin && scrubPt.timeMs <= xMax) {
+  const scrubPt = pts[splitIdx];
+  if (isReplay && scrubPt && scrubPt.timeMs >= xMin && scrubPt.timeMs <= xMax) {
     const sx = toX(scrubPt.timeMs);
     ctx.save();
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.65)';
-    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)';
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.moveTo(sx, PAD.t);
     ctx.lineTo(sx, PAD.t + ph);
     ctx.stroke();
+    ctx.fillStyle = '#0891b2';
+    ctx.fillRect(Math.min(PAD.l + pw - 38, Math.max(PAD.l, sx - 18)), PAD.t, 36, 12);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 9px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(formatEtHm(scrubPt.timeMs), Math.min(PAD.l + pw - 19, Math.max(PAD.l + 18, sx)), PAD.t + 9);
     ctx.restore();
   }
 

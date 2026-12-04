@@ -95,7 +95,7 @@
               <div class="sb-card-head">
                 <div class="sb-card-title"><strong>SPX · 固定 Delta 波动率 (FDV · 30s)</strong><span id="sub-fdv">--</span></div>
                 <div class="sb-card-ctrls">
-                  <button type="button" class="sb-tog" data-ctrl="fdv-norm">ATM norm</button>
+                  <button type="button" class="sb-tog active" data-ctrl="fdv-norm">ATM norm</button>
                   <button type="button" class="sb-tog active" data-ctrl="fdv-wings">wings</button>
                   <button type="button" class="sb-tog active" data-ctrl="fdv-spot">spot</button>
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
@@ -113,7 +113,7 @@
                   <button type="button" class="sb-seg active" data-mode="flex:both">Both</button>
                   <button type="button" class="sb-seg" data-mode="flex:quote">Quote</button>
                   <button type="button" class="sb-seg" data-mode="flex:txn">Txn</button>
-                  <button type="button" class="sb-tog active" data-ctrl="flex-peaks" title="因果重定价峰值：x_t > μ + max(1.5σ, 0.08|μ|) 且 x_t > 1.02·x_{t-1}（近8点窗口）">alarm</button>
+                  <button type="button" class="sb-tog active" data-ctrl="flex-peaks" title="因果重定价峰值：近30点中位数 + 2.6×MAD 且较前值跳升≥4%（至少10点、2分钟冷却）">alarm</button>
                   <button type="button" class="sb-tog" data-ctrl="flex-gex">GEX</button>
                   <button type="button" class="sb-tog active" data-ctrl="flex-spot">spot</button>
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
@@ -130,7 +130,7 @@
                   <button type="button" class="sb-seg active" data-mode="shear:both">Both</button>
                   <button type="button" class="sb-seg" data-mode="shear:quote">Quote</button>
                   <button type="button" class="sb-seg" data-mode="shear:txn">Txn</button>
-                  <button type="button" class="sb-tog active" data-ctrl="shear-peaks" title="因果重定价峰值：x_t > μ + max(1.5σ, 0.08|μ|) 且 x_t > 1.02·x_{t-1}（近8点窗口）">peaks</button>
+                  <button type="button" class="sb-tog active" data-ctrl="shear-peaks" title="因果重定价峰值：≥max(4.0, 1.35×中位) 且 > 中位+2.8×MAD 且跳升≥12%（2分钟冷却）">peaks</button>
                   <button type="button" class="sb-tog" data-ctrl="shear-gex">GEX</button>
                   <button type="button" class="sb-tog active" data-ctrl="shear-spot">spot</button>
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
@@ -206,8 +206,8 @@
           <div class="sb-side-card">
             <div class="sb-side-head"><strong>⚡ 重定价触发规则</strong><span>Causal Peak</span></div>
             <div class="sb-rule-box">
-              <div>• 样本：仅使用当前时刻前最近 <strong>8</strong> 个点（无未来函数）。</div>
-              <div>• 判定：<code>xₜ &gt; μ + max(1.5σ, 0.08|μ|)</code> 且 <code>xₜ &gt; 1.02·xₜ₋₁</code>（<code>fullFlex</code> / <code>fullShear</code>）。</div>
+              <div>• 样本：仅使用当前点前最近 <strong>30</strong> 点（至少 10 点，无未来函数，同指标 2 分钟冷却）。</div>
+              <div>• 判定：<code>Flex ≥ 1.18</code> 且 <code>&gt; Med+2.6·MAD</code>（跃升≥4%）；<code>Shear ≥ max(4, 1.35·Med)</code> 且 <code>&gt; Med+2.8·MAD</code>（跃升≥12%）。</div>
               <div>• 交互：主图<strong>左键框选</strong>放大；<strong>滚轮</strong>缩时间（时序5图联动）；<strong>左/右轴区</strong>滚轮或上下拖拽缩放对应 Y 轴；<strong>右键拖拽</strong>平移；<strong>双击</strong>重置。</div>
               <div>• 触屏：支持<strong>双指捏合</strong>缩放 X/Y 轴、单指<strong>横滑平移</strong>、<strong>轴区拖拽</strong>缩放、<strong>双击</strong>重置。</div>
             </div>

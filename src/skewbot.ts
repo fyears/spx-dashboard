@@ -2,6 +2,7 @@ import { installApiAuthFetchInterceptor } from './apiAuth.ts';
 import {
   computeSkewbotFrame,
   createEmptySessionState,
+  reconstructReplayFrame,
   type SkewbotComputedFrame,
   type SkewbotSeriesPoint,
   type SkewbotSessionState,
@@ -36,7 +37,7 @@ import {
 
 installApiAuthFetchInterceptor();
 
-const STORAGE_PREFIX = 'spx-skewbot.session.v1.';
+const STORAGE_PREFIX = 'spx-skewbot.session.v2.';
 const etDateFmt = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'America/New_York',
   year: 'numeric',
@@ -101,7 +102,7 @@ const ctrl: ChartCtrlFlags = {
   shearPeaks: true,
   shearGex: false,
   shearSpot: true,
-  fdvNorm: false,
+  fdvNorm: true,
   fdvWings: true,
   fdvSpot: true,
   liqOtm: true,
@@ -328,7 +329,11 @@ function getFilteredSeries(): SkewbotSeriesPoint[] {
   return rth.filter((p) => p.timeMs >= cutoff);
 }
 
-function updateDiagnostics(pts: SkewbotSeriesPoint[], activeIdx: number): void {
+function updateDiagnostics(
+  pts: SkewbotSeriesPoint[],
+  activeIdx: number,
+  frameView: SkewbotComputedFrame | null = latestFrame,
+): void {
   const p = pts[activeIdx];
   const f3 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(3) : '--');
   const f2 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(2) : '--');
@@ -348,9 +353,9 @@ function updateDiagnostics(pts: SkewbotSeriesPoint[], activeIdx: number): void {
   gexEl.textContent = formatGex(p.netGexUsd);
   gexEl.style.color = p.netGexUsd >= 0 ? '#22c55e' : '#a855f7';
 
-  const regime = latestFrame?.surfaceRegime ?? 'Recorded Session';
+  const regime = frameView?.surfaceRegime ?? 'Recorded Session';
   $<HTMLElement>('kpi-regime-pill').textContent = `REGIME: ${regime.toUpperCase()}`;
-  $<HTMLElement>('kpi-term-pill').textContent = `Term: ${latestFrame?.termState ?? '--'}`;
+  $<HTMLElement>('kpi-term-pill').textContent = `Term: ${frameView?.termState ?? '--'}`;
   $<HTMLElement>('kpi-liq-pill').textContent = `Liq(压力): C ${f2(p.liquidity.otmCalls)} · P ${f2(p.liquidity.otmPuts)}`;
   $<HTMLElement>('sb-mode-note').textContent = reviewDate
     ? `历史回放 (${reviewDate}) · 当前帧 ${tStr} ET`
@@ -378,14 +383,14 @@ function updateDiagnostics(pts: SkewbotSeriesPoint[], activeIdx: number): void {
   $<HTMLElement>('side-liq').textContent = `${f2(p.liquidity.otmCalls)} / ${f2(p.liquidity.otmPuts)}`;
   $<HTMLElement>('side-gex').textContent = formatGex(p.netGexUsd);
 
-  if (latestFrame) {
-    $<HTMLElement>('side-term-state').textContent = latestFrame.termState;
-    $<HTMLElement>('side-term-table').innerHTML = latestFrame.termNodes
+  if (frameView) {
+    $<HTMLElement>('side-term-state').textContent = frameView.termState;
+    $<HTMLElement>('side-term-table').innerHTML = frameView.termNodes
       .map((n) => `<div class="sb-term-row"><span>${n.expiry.slice(5)} (${n.dteDays}d)</span><strong>${n.deltas.ATM !== null ? (n.deltas.ATM * 100).toFixed(2) + '%' : '--'}</strong></div>`)
       .join('');
-    if (latestFrame.prevClose > 0) {
-      const diff = p.spot - latestFrame.prevClose;
-      const pct = (diff / latestFrame.prevClose) * 100;
+    if (frameView.prevClose > 0) {
+      const diff = p.spot - frameView.prevClose;
+      const pct = (diff / frameView.prevClose) * 100;
       const chgEl = $<HTMLElement>('kpi-chg');
       chgEl.textContent = `${diff >= 0 ? '+' : ''}${diff.toFixed(2)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
       chgEl.style.color = diff >= 0 ? '#22c55e' : '#ef4444';
@@ -398,7 +403,13 @@ function renderAll(): void {
   if (scrubberFollowLive || scrubberCursor < 0 || scrubberCursor >= pts.length) {
     scrubberCursor = Math.max(0, pts.length - 1);
   }
-  const regime = latestFrame?.surfaceRegime ?? 'NEUTRAL';
+  const isReplay = pts.length > 0 && (!scrubberFollowLive || reviewDate !== null || scrubberCursor < pts.length - 1);
+  const liveFrontEmpty = !latestFrame || (latestFrame.curvesByExpiry[latestFrame.frontExpiry] ?? []).every((c) => c.dealerIv === null && c.paperIv === null);
+  const useReplayFrame = isReplay || (!isRthEt(Date.now()) && liveFrontEmpty && pts.length > 0);
+  const replay = useReplayFrame ? reconstructReplayFrame(pts, scrubberCursor, latestFrame, session.frontExpiry) : null;
+  const activeFrame = replay ? replay.frame : latestFrame;
+  const errStats = isReplay || reviewDate !== null || offHoursDisplayDate !== null ? {} : session.errorStats;
+  const regime = activeFrame?.surfaceRegime ?? 'NEUTRAL';
   const opts = (view: string) => ({
     regime,
     scrubberIdx: scrubberCursor,
@@ -413,21 +424,23 @@ function renderAll(): void {
   boundsMap.shear = renderShearChart(canvases.shear, pts, ctrl, opts('shear'));
   boundsMap.fdv = renderFdvChart(canvases.fdv, pts, ctrl, opts('fdv'));
   boundsMap.liquidity = renderLiquidityChart(canvases.liquidity, pts, ctrl, opts('liquidity'));
+
   const curveRes = renderCurveChart(
     canvases.curve,
-    latestFrame,
-    session.errorStats,
+    activeFrame,
+    errStats,
     ctrl,
     hovers.curve,
     zooms.curve,
     boxSelects.curve,
   );
   boundsMap.curve = curveRes.bounds;
-  const curveTs = latestFrame ? `${etHmsFmt.format(new Date(latestFrame.timestampMs))} ET · ` : '';
+  const curvePrefix = replay ? `${replay.curveMode} · ` : !isRthEt(Date.now()) ? '盘外快照 · ' : '';
+  const curveTs = activeFrame ? `${etHmsFmt.format(new Date(activeFrame.timestampMs))} ET · ${curvePrefix}` : '';
   $<HTMLElement>('sub-curve').textContent = `${curveTs}${curveRes.readout}`;
   const termRes = renderTermChart(
     canvases.term,
-    latestFrame,
+    activeFrame,
     ctrl,
     termPins,
     hovers.term,
@@ -435,11 +448,12 @@ function renderAll(): void {
     boxSelects.term,
   );
   boundsMap.term = termRes.bounds;
-  const termMs = lastTermFetchMs || latestFrame?.timestampMs || 0;
-  const termTs = termMs > 0 ? `${etHmsFmt.format(new Date(termMs))} ET · ` : '';
+  const termPrefix = replay ? `${replay.termMode} · ` : !isRthEt(Date.now()) ? '盘外快照 · ' : '';
+  const termMs = activeFrame?.timestampMs ?? 0;
+  const termTs = termMs > 0 ? `${etHmsFmt.format(new Date(termMs))} ET · ${termPrefix}` : '';
   $<HTMLElement>('sub-term').textContent = `${termTs}${termRes.readout}`;
   lastTermDots = termRes.dots;
-  updateDiagnostics(pts, scrubberCursor);
+  updateDiagnostics(pts, scrubberCursor, activeFrame);
 }
 
 function pickTermExpiries(list: SkewbotExpirationInfo[], front: string): string[] {
@@ -504,6 +518,10 @@ async function pollSnapshot(forceTerm = false): Promise<void> {
     }
     const today = getEtToday();
     if (!rthNow) {
+      const frontList = data.chains[data.frontExpiry] ?? [];
+      const quoteTimes = frontList.map((c) => c.updateTimeMs).filter((t): t is number => typeof t === 'number' && t > 0);
+      const quoteTs = quoteTimes.length > 0 ? Math.min(data.timestampMs, Math.max(...quoteTimes)) : data.timestampMs;
+      data.timestampMs = quoteTs;
       latestFrame = computeSkewbotFrame(data, createEmptySessionState(today, data.frontExpiry));
       renderAll();
       connDot.className = 'sb-dot';

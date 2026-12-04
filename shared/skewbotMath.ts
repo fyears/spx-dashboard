@@ -28,6 +28,16 @@ export interface TermExpiryNode {
   deltas: FdvMap;
 }
 
+export interface CompactCurveNode {
+  k: number;
+  r: 'C' | 'P';
+  o: 0 | 1;
+  d: number | null;
+  p: number | null;
+  b: number | null;
+  a: number | null;
+}
+
 export interface SkewbotSeriesPoint {
   timeMs: number;
   spot: number;
@@ -67,6 +77,8 @@ export interface SkewbotSeriesPoint {
   };
   flexPeak: boolean;
   shearPeak: boolean;
+  curveSnapshot?: CompactCurveNode[];
+  termSnapshot?: TermExpiryNode[];
 }
 
 export interface SkewbotSessionState {
@@ -515,14 +527,45 @@ function computeFrontGex(contracts: EnrichedOptionContract[], spot: number): num
   return Number.isFinite(net) ? net : 0;
 }
 
-function detectCausalPeak(history: number[], current: number | null, lookback = 8): boolean {
-  if (current === null || !Number.isFinite(current) || history.length < 4) return false;
-  const recent = history.slice(-lookback);
+function isCausalPeakPoint(
+  history: number[],
+  current: number | null,
+  kind: 'flex' | 'shear',
+  lastPeakMs: number,
+  nowMs: number,
+): boolean {
+  if (current === null || !Number.isFinite(current) || history.length < 10) return false;
+  if (nowMs - lastPeakMs < 120_000) return false;
+  const recent = history.slice(-30);
+  const sorted = [...recent].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 ? sorted[mid]! : 0.5 * (sorted[mid - 1]! + sorted[mid]!);
+  const devs = recent.map((x) => Math.abs(x - median)).sort((a, b) => a - b);
+  const mad = devs.length % 2 ? devs[mid]! : 0.5 * (devs[mid - 1]! + devs[mid]!);
   const mean = recent.reduce((a, b) => a + b, 0) / recent.length;
-  const variance = recent.reduce((a, b) => a + (b - mean) ** 2, 0) / recent.length;
-  const std = Math.sqrt(variance);
+  const std = Math.sqrt(recent.reduce((a, b) => a + (b - mean) ** 2, 0) / recent.length);
+  const scale = Math.max(1.4826 * mad, std * 0.75, Math.abs(median) * 0.06);
   const prev = recent[recent.length - 1]!;
-  return current > mean + Math.max(std * 1.5, Math.abs(mean) * 0.08) && current > prev * 1.02;
+  if (kind === 'flex') {
+    return current >= 1.18 && current > median + 2.6 * scale && current > prev * 1.04;
+  }
+  return current >= Math.max(4.0, median * 1.35) && current > median + 2.8 * scale && current > prev * 1.12;
+}
+
+export function detectCausalPeakSeries(pts: SkewbotSeriesPoint[], kind: 'flex' | 'shear'): boolean[] {
+  const out: boolean[] = new Array(pts.length).fill(false);
+  const hist: number[] = [];
+  let lastPeakMs = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i]!;
+    const v = kind === 'flex' ? p.flex.fullDealer : p.shear.fullDealer;
+    if (isCausalPeakPoint(hist, v, kind, lastPeakMs, p.timeMs)) {
+      out[i] = true;
+      lastPeakMs = p.timeMs;
+    }
+    if (v !== null && Number.isFinite(v)) hist.push(v);
+  }
+  return out;
 }
 
 function classifyTermState(termNodes: TermExpiryNode[]): TermState {
@@ -597,6 +640,16 @@ export function computeSkewbotFrame(
   const fullFlexD = computeFlexMetric(frontContracts, snapshot.spot, atmBase, 'FULL', 'dealer');
   const fullShearD = computeShearMetric(frontContracts, snapshot.spot, atmBase, 'FULL', 'dealer');
 
+  const r4 = (v: number | null) => (v !== null && Number.isFinite(v) ? Math.round(v * 1e4) / 1e4 : null);
+  let lastFlexPeakMs = -Infinity, lastShearPeakMs = -Infinity, lastSnapMs = -Infinity;
+  for (let i = session.series.length - 1; i >= 0; i--) {
+    const sp = session.series[i]!;
+    if (sp.flexPeak && lastFlexPeakMs < 0) lastFlexPeakMs = sp.timeMs;
+    if (sp.shearPeak && lastShearPeakMs < 0) lastShearPeakMs = sp.timeMs;
+    if (sp.curveSnapshot && lastSnapMs < 0) lastSnapMs = sp.timeMs;
+    if (lastFlexPeakMs >= 0 && lastShearPeakMs >= 0 && lastSnapMs >= 0) break;
+  }
+  const needSnap = snapshot.timestampMs - lastSnapMs >= 15_000;
   const latestPoint: SkewbotSeriesPoint = {
     timeMs: snapshot.timestampMs,
     spot: snapshot.spot,
@@ -629,14 +682,19 @@ export function computeSkewbotFrame(
       fullPaper: computeShearMetric(frontContracts, snapshot.spot, atmBase, 'FULL', 'paper'),
     },
     liquidity: computeLiquidityBuckets(frontContracts),
-    flexPeak: detectCausalPeak(
+    flexPeak: isCausalPeakPoint(
       session.series.map((s) => s.flex.fullDealer).filter((v): v is number => v !== null),
-      fullFlexD,
+      fullFlexD, 'flex', lastFlexPeakMs, snapshot.timestampMs,
     ),
-    shearPeak: detectCausalPeak(
+    shearPeak: isCausalPeakPoint(
       session.series.map((s) => s.shear.fullDealer).filter((v): v is number => v !== null),
-      fullShearD,
+      fullShearD, 'shear', lastShearPeakMs, snapshot.timestampMs,
     ),
+    ...(needSnap ? {
+      curveSnapshot: frontContracts.filter((c) => c.dealerIv !== null || c.paperIv !== null)
+        .map((c) => ({ k: c.strike, r: c.right === 'CALL' ? 'C' : 'P', o: c.isOtm ? 1 : 0, d: r4(c.dealerIv), p: r4(c.paperIv), b: r4(c.bidIv), a: r4(c.askIv) })),
+      termSnapshot: termNodes,
+    } : {}),
   };
 
   session.series.push(latestPoint);
@@ -656,5 +714,76 @@ export function computeSkewbotFrame(
     curvesByExpiry,
     termNodes,
     latestPoint,
+  };
+}
+
+const FDV_REPLAY_NODES: ReadonlyArray<{ key: FdvKey; z: number; right: 'CALL' | 'PUT'; delta: number }> = [
+  { key: 'P10', z: -1.2816, right: 'PUT', delta: -0.1 },
+  { key: 'P20', z: -0.8416, right: 'PUT', delta: -0.2 },
+  { key: 'P30', z: -0.5244, right: 'PUT', delta: -0.3 },
+  { key: 'P40', z: -0.2533, right: 'PUT', delta: -0.4 },
+  { key: 'ATM', z: 0, right: 'CALL', delta: 0.5 },
+  { key: 'C40', z: 0.2533, right: 'CALL', delta: 0.4 },
+  { key: 'C30', z: 0.5244, right: 'CALL', delta: 0.3 },
+  { key: 'C20', z: 0.8416, right: 'CALL', delta: 0.2 },
+  { key: 'C10', z: 1.2816, right: 'CALL', delta: 0.1 },
+];
+
+export function reconstructReplayFrame(
+  pts: SkewbotSeriesPoint[],
+  activeIdx: number,
+  liveFrame: SkewbotComputedFrame | null,
+  frontExpiry: string,
+): { frame: SkewbotComputedFrame | null; curveMode: string; termMode: string } {
+  const pt = pts[activeIdx];
+  if (!pt) return { frame: null, curveMode: '--', termMode: '--' };
+  const exp = frontExpiry || liveFrame?.frontExpiry || '0DTE';
+  let curveSnapPt: SkewbotSeriesPoint | null = null;
+  let termSnapPt: SkewbotSeriesPoint | null = null;
+  for (let i = activeIdx; i >= 0; i--) {
+    const p = pts[i]!;
+    if (!curveSnapPt && p.curveSnapshot?.length) curveSnapPt = p;
+    if (!termSnapPt && p.termSnapshot?.length) termSnapPt = p;
+    if (curveSnapPt && termSnapPt) break;
+  }
+  const tYears = expiryToYears(exp, pt.timeMs, 0);
+  const mkBase = (strike: number, right: 'CALL' | 'PUT', isOtm: boolean, d: number | null, p: number | null, b: number | null, a: number | null, delta: number | null): EnrichedOptionContract => ({
+    code: `${exp}-${strike}-${right[0]}`, expiry: exp, strike, right, dteDays: 0, tYears,
+    lastPrice: 0, bidPrice: 0, askPrice: 0, bidVol: 0, askVol: 0, volume: 0, openInterest: 0,
+    futuIv: d, futuDelta: delta, futuGamma: null, futuVega: null, futuTheta: null, updateTimeMs: pt.timeMs,
+    dealerIv: d, paperIv: p, bidIv: b, askIv: a, delta, isOtm,
+  });
+  let frontContracts: EnrichedOptionContract[];
+  let curveMode: string;
+  if (curveSnapPt?.curveSnapshot) {
+    curveMode = '历史快照';
+    frontContracts = curveSnapPt.curveSnapshot.map((n) => mkBase(n.k, n.r === 'C' ? 'CALL' : 'PUT', n.o === 1, n.d, n.p, n.b, n.a, null));
+  } else {
+    curveMode = 'FDV历史还原';
+    frontContracts = FDV_REPLAY_NODES.flatMap((n) => {
+      const iv = pt.fdvRaw[n.key] ?? pt.fdvSmoothed[n.key];
+      if (iv === null || !(iv > 0)) return [];
+      const k = Math.round((pt.spot * Math.exp(n.z * iv * Math.sqrt(Math.max(1e-5, tYears)))) / 5) * 5;
+      return [mkBase(k, n.right, true, iv, null, null, null, n.delta)];
+    });
+  }
+  const termNodes: TermExpiryNode[] = termSnapPt?.termSnapshot
+    ? termSnapPt.termSnapshot
+    : liveFrame?.termNodes.length
+      ? liveFrame.termNodes.map((n, idx) => (n.expiry === exp || idx === 0 ? { ...n, deltas: pt.fdvRaw } : n))
+      : [{ expiry: exp, dteDays: 0, deltas: pt.fdvRaw }];
+  const termMode = termSnapPt?.termSnapshot ? '历史快照' : liveFrame?.termNodes.length ? '0DTE联动' : '0DTE历史';
+  const ivs = pts.slice(0, activeIdx + 1).map((x) => x.atmStraddleIv).filter((v): v is number => v !== null);
+  return {
+    curveMode,
+    termMode,
+    frame: {
+      timestampMs: pt.timeMs, spot: pt.spot, prevClose: liveFrame?.prevClose ?? 0, frontExpiry: exp,
+      atmStraddleIv: pt.atmStraddleIv,
+      sessionAvgStraddleIv: ivs.length ? ivs.reduce((a, b) => a + b, 0) / ivs.length : pt.atmStraddleIv,
+      netGexUsd: pt.netGexUsd, termState: classifyTermState(termNodes),
+      surfaceRegime: classifySurfaceRegime(pt.flex.fullDealer, pt.shear.fullDealer),
+      curvesByExpiry: { [exp]: frontContracts }, termNodes, latestPoint: pt,
+    },
   };
 }
