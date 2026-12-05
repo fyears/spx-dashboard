@@ -345,7 +345,7 @@ function drawFloatingTooltip(
   ctx.fillStyle = '#c084fc';
   ctx.fillText(`Put  Tilt ${f3(p.tilt.putDealer)} (T ${f3(p.tilt.putPaper)})`, bx + 7, by + 43);
   ctx.fillStyle = '#38bdf8';
-  ctx.fillText(`Quote Flex ${f2(p.flex.fullDealer)} · Txn C/P ${f2(p.flex.callPaper)}/${f2(p.flex.putPaper)}`, bx + 7, by + 56);
+  ctx.fillText(`Flex ${f3(p.flex.fullDealer)} · Txn ${f3(p.flex.callPaper)}/${f3(p.flex.putPaper)} · Sh ${f3(p.shear.fullDealer)}`, bx + 7, by + 56);
   ctx.fillStyle = '#94a3b8';
   ctx.fillText(`Liq(压力) C ${f2(p.liquidity.otmCalls)} · P ${f2(p.liquidity.otmPuts)}`, bx + 7, by + 68);
   if (p.flow) {
@@ -362,6 +362,7 @@ function renderTimeChartCore(
   opts: {
     fmtY: (v: number) => string;
     refLine?: number;
+    areaBaseline?: number;
     alarmLine?: number;
     impulseBars?: boolean;
     showSpot: boolean;
@@ -438,16 +439,23 @@ function renderTimeChartCore(
   }
 
   if (opts.impulseBars) {
-    const baseY = toY(Math.max(minY, Math.min(maxY, opts.refLine ?? 0)));
+    const bottomY = PAD.t + ph;
+    const getImpCall = (p: SkewbotSeriesPoint) => p.repricingImpulse?.call ?? Math.max(0, (p.flex.callDealer ?? 1.0) - 1.0);
+    const getImpPut = (p: SkewbotSeriesPoint) => p.repricingImpulse?.put ?? Math.max(0, (p.flex.putDealer ?? 1.0) - 1.0);
+    const impMax = Math.max(0.01, ...scalePts.map((p) => Math.max(getImpCall(p), getImpPut(p))));
     const bw = Math.max(1.8, Math.min(5, (pw / Math.max(1, scalePts.length)) * 0.65));
     pts.forEach((p, idx) => {
       const x = toX(p.timeMs), fut = idx > splitIdx;
-      const cVal = p.repricingImpulse?.call ?? p.flex.callDealer ?? 0;
-      const pVal = p.repricingImpulse?.put ?? p.flex.putDealer ?? 0;
-      ctx.fillStyle = fut ? 'rgba(148, 163, 184, 0.11)' : 'rgba(34, 197, 94, 0.35)';
-      ctx.fillRect(x - bw * 0.6, Math.min(baseY, toY(cVal)), bw * 0.6, Math.max(1, Math.abs(toY(cVal) - baseY)));
-      ctx.fillStyle = fut ? 'rgba(148, 163, 184, 0.11)' : 'rgba(168, 85, 247, 0.38)';
-      ctx.fillRect(x, Math.min(baseY, toY(pVal)), bw * 0.6, Math.max(1, Math.abs(toY(pVal) - baseY)));
+      const cH = Math.min(ph * 0.34, Math.max(0, getImpCall(p) / impMax) * (ph * 0.32));
+      const pH = Math.min(ph * 0.34, Math.max(0, getImpPut(p) / impMax) * (ph * 0.32));
+      if (cH > 0) {
+        ctx.fillStyle = fut ? 'rgba(148, 163, 184, 0.11)' : 'rgba(34, 197, 94, 0.32)';
+        ctx.fillRect(x - bw * 0.6, bottomY - cH, bw * 0.6, Math.max(1, cH));
+      }
+      if (pH > 0) {
+        ctx.fillStyle = fut ? 'rgba(148, 163, 184, 0.11)' : 'rgba(168, 85, 247, 0.36)';
+        ctx.fillRect(x, bottomY - pH, bw * 0.6, Math.max(1, pH));
+      }
     });
   }
 
@@ -486,6 +494,43 @@ function renderTimeChartCore(
     ctx.stroke();
     ctx.restore();
   };
+
+  if (opts.areaBaseline !== undefined) {
+    const baseY = toY(Math.max(minY, Math.min(maxY, opts.areaBaseline)));
+    const hexToRgba = (hex: string, alpha: number): string => {
+      const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
+      return m
+        ? `rgba(${parseInt(m[1]!, 16)}, ${parseInt(m[2]!, 16)}, ${parseInt(m[3]!, 16)}, ${alpha})`
+        : `rgba(168, 85, 247, ${alpha})`;
+    };
+    for (const s of series) {
+      if (s.dashed) continue;
+      ctx.save();
+      ctx.fillStyle = hexToRgba(s.color, 0.12);
+      let seg: Array<{ x: number; y: number }> = [];
+      let prevMs: number | null = null;
+      const flushSeg = () => {
+        if (seg.length < 2) { seg = []; return; }
+        ctx.beginPath();
+        ctx.moveTo(seg[0]!.x, baseY);
+        for (const pt of seg) ctx.lineTo(pt.x, pt.y);
+        ctx.lineTo(seg[seg.length - 1]!.x, baseY);
+        ctx.closePath();
+        ctx.fill();
+        seg = [];
+      };
+      for (let i = 0; i <= splitIdx; i++) {
+        const p = pts[i]!;
+        const v = s.getValue(p);
+        if (v === null || !Number.isFinite(v)) { flushSeg(); prevMs = null; continue; }
+        if (prevMs !== null && p.timeMs - prevMs > GAP_BREAK_MS) flushSeg();
+        seg.push({ x: toX(p.timeMs), y: toY(v) });
+        prevMs = p.timeMs;
+      }
+      flushSeg();
+      ctx.restore();
+    }
+  }
 
   for (const s of series) {
     strokeSeriesSeg(s, 0, splitIdx, s.color, s.width ?? 1.5, s.dashed ? [4, 3] : undefined);
@@ -665,8 +710,9 @@ export function renderFlexChart(
   }
   const alarmVal = ctrl.flexPeaks ? computeCausalFlexAlarmThreshold(pts) : undefined;
   return renderTimeChartCore(canvas, pts, s, {
-    fmtY: (v) => v.toFixed(2),
-    refLine: 0,
+    fmtY: (v) => v.toFixed(3),
+    refLine: 1.0,
+    areaBaseline: 1.0,
     alarmLine: alarmVal,
     impulseBars: ctrl.flexBars,
     showSpot: ctrl.flexSpot,
@@ -697,7 +743,7 @@ export function renderShearChart(
     }
   }
   return renderTimeChartCore(canvas, pts, s, {
-    fmtY: (v) => v.toFixed(2),
+    fmtY: (v) => v.toFixed(3),
     refLine: 0,
     showSpot: ctrl.shearSpot,
     showGex: ctrl.shearGex,

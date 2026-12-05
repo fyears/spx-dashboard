@@ -12,14 +12,14 @@ Skewbot 的输入数据取决于账户所属券商凭证（`yehangshe` vs `futu`
 
 | 运行模式 | 主数据源 | 采集触发周期 | 消费额度 | 期限结构（Term Structure） | 状态判定 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **DO Streaming 主路径（YHS + 0DTE + RTH）** | `MarketCollectorDO` 内存状态（YHS `/v1/nbbo/stream` 26 合约盘口 + `/v1/flow/stream` 60s 成交加权 IV） | DO `onFast5sTick` 每 **5s** 计算并广播 `['skewbot']` WS 通道 | **0 额外积分**（复用流式订阅） | 仅 0DTE 实时曲面的话前端补充或依赖 snapshot 期限节点 | 首选生产路径 |
+| **DO Streaming 主路径（YHS + 0DTE + RTH）** | `MarketCollectorDO` 内存状态（YHS `/v1/nbbo/stream` 26 合约盘口 + `/v1/flow/stream` 单腿净成交流） | DO `onFast5sTick` 每 **5s** 计算并广播 `['skewbot']` WS 通道 | **0 额外积分**（复用流式订阅） | 仅 0DTE 实时曲面的话前端补充或依赖 snapshot 期限节点 | 首选生产路径 |
 | **Futu / 非 0DTE / 非 RTH 降级路径** | Worker/Node `/api/skewbot/spx/snapshot` 调 `MarketEngine` 拉取富途（Futu）多到期日期权链与快照 | 前端 [src/skewbot.ts](../src/skewbot.ts) 定时轮询快照接口 | 消耗富途快照/期权链配额 | 完整支持 Front + Back 多到期日（用于 `TermState`） | 自动 Fallback |
 
 ```mermaid
 flowchart LR
   subgraph YHS["Yehangshe 流式输入（DO 内存 / 0 积分）"]
     NBBO["YHS /v1/nbbo/stream\n26 个 SPXW 0DTE 合约\nnbboBook 实时双边盘口"]
-    FLOW["YHS /v1/flow/stream\n60s 按美元加权成交\ntxnIv（按 strike|right 聚合）"]
+    FLOW["YHS /v1/flow/stream\n多腿过滤 + 60s 半衰期 EWMA 成交"]
   end
 
   subgraph FUTU["Futu 降级输入（多到期日 / 非 RTH）"]
@@ -29,9 +29,9 @@ flowchart LR
   subgraph MATH["shared/skewbotMath.ts 统一计算核心"]
     T["expiryToYears\n精确到 16:00 ET 秒级剩余年化"]
     FWD["computeImpliedForward\nPut-Call Parity + Black-76 effSpot"]
-    SOLVE["solveImpliedVol & enrichContracts\ndealerIv / bidIv / askIv / paperIv"]
-    FDV["computeAtmStraddleIv & computeFixedDeltaNodes\nP10..ATM..C10 固定 Delta 曲线"]
-    SHAPE["形态指标\n0d Tilt / Richness / Flex / Shear / Liquidity / Impulse"]
+    SOLVE["solveImpliedVol & enrichContracts\nCboe VIX 双零买价截断 + 60s EWMA Paper 溢价"]
+    FDV["3-Strike ATM 平滑 & Huber-SVI\nP10..ATM..C10 固定 Delta 曲线"]
+    SHAPE["正交形态指标\nWLS Tilt / 1.0基准 Flex / Huber-SVI Shear / Liquidity"]
     CAUSAL["严格因果检测\nAlarm 阈值 / MAD+STD 峰值 / SurfaceRegime"]
   end
 
@@ -59,65 +59,76 @@ flowchart LR
 - **固定 Delta 节点键值**：`FDV_KEYS = ['P10', 'P20', 'P25', 'P30', 'P40', 'ATM', 'C40', 'C30', 'C25', 'C20', 'C10']`。
 - **`expiryToYears(expiry, nowMs, fallbackDteDays)`**：
   - 按 `expiry` 对应交易日的 **`16:00 ET`** 作为精准到期收盘时刻（自动探测 `20:00 UTC` 夏令时 vs `21:00 UTC` 冬令时，兼容 DST 切换日）。
-  - 剩余时间下限钳位为 **45 秒**，防止临近收盘归零引发 BS 模型除零异常：
-    $$T = \frac{\max\left(45,\ \lfloor (t_{\text{close}} - t_{\text{now}}) / 1000 \rfloor\right)}{365 \times 86400}$$
+  - 剩余时间下限钳位为 **60 秒**，防止临近尾盘归零引发 BS 模型发散：
+    $$T = \frac{\max\left(60,\ \lfloor (t_{\text{close}} - t_{\text{now}}) / 1000 \rfloor\right)}{365 \times 86400}$$
   - 若 `expiry` 缺失或解析失败，回退为 `Math.max(dteDays > 0 ? dteDays : 0.25, 0.05) / 365`。
 
 ### 2.2 隐含远期价与 Black-76 一致性：`computeImpliedForward`
 
 为避免现货指数点数与期货/期权折溢价的微弱基差干扰 Put/Call 对称性，Skewbot 使用 Put-Call Parity 从实时双边盘口反推**隐含远期价 $F$**：
 
-1. **筛选候选行权价**：选取满足 `bidPrice > 0 && askPrice >= bidPrice`（有效双边报价）且距离 `spot` 在 `maxDist = Math.max(25, spot * 0.006)` 以内的同 Strike Call/Put 对。
+1. **筛选候选行权价**：选取满足 `bidPrice > 0 && askPrice > bidPrice`（非零非锁盘有效双边报价）且距离 `spot` 在 `maxDist = Math.max(25, spot * 0.008)` 以内的同 Strike Call/Put 对，优先按 `|C_mid - P_mid|` 升序挑选最接近平值平价的配对（次序按距离 `spot` 最近）。
 2. **平价推算**：
    $$F_K = K + (C_{\text{mid}} - P_{\text{mid}}) \cdot e^{rT}$$
-3. **异常过滤与稳健取中位**：剔除 `|F_K - spot| > Math.max(25, spot * 0.008)` 的异常样本；取**距离 `spot` 最近的 3 个 ATM Strike 对**的 $F_K$ **中位数**作为 `impliedForward`（若有效配对不足，回退为 `spot`）。
+3. **异常过滤与稳健取中位**：剔除 `|F_K - spot| > Math.max(25, spot * 0.012)` 的异常样本；取**最贴近平价的 3 个 ATM Strike 对**的 $F_K$ **中位数**作为 `impliedForward`（若有效配对不足，回退为 `spot`）。
 4. **Black-76 等价现货换算**：后续所有 BS 价格、IV 求解及希腊字母均传入贴现后的有效标的价格：
    $$\text{effSpot} = F \cdot e^{-rT}$$
 
-### 2.3 混合隐波求解器：`solveImpliedVol` 与 `enrichContracts`
+### 2.3 混合隐波求解器、Cboe VIX 截断与实时 EWMA Paper 曲线
 
 - **求解算法（`solveImpliedVol`）**：采用 **Newton-Raphson + 二分法（Bisection）混合迭代**（最多 `24` 次迭代）：
   - 搜索边界：`[lo = 0.01, hi = 3.0]`（即 1% ~ 300% IV），初值 `vol = 0.20`，收敛容差 `1e-4`。
   - 内在价值校验：若目标权利金 `targetPrice <= intrinsic + 1e-4`，直接跳过（视为无有效时间价值）。
   - 单步若牛顿切线步长越出 `[lo, hi]` 或 Vega 过小，自动切换为区间二分，保证单调收敛且不会发散。
-- **合约三轨 IV 拆解（`enrichContracts`）**：
-  1. **`dealerIv`（做市商中间价 IV）**：**严格要求双边报价**（`bidPrice > 0 && askPrice >= bidPrice`），取 `(bid + ask) / 2` 反解；深度虚值零买价（Zero-Bid）合约一律记为 `null`，绝不污染曲面。
-  2. **`bidIv` / `askIv`**：分别按 `bidPrice`（> 0 时）和 `askPrice` 反解买卖边界 IV。
-  3. **`paperIv`（真实成交流 IV）**：优先读取 DO 60s Flow 流按 `${strike}|${right}` 聚合的 **USD 成交额加权平均 IV（`txnIv`）**；若过去 60s 无该合约成交流，则在 `bidPrice > 0 || lastPrice > 0.1` 条件下以 `lastPrice` 反解。
-  4. **希腊字母**：基于 `dealerIv` 与 `effSpot` 调用 `bsDelta` / `bsGamma` 计算模型 Delta 与 Gamma（无 `dealerIv` 时回退至 `futuDelta` / `futuGamma`）。
+- **OTM 拼接与 Cboe VIX 远翼截断（`truncateWingVix` / `buildCleanOtmSmile`）**：
+  - 构造波动率微笑时采用 **OTM-only 拼接**（$K < F$ 取 Put，$K > F$ 取 Call，$K \approx F$ 取双边平值近合约）。
+  - 从近平值向双翼外侧依次扫描行权价：剔除 `bidPrice <= 0` 或 `askPrice <= bidPrice` 的合约；**一旦连续遇到 2 个 `bidPrice <= 0` 的相邻行权价，立即截断其外侧全部合约**（彻底隔离尾翼废报价/孤立错价）。
+  - 结合 `normPdf(z) >= 0.02` 过滤极深虚值零 Vega 噪声；每个样本点赋予流动性权重 $w_i = \frac{\text{vega}_i}{\max(0.01,\ \text{relSpread}_i)}$。
+- **合约三轨 IV 拆解与 EWMA Paper 溢价状态机（`updatePaperEdgeState` & `enrichContracts`）**：
+  1. **`dealerIv`（做市商中间价 IV）**：**严格要求严格双边报价**（`bidPrice > 0 && askPrice > bidPrice`），取 `(bid + ask) / 2` 反解；零买价（Zero-Bid）或倒挂/锁盘合约一律记为 `null`。
+  2. **`bidIv` / `askIv`**：分别按 `bidPrice`（> 0 时）和 `askPrice`（`> bidPrice` 时）反解买卖边界 IV。
+  3. **`paperIv`（严格因果单腿 EWMA 成交流 IV）**：
+     - DO 入流阶段过滤 `kind === 'package'`、`leg_count > 1`、`strategy != null` 或 `contains_stock_leg` 的多腿/跨期脏成交。
+     - 每笔净单腿成交到达时，用当时同步 `effSpot` 反解成交隐含波动率，计算相对报价让利溢价 $\text{edge}_0 = \sigma_{\text{txn}} - \sigma_{\text{dealer}}$，按 **半衰期 60 秒（`PAPER_HALF_LIFE_MS = 60_000`）** 衰减更新每合约账本 `(W_k, S_k)`：
+       $$\text{edge}_{\text{ewma}} = \frac{S_k}{W_k + w_{\text{prior}}}, \quad w_{\text{prior}} = 8,\quad \sigma_{\text{paper}}(K,t) = \sigma_{\text{dealer}}(K,t) + \text{edge}_{\text{ewma}}(K,t)$$
+     - **严禁无流回退**：若当日无有效单腿成交或账本权重衰减至可忽略（`< 1e-6`），所有 `paperIv` 与下游 `Paper Tilt` / `Richness` / `Paper Flex` 一律返回 **`null`**（绝不退化用 `lastPrice` 或 Dealer 中价伪造）。
+  4. **希腊字母**：基于 `dealerIv` 与 `effSpot` 调用 `bsDelta` / `bsGamma` / `bsVega` 计算模型 Delta、Gamma 与 Vega。
 
 ---
 
-## 3. 曲面结构、倾斜度与微结构指标
+## 3. 曲面结构、正交斜率/凸度与微结构指标
 
-### 3.1 ATM Straddle IV 与固定 Delta 曲线（FDV）
+### 3.1 3-Strike ATM 平滑、Huber-SVI 光滑曲面与固定 Delta 曲线（FDV）
 
-- **`computeAtmStraddleIv`**：先计算各双边有效 Strike 的平均 `dealerIv`，再在精确的 **`impliedForward` 处做线性插值**，得到不随整数行权价跳跃的连续 `ATM IV`。
+- **`computeAtmStraddleIv`（3-Strike ATM 平滑）**：在距离 `impliedForward` 最近的平值行权价 $K_0$ 及相邻 $K_{-1}, K_{+1}$ 上计算 `0.50 * sigma(K0) + 0.25 * sigma(K_{-1}) + 0.25 * sigma(K_{+1})`（缺邻近行权价时自动按可用权重重归一；极窄双行权价场景降级取插值/均值），抑制单一整数行权价跳跃与盘口闪烁。
+- **`fitHuberSvi`（5 参数 Huber-IRLS 原始 SVI 光滑理论曲面）**：
+  - 当净 OTM 有效行权价总数 **$N \ge 10$ 且看涨/看跌单翼均 $\ge 5$** 时，在总方差空间 $w_i = \sigma_i^2 T$ 拟合：
+    $$w_{\text{svi}}(k) = a + b\left(\rho(k - m) + \sqrt{(k - m)^2 + s^2}\right)$$
+  - 采用多初值网格 + 坐标优化 **Huber-IRLS** 迭代（相对 IV 残差阈值 $\delta_h = 0.015$）与流动性权重，强抗单点尖峰，保证光滑理论曲面不被局部异常拉偏。
 - **`computeFixedDeltaNodes`**：
-  - Call 筛选 `delta in [0.04, 0.65]`，Put 筛选 `delta in [-0.65, -0.04]`（取 `|delta|`）。
-  - 使用 `interpByDelta` 线性插值出 `P10, P20, P25, P30, P40, C40, C30, C25, C20, C10`；严格禁止越界外推（超出样本范围 `±0.03` 返回 `null`）。
-  - `ATM` 优先取 `atmIv`，缺省取 `(C50 + P50) / 2`。
+  - 当 `fitHuberSvi` 可用时，在观测量程内的 SVI 连续曲面上用二分法反解目标 Delta 对应行权价读取 `P10..P40, C40..C10`；样本不足或无 SVI 时平滑降级为单翼 1D 高斯核插值。严格禁止越界外推（超出观测 Delta 边界 `±0.03` 返回 `null`）。
+  - `ATM` 取 3-Strike 平滑 `atmIv`。
   - **`fdvSmoothed`**：在前端/流式状态中对过去 **`30_000 ms`（30s）** 滚动窗口内的 FDV 节点取算术均值，用于抑制盘口 5s 闪烁噪音。
 
-### 3.2 四大形态与定价偏离指标
+### 3.2 四大形态与定价偏离正交指标
 
 | 指标 | 核心函数 | 数学定义与区间 | 业务含义 |
 | :--- | :--- | :--- | :--- |
-| **0d Tilt（倾斜度）** | `computeWingTilt` | **Dealer 口径**：Call 取 `(C25 - ATM) / ATM`，Put 取 `-(P25 - ATM) / ATM`。<br>**Paper / 降级口径**：在标准化偏度 $z = \frac{\ln(K/F)}{\text{ATM}\cdot\sqrt{T}}$ 区间 `[0.05, 1.25]`（Call）或 `[-1.25, -0.05]`（Put）内，拟合过原点 OLS 斜率并乘以 $0.6745$（25D 正态分位折算）：$\frac{\sum z(y - 1)}{\sum z^2} \times 0.6745$（其中 $y = \text{IV}/\text{ATM}$）。 | 衡量左右两翼相对 ATM 的陡峭程度；正值表示尾部翼比 ATM 更贵（通常 Put Tilt 显著为正）。 |
-| **Richness（成交溢价）** | `enrichContracts` / Tilt 差 | `callRichness = callPaper - callDealer`<br>`putRichness = putDealer - putPaper`（按各端口径差定义） | 刻画主动成交流（Paper）相对做市商中间价（Dealer）的拥挤溢价方向。 |
-| **Flex（翅膀凸度，0 基准）** | `computeFlexMetric` / `computeAnchoredWingFlex` | 范围钳位 **`[0, 6]`**。<br>• **单翼**：在 $|z| \in [0.25, 2.2]$ 上计算 `clamp(abs(sum(z*(y-1)) / sum(z^2)) * 10, 0, 6)`。<br>• **`FULL` 整体**：优先采用 **20D 蝶式凸度** `clamp(max(0, (0.5*(P20 + C20)/ATM - 1) * 10), 0, 6)`；若缺节点则取 Call 与 Put 单翼 Flex 均值。 | 衡量尾部翅膀整体隆起/外扩强度（Smile Curvature）；突发尾部扫单或恐慌买入会急剧推高 Flex。 |
-| **Shear（曲面错位/剪切度）** | `computeShearMetric` | 在指定 $z$ 区间（Call `[-0.25, 2.5]`、Put `[-2.5, 0.25]`、Full 为 OTM 且 `|z| <= 2.5`）上拟合**二次多项式** $y = a + bx + cx^2$（`fitQuadratic`，至少需 4 个点），返回最大残差乘 100：`maxResidual * 100`。 | 捕捉特定单个 Strike 出现局部流动性断层、钉扎（Pinning）或异常报价跳变（正常平滑曲面 Shear 较低，局部错位时飙升）。 |
+| **0d Tilt（正交斜率）** | `computeTiltFromSmile` | **过定点 $(0, 1)$ 的加权最小二乘（WLS）一阶斜率**：在核心交易翼段 `0.10 <= \|delta_i\| <= 0.45`（无 Delta 时降级 `0.20 <= \|z_i\| <= 2.0`），以 $y_i = \sigma_i / \sigma_{\text{atm}}$ 拟合：<br>$$\text{tilt} = \frac{\sum w_i z_i (y_i - 1)}{\sum w_i z_i^2}$$<br>• **符号约定**：Call 翼涨则 `callTilt > 0`（零轴上方）；Put 翼贵则 `putTilt < 0`（零轴下方）。 | 与官方及正交理论精确对齐的单翼标准化斜率（一阶矩）；仅反映斜率，不受翅膀凸度混染。 |
+| **Richness（成交溢价）** | `updatePaperEdgeState` / Tilt 差 | `callRichness = callPaperTilt - callDealerTilt`<br>`putRichness = putDealerTilt - putPaperTilt`（任一侧为 `null` 时返回 `null`） | 两侧 **`> 0`** 均统一表示主动单腿成交流（Paper）在对应虚值翼支付高于做市商报价的偏度溢价。 |
+| **Flex（1.0 基准正交曲率）** | `computeFlexFromSmile` | **中性基线 `1.0`**，分 Call 翼（$z > 0$）与 Put 翼（$z < 0$）各自过 $(0, 1)$ 拟合 **Huber-IRLS 正交二次模型** $y_i - 1 = \beta_1 z_i + \beta_2 z_i^2$：<br>• `callFlex = 1.0 + beta2_call`、`putFlex = 1.0 + beta2_put`、`fullFlex = 1.0 + 0.5*(beta2_call + beta2_put)`。<br>• **尾盘防发散保护**：单翼有效去重行权价 $\in [3, 4]$ 启用 L2 正则脊回归（`ridge = 0.05`）；**`< 3` 自动冻结返回 `null`**。 | 与 Tilt 严格正交的二阶微笑凸度（Curvature）；Huber 权重抗单点错价假阳性，`1.0` 之上代表翅膀展开扩张。 |
+| **Shear（无量纲局部粗糙度）** | `computeShearFromSmile` | **分双模态按小数（Fraction）输出**（如 `0.015` = `1.5%` 相对偏离），单翼去重点数 **`< 3` 冻结返回 `null`**：<br>1. **主模式（$N \ge 10$ 且双翼均 $\ge 5$）**：Huber-SVI 相对残差 $L_\infty$ 范数 $\max_i \frac{\|\sigma_i - \sigma_{\text{svi}}(k_i)\|}{\sigma_{\text{atm}}}$。<br>2. **极速/降级模式**：邻近行权价局部三点割线折弯度（Local Kink）最大值 $\max \frac{\|\sigma_i - \sigma_{\text{secant},i}\|}{\sigma_{\text{atm}}}$。 | 专抓单一/局部 Strike 钉扎、流动性断层或局部错价尖峰；正常平滑宽曲面（高 Flex）下 Shear 仍保持极低，彻底解耦曲率与错位。 |
 
 ### 3.3 流动性摩擦、重定价冲量与 Front GEX
 
 1. **流动性桶（`computeLiquidityBuckets`）**：
-   - 将合约按 `(CALL | PUT) × (OTM | ITM)` 分成 4 桶。
-   - 单个合约流动性摩擦系数公式：
-     $$\text{Friction} = \frac{\text{relSpreadPct}}{\sqrt{\text{avgSize}}}, \quad \text{relSpreadPct} = \frac{\text{ask} - \text{bid}}{\text{mid}} \times 100, \quad \text{avgSize} = \frac{\text{bidVol} + \text{askVol}}{2}$$
-   - 若 `avgSize === 0` 则该合约计为 `null`。数值越小代表盘口越厚、价差越窄。
+   - 将有效双边报价合约（过滤**深虚值噪声 `bidPrice < 0.10` 或 `|delta| < 0.05` 或 `avgSize <= 0`**）按 `(CALL | PUT) × (OTM | ITM)` 分成 4 桶。
+   - 单个合约流动性摩擦系数公式（分母加入正则底数 `eps = 0.5` 防止 1 手薄盘口平方根爆炸）：
+     $$\text{Friction} = \frac{\text{relSpreadPct}}{\sqrt{\text{avgSize}} + 0.5}, \quad \text{relSpreadPct} = \frac{\text{ask} - \text{bid}}{\text{mid}} \times 100, \quad \text{avgSize} = \frac{\text{bidVol} + \text{askVol}}{2}$$
+   - 无有效合约（或历史 1m NBBO 无 `size` 字段 `avgSize === 0`）时整桶计为 **`null`**。数值越小代表盘口越厚、价差越窄。
 2. **重定价冲量（`repricingImpulse`）**：
-   - 度量两翼 Flex 的边际加速扩张：
-     $$\text{CallImpulse} = \max(0, \text{callFlex}_D - \text{callFlex}_{D, t-1}) + 0.35 \cdot \text{callFlex}_D$$
+   - 度量两翼基于 `1.0` 中性线的边际超额曲率扩张（`excess = max(0, flex - 1.0)`）：
+     $$\text{CallImpulse} = \max(0, \text{callFlex}_D - \text{callFlex}_{D, t-1}) + 0.35 \cdot \max(0, \text{callFlex}_D - 1.0)$$
    - Put 同理计算，`total = call + put`。
 3. **Front GEX 优先级（`computeFrontGex` & DO 回填）**：
    - 基于期权链按合约计算：
@@ -133,13 +144,13 @@ flowchart LR
 Skewbot 所有突刺报警和图上峰值标注均**仅回望当前时刻及以前窗口**（零未来函数）：
 
 - **Flex 报警阈值（`computeCausalFlexAlarmThreshold`）**：
-  - 取最近 **30 个**有效样本的中位数 `median_30`，阈值 = `max(1.8, 2.5 * median_30)`（同时兼容旧版 `[0.45..1.6]` 量纲输入）。
+  - 取最近 **30 个**有效样本相对 `1.0` 中性线的偏离中位数 $\text{medExcess} = \text{median}(\max(0, \text{flex}_i - 1.0))$，阈值 = `1.0 + max(0.06, 2.5 * medExcess)`。
 - **峰值触发条件（`isCausalPeakPoint`）**：
   - 基础约束：有效历史序列长度 `history.length >= 10`，且距离上一个同向峰值满足 **`120_000 ms`（2 分钟）冷却期**。
   - 稳健离散尺度：
-    $$\text{scale} = \max\left(1.4826 \cdot \text{MAD},\ 0.75 \cdot \sigma,\ 0.06 \cdot |\text{median}|\right)$$
-  - **Flex 峰值门控**：当前值同时满足 $\ge \max(1.8, 2.5 \cdot \text{median})$，且 $> \text{median} + 2.4 \cdot \text{scale}$，且 $> \text{prev} \times 1.05$。
-  - **Shear 峰值门控**：当前值同时满足 $\ge \max(4.0, 1.35 \cdot \text{median})$，且 $> \text{median} + 2.8 \cdot \text{scale}$，且 $> \text{prev} \times 1.12$。
+    $$\text{scale} = \max\left(1.4826 \cdot \text{MAD},\ 0.75 \cdot \sigma,\ 0.015\right)$$
+  - **Flex 峰值门控**：当前值同时满足 $\ge 1.0 + \max(0.06, 2.5 \cdot \text{medExcess})$，且 $> \text{median} + 2.4 \cdot \text{scale}$，且 $> \text{prev} + 0.005$。
+  - **Shear 峰值门控**：当前值同时满足 $\ge \max(0.035, 1.35 \cdot \text{median})$，且 $> \text{median} + 2.8 \cdot \text{scale}$，且 $> \text{prev} \times 1.12$。
 
 ### 4.2 期限结构与曲面 Regime 分类
 
@@ -147,12 +158,12 @@ Skewbot 所有突刺报警和图上峰值标注均**仅回望当前时刻及以�
   - `> +0.006` -> **`Contango`**（正向远期升水，常态平稳结构）
   - `< -0.006` -> **`Backwardation`**（近月/0DTE 倒挂，短期事件/恐慌主导）
   - 介于 `[-0.006, +0.006]` -> **`Flat`**；节点不足 `< 2` -> **`Unknown`**。
-- **曲面二维象限 Regime（`classifySurfaceRegime`）**：以 `highFlex = (flex ?? 0) >= 1.6` 与 `highShear = (shear ?? 0) >= 2.5` 划分 4 种市场结构：
+- **曲面二维象限 Regime（`classifySurfaceRegime`）**：以 `highFlex = (flex ?? 1.0) >= 1.04` 与 `highShear = (shear ?? 0) >= 0.04` 划分 4 种市场结构：
 
-| | `Shear < 2.5`（连续平滑） | `Shear >= 2.5`（局部错位/断层） |
+| | `Shear < 0.04`（连续平滑 `< 4%`） | `Shear >= 0.04`（局部错位 `>= 4%`） |
 | :--- | :--- | :--- |
-| **`Flex >= 1.6`（高翅膀凸度）** | **`Wide & Smooth`**（高波动翼展开、定价一致） | **`Stressed & Dislocated`**（高压剧烈错位/流动性断裂） |
-| **`Flex < 1.6`（平缓翅膀）** | **`Quiescent & Linear`**（平静线性、常态均衡） | **`Flat & Dislocated`**（整体平静但个别 Strike 畸变） |
+| **`Flex >= 1.04`（高翅膀凸度）** | **`Wide & Smooth`**（高波动翼展开、定价一致） | **`Stressed & Dislocated`**（高压剧烈错位/流动性断裂） |
+| **`Flex < 1.04`（平缓翅膀）** | **`Quiescent & Linear`**（平静线性、常态均衡） | **`Flat & Dislocated`**（整体平静但个别 Strike 畸变） |
 
 ### 4.3 存储裁剪与历史回放重建（`reconstructReplayFrame`）
 

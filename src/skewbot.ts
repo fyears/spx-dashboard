@@ -388,8 +388,8 @@ function updateDiagnostics(
   updateTakerAndFwdKpis(p, frameView);
   $<HTMLElement>('kpi-straddle').textContent = p.atmStraddleIv !== null ? `${(p.atmStraddleIv * 100).toFixed(2)}%` : '--';
   $<HTMLElement>('kpi-tilt').textContent = `${f3(p.tilt.callDealer)} / ${f3(p.tilt.putDealer)}`;
-  $<HTMLElement>('kpi-flex').textContent = `${f2(p.flex.fullDealer)}`;
-  $<HTMLElement>('kpi-shear').textContent = `${f2(p.shear.fullDealer)}`;
+  $<HTMLElement>('kpi-flex').textContent = `${f3(p.flex.fullDealer)}`;
+  $<HTMLElement>('kpi-shear').textContent = `${f3(p.shear.fullDealer)}`;
   const gexEl = $<HTMLElement>('kpi-gex');
   gexEl.textContent = formatGex(p.netGexUsd);
   gexEl.style.color = p.netGexUsd >= 0 ? '#22c55e' : '#a855f7';
@@ -405,9 +405,9 @@ function updateDiagnostics(
       : `实时录制中 · 最近刷新 ${tStr} ET · 自动落库 SQLite/D1`;
 
   $<HTMLElement>('sub-tilt').textContent = `${tStr} ET · QC ${f3(p.tilt.callDealer)} / QP ${f3(p.tilt.putDealer)}`;
-  $<HTMLElement>('sub-flex').textContent = `${tStr} ET · quote ${f2(p.flex.fullDealer)} · txn C ${f2(p.flex.callPaper)} / P ${f2(p.flex.putPaper)}`;
-  $<HTMLElement>('badge-shear').textContent = `Shear ${f2(p.shear.fullDealer)}v`;
-  $<HTMLElement>('sub-shear').textContent = `${tStr} ET · Up ${f2(p.shear.upsideDealer)} / Dn ${f2(p.shear.downsideDealer)}`;
+  $<HTMLElement>('sub-flex').textContent = `${tStr} ET · quote ${f3(p.flex.fullDealer)} · txn C ${f3(p.flex.callPaper)} / P ${f3(p.flex.putPaper)}`;
+  $<HTMLElement>('badge-shear').textContent = `Shear ${f3(p.shear.fullDealer)}`;
+  $<HTMLElement>('sub-shear').textContent = `${tStr} ET · Up ${f3(p.shear.upsideDealer)} / Dn ${f3(p.shear.downsideDealer)}`;
   $<HTMLElement>('sub-fdv').textContent = `${tStr} ET · ATM ${p.fdvSmoothed.ATM !== null ? (p.fdvSmoothed.ATM * 100).toFixed(2) + '%' : '--'}`;
   $<HTMLElement>('sub-liq').textContent = `${tStr} ET · OTM C ${f2(p.liquidity.otmCalls)} / P ${f2(p.liquidity.otmPuts)}`;
 
@@ -419,8 +419,8 @@ function updateDiagnostics(
   $<HTMLElement>('side-put-tilt').textContent = `${f3(p.tilt.putDealer)} (T ${f3(p.tilt.putPaper)})`;
   $<HTMLElement>('side-call-rich').textContent = f3(p.tilt.callRichness);
   $<HTMLElement>('side-put-rich').textContent = f3(p.tilt.putRichness);
-  $<HTMLElement>('side-flex').textContent = `${f2(p.flex.callDealer)} / ${f2(p.flex.putDealer)}`;
-  $<HTMLElement>('side-shear').textContent = `${f2(p.shear.fullDealer)}`;
+  $<HTMLElement>('side-flex').textContent = `${f3(p.flex.callDealer)} / ${f3(p.flex.putDealer)}`;
+  $<HTMLElement>('side-shear').textContent = `${f3(p.shear.fullDealer)}`;
   $<HTMLElement>('side-liq').textContent = `${f2(p.liquidity.otmCalls)} / ${f2(p.liquidity.otmPuts)}`;
   $<HTMLElement>('side-gex').textContent = formatGex(p.netGexUsd);
 

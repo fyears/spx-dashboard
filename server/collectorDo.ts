@@ -11,6 +11,7 @@ import {
   solveImpliedVol,
   type SkewbotComputedFrame,
   type SkewbotFlowStrikeSample,
+  type SkewbotFlowTradeSample,
   type SkewbotFlowWindowInput,
   type SkewbotSessionState,
 } from '../shared/skewbotMath.ts';
@@ -129,7 +130,9 @@ interface FlowRecentEvent {
   right: 'CALL' | 'PUT';
   buyUsd: number;
   sellUsd: number;
+  size: number;
   ivDecimal: number | null;
+  eventTsMs: number;
   recvTsMs: number;
 }
 
@@ -1435,10 +1438,18 @@ export class MarketCollectorDO {
         recvTsMs,
       );
 
-      // Only SPX 0DTE flow enters Skewbot Taker/Txn Flex and SPX Flow Pulse accumulators
+      // Only clean single-leg SPX 0DTE flow enters Skewbot Taker/Txn Flex and SPX Flow Pulse accumulators
       const occParsed = contractSym ? parseOccContract(contractSym) : null;
       const rowExp = String(row.expiration ?? occParsed?.expiry ?? '');
       if (!isSpxFlow || (rowExp && rowExp !== activeDate)) {
+        continue;
+      }
+      const isDirtyMultileg =
+        String(row.kind ?? '').toLowerCase() === 'package' ||
+        Number(row.leg_count ?? 0) > 1 ||
+        Boolean(row.strategy) ||
+        Boolean(row.contains_stock_leg);
+      if (isDirtyMultileg) {
         continue;
       }
 
@@ -1474,7 +1485,9 @@ export class MarketCollectorDO {
         right,
         buyUsd,
         sellUsd,
+        size: Math.max(1, contracts),
         ivDecimal,
+        eventTsMs,
         recvTsMs,
       });
 
@@ -1775,7 +1788,7 @@ export class MarketCollectorDO {
     for (const q of this.nbboBook.values()) {
       if (q.expiry !== expiry) continue;
       if (now - q.recvTsMs > 180_000) continue;
-      if (!(q.bid > 0 && q.ask > 0 && q.ask >= q.bid)) continue;
+      if (!(q.bid > 0 && q.ask > 0 && q.ask > q.bid)) continue;
       if (q.eventTsMs > latestNbboEventMs) latestNbboEventMs = q.eventTsMs;
       if (q.recvTsMs > latestNbboRecvMs) latestNbboRecvMs = q.recvTsMs;
 
@@ -1849,6 +1862,18 @@ export class MarketCollectorDO {
         sellUsd: a.sellUsd,
         txnIv: a.wSum > 0 ? a.ivW / a.wSum : null,
       }));
+      const trades: SkewbotFlowTradeSample[] = [];
+      for (const e of this.recentFlowEvents) {
+        if (e.ivDecimal !== null && e.ivDecimal > 0.01 && e.ivDecimal < 3.0) {
+          trades.push({
+            strike: e.strike,
+            right: e.right,
+            size: e.size,
+            txnIv: e.ivDecimal,
+            tsMs: e.recvTsMs,
+          });
+        }
+      }
       flowWindow = {
         windowSec: 60,
         callBuyUsd,
@@ -1857,6 +1882,7 @@ export class MarketCollectorDO {
         putSellUsd,
         tradeCount: this.recentFlowEvents.length,
         byStrike,
+        trades,
       };
     }
 

@@ -56,7 +56,7 @@
 5. **CME 18:00 ET 交易日历与三层映射规则**：
    - 必须沿用 `getTradingDayKey`（`+6h` ET 偏移 + 周六尾部回钳周五）及 `daily_mappings` 的三级置信顺序（`live-aligned` > `daily-close` > `carried`），不可破坏 `esHalted`（`>25min` 断流接管）逻辑。
 6. **Skewbot & Flow Pulse 严格因果性**：
-   - 严禁引入未来函数（Look-ahead Bias）；保留 `expiryToYears` **45 秒下限**、Put-Call Parity -> Black-76 `effSpot`、`dealerIv` 对 Zero-Bid 合约强制置 `null`、以及 Flow Pulse 的预热期（`>= 2` 帧且 `>= 60s`）与首帧昨收污染清洗。
+   - 严禁引入未来函数（Look-ahead Bias）；保留 `expiryToYears` **60 秒下限**、Put-Call Parity -> Black-76 `effSpot`、Cboe VIX 连续双零买价截断、`dealerIv` 对 `bid <= 0`/`ask <= bid` 合约强制置 `null`、Paper 曲面基于单腿净成交 60s 半衰期 EWMA（无流置 `null`）、以及 Flow Pulse 的预热期（`>= 2` 帧且 `>= 60s`）与首帧昨收污染清洗。
 7. **DO 与 R2 流式批处理与额度克制**：
    - `MarketCollectorDO` 对 D1 写操作保持批量防抖，R2 `ARCHIVE_R2` Gzip NDJSON 分区路径遵循 `bitemporal` 只追加语义；**禁止在高频循环中新增消费 `10 units` 级别的高耗 API（如 `history-1m`），优先评估流式内存状态或 `/live`（`1 unit`）**。
 8. **Worker 运行时环境边界**：

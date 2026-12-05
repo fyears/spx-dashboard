@@ -4,6 +4,7 @@ import {
   bsDelta,
   bsGamma,
   bsPrice,
+  classifySurfaceRegime,
   computeCausalFlexAlarmThreshold,
   computeImpliedForward,
   computeSkewbotFrame,
@@ -76,9 +77,9 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
     assert.ok(g > 0 && Number.isFinite(g));
   });
 
-  it('computes 0-based Flex, 25D Tilt, Taker/Txn Flow, causal Alarm, and bi-temporal timestamps', () => {
+  it('computes 1.0-based Flex, WLS Tilt, EWMA Paper Curve, causal Alarm, and bi-temporal timestamps', () => {
     const expiry = '2026-12-04';
-    const eventTs = Date.UTC(2026, 11, 4, 19, 0, 0);
+    const eventTs = Date.UTC(2026, 11, 4, 16, 0, 0);
     const recvTs = eventTs + 350;
     const spot = 6050;
     const session = createEmptySessionState(expiry, expiry);
@@ -91,8 +92,12 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
       putSellUsd: 900_000,
       tradeCount: 42,
       byStrike: [
-        { strike: 6075, right: 'CALL', buyUsd: 1_500_000, sellUsd: 100_000, txnIv: 0.195 },
-        { strike: 6025, right: 'PUT', buyUsd: 200_000, sellUsd: 500_000, txnIv: 0.205 },
+        { strike: 6075, right: 'CALL', buyUsd: 1_500_000, sellUsd: 100_000, txnIv: 0.22 },
+        { strike: 6025, right: 'PUT', buyUsd: 200_000, sellUsd: 500_000, txnIv: 0.215 },
+      ],
+      trades: [
+        { strike: 6075, right: 'CALL', size: 80, txnIv: 0.22, tsMs: eventTs + 54_000 },
+        { strike: 6025, right: 'PUT', size: 60, txnIv: 0.215, tsMs: eventTs + 54_200 },
       ],
     };
 
@@ -122,43 +127,298 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
 
     const last = session.series[session.series.length - 1]!;
     assert.ok(last.flow && last.flow.tradeCount === 42);
-    assert.ok((last.flex.callDealer ?? 0) > 0);
-    assert.ok((last.flex.callPaper ?? 0) !== 0);
+    assert.ok((last.flex.callDealer ?? 0) > 1.0);
+    assert.ok(last.flex.callPaper !== null && last.flex.callPaper > 0.9);
     assert.ok((last.repricingImpulse?.total ?? 0) > 0);
 
     const alarm = computeCausalFlexAlarmThreshold(session.series as SkewbotSeriesPoint[]);
-    assert.ok(alarm >= 1.8 && Number.isFinite(alarm));
+    assert.ok(alarm >= 1.06 && Number.isFinite(alarm));
     assert.equal(recvTs - eventTs, 350);
   });
 
-  it('returns null liquidity buckets when historical 1m NBBO quotes have zero bid/ask size', () => {
+  it('orthogonally separates the 4 volatility surface regimes (A Linear, B Smooth, C Dislocated Flat, D Dislocated Stressed)', () => {
+    const expiry = '2026-12-04';
+    const nowMs = Date.UTC(2026, 11, 4, 15, 0, 0); // 10:00 ET
+    const spot = 6050;
+    const tYears = expiryToYears(expiry, nowMs, 0);
+    const atmRef = 0.16;
+    const zScale = atmRef * Math.sqrt(tYears);
+
+    const buildSmileSnap = (ivFn: (z: number, strike: number) => number): SkewbotSpxSnapshotResponse => {
+      const contracts: SkewbotOptionContract[] = [];
+      for (let strike = spot - 95; strike <= spot + 95; strike += 5) {
+        const z = Math.log(strike / spot) / zScale;
+        const iv = Math.max(0.06, Math.min(0.85, ivFn(z, strike)));
+        for (const right of ['CALL', 'PUT'] as const) {
+          const mid = bsPrice(spot, strike, tYears, iv, right);
+          const spread = Math.max(0.04, mid * 0.02);
+          const bid = +(mid - spread * 0.5).toFixed(2);
+          if (bid <= 0.04) continue;
+          contracts.push({
+            code: `SPXW-${strike}-${right[0]}`,
+            expiry,
+            strike,
+            right,
+            dteDays: 0,
+            lastPrice: mid,
+            bidPrice: bid,
+            askPrice: +(mid + spread * 0.5).toFixed(2),
+            bidVol: 25,
+            askVol: 25,
+            volume: 200,
+            openInterest: 500,
+            futuIv: null,
+            futuDelta: null,
+            futuGamma: null,
+            futuVega: null,
+            futuTheta: null,
+            updateTimeMs: nowMs,
+          });
+        }
+      }
+      return {
+        ok: true,
+        provider: 'yehangshe',
+        quotaUsed: 0,
+        timestampMs: nowMs,
+        recvTimestampMs: nowMs + 100,
+        spot,
+        prevClose: spot,
+        frontExpiry: expiry,
+        chains: { [expiry]: contracts },
+      };
+    };
+
+    const runCase = (ivFn: (z: number, strike: number) => number) =>
+      computeSkewbotFrame(buildSmileSnap(ivFn), createEmptySessionState(expiry, expiry), null).latestPoint;
+
+    const sviSmooth = (z: number) =>
+      0.16 * Math.sqrt(1 - 0.15 * z + 0.55 * (Math.sqrt(z * z + 0.64) - 0.8));
+
+    const ptA = runCase((z) => 0.16 - 0.015 * z);
+    assert.ok(Math.abs((ptA.flex.fullDealer ?? 0) - 1.0) < 0.02, `Case A Flex ${ptA.flex.fullDealer}`);
+    assert.ok((ptA.shear.fullDealer ?? 9) < 0.01, `Case A Shear ${ptA.shear.fullDealer}`);
+    assert.equal(classifySurfaceRegime(ptA.flex.fullDealer, ptA.shear.fullDealer), 'Quiescent & Linear');
+
+    const ptB = runCase((z) => sviSmooth(z));
+    assert.ok((ptB.flex.fullDealer ?? 0) > 1.04, `Case B Flex ${ptB.flex.fullDealer}`);
+    assert.ok((ptB.shear.fullDealer ?? 9) < 0.015, `Case B Shear ${ptB.shear.fullDealer}`);
+    assert.equal(classifySurfaceRegime(ptB.flex.fullDealer, ptB.shear.fullDealer), 'Wide & Smooth');
+
+    const spikeStrike = spot - 30;
+    const ptC = runCase((z, k) => 0.16 - 0.015 * z + (k === spikeStrike ? 0.035 : 0));
+    assert.ok(Math.abs((ptC.flex.fullDealer ?? 0) - 1.0) < 0.025, `Case C Flex ${ptC.flex.fullDealer}`);
+    assert.ok((ptC.shear.downsideDealer ?? 0) > 0.15, `Case C Put Shear ${ptC.shear.downsideDealer}`);
+    assert.ok((ptC.shear.upsideDealer ?? 9) < 0.015, `Case C Call Shear ${ptC.shear.upsideDealer}`);
+    assert.equal(classifySurfaceRegime(ptC.flex.fullDealer, ptC.shear.fullDealer), 'Flat & Dislocated');
+
+    const ptD = runCase((z, k) => sviSmooth(z) + (k === spikeStrike ? 0.035 : 0));
+    assert.ok((ptD.flex.fullDealer ?? 0) > 1.03, `Case D Flex ${ptD.flex.fullDealer}`);
+    assert.ok((ptD.shear.downsideDealer ?? 0) > 0.15, `Case D Put Shear ${ptD.shear.downsideDealer}`);
+    assert.ok((ptD.shear.upsideDealer ?? 9) < 0.015, `Case D Call Shear ${ptD.shear.upsideDealer}`);
+    assert.equal(classifySurfaceRegime(ptD.flex.fullDealer, ptD.shear.fullDealer), 'Stressed & Dislocated');
+  });
+
+  it('applies Cboe VIX 2-consecutive-zero-bid truncation to ignore toxic far-wing quotes', () => {
+    const expiry = '2026-12-04';
+    const nowMs = Date.UTC(2026, 11, 4, 15, 0, 0);
+    const spot = 6050;
+    const baseContracts = buildSyntheticChain(spot, spot, expiry, nowMs);
+    const withZeroAndToxic = baseContracts.map((c) => {
+      if (c.right !== 'CALL') return c;
+      if (c.strike === spot + 25) return { ...c, bidPrice: 0, askPrice: 0.45 };
+      if (c.strike === spot + 35 || c.strike === spot + 40) return { ...c, bidPrice: 0, askPrice: 0.25 };
+      if (c.strike >= spot + 50) return { ...c, bidPrice: 8.5, askPrice: 9.0 };
+      return c;
+    });
+    const cleanExpectedOmitted = withZeroAndToxic.filter(
+      (c) => !(c.right === 'CALL' && c.strike >= spot + 35),
+    );
+    const furtherOmitPlus30 = cleanExpectedOmitted.filter(
+      (c) => !(c.right === 'CALL' && c.strike === spot + 30),
+    );
+
+    const runSnap = (contracts: SkewbotOptionContract[]) =>
+      computeSkewbotFrame(
+        {
+          ok: true,
+          provider: 'yehangshe',
+          quotaUsed: 0,
+          timestampMs: nowMs,
+          recvTimestampMs: nowMs + 50,
+          spot,
+          prevClose: spot,
+          frontExpiry: expiry,
+          chains: { [expiry]: contracts },
+        },
+        createEmptySessionState(expiry, expiry),
+        null,
+      ).latestPoint;
+
+    const ptTruncated = runSnap(withZeroAndToxic);
+    const ptOmitted = runSnap(cleanExpectedOmitted);
+    const ptNoPlus30 = runSnap(furtherOmitPlus30);
+
+    assert.equal(ptTruncated.tilt.callDealer, ptOmitted.tilt.callDealer);
+    assert.equal(ptTruncated.flex.callDealer, ptOmitted.flex.callDealer);
+    assert.equal(ptTruncated.shear.upsideDealer, ptOmitted.shear.upsideDealer);
+    assert.ok((ptTruncated.shear.upsideDealer ?? 9) < 0.05);
+    assert.notEqual(
+      ptTruncated.flex.callDealer,
+      ptNoPlus30.flex.callDealer,
+      'single zero bid at +25 must NOT truncate inner strike +30',
+    );
+  });
+
+  it('freezes Flex/Shear to null on 0DTE tail collapse (< 3 OTM strikes) and enforces 60s expiryToYears floor', () => {
+    const expiry = '2026-12-04';
+    const closeTailMs = Date.UTC(2026, 11, 4, 20, 59, 45); // 15:59:45 ET (15s left -> floor 60s)
+    assert.equal(expiryToYears(expiry, closeTailMs, 0), 60 / (365 * 86400));
+
+    const nowMs = Date.UTC(2026, 11, 4, 20, 58, 0);
+    const spot = 6050;
+    const sparse = buildSyntheticChain(spot, spot, expiry, nowMs).filter(
+      (c) => Math.abs(c.strike - spot) <= 10,
+    );
+    const frame = computeSkewbotFrame(
+      {
+        ok: true,
+        provider: 'yehangshe',
+        quotaUsed: 0,
+        timestampMs: nowMs,
+        recvTimestampMs: nowMs + 50,
+        spot,
+        prevClose: spot,
+        frontExpiry: expiry,
+        chains: { [expiry]: sparse },
+      },
+      createEmptySessionState(expiry, expiry),
+      null,
+    );
+    assert.ok(frame.latestPoint.atmStraddleIv !== null && frame.latestPoint.atmStraddleIv > 0);
+    assert.equal(frame.latestPoint.flex.callDealer, null);
+    assert.equal(frame.latestPoint.flex.putDealer, null);
+    assert.equal(frame.latestPoint.flex.fullDealer, null);
+    assert.equal(frame.latestPoint.shear.upsideDealer, null);
+    assert.equal(frame.latestPoint.shear.downsideDealer, null);
+    assert.equal(frame.latestPoint.shear.fullDealer, null);
+  });
+
+  it('keeps Paper & Richness null when zero flow exists, reacts to single-leg trades, and decays with 60s half-life EWMA', () => {
+    const expiry = '2026-12-04';
+    const t0 = Date.UTC(2026, 11, 4, 16, 0, 0);
+    const spot = 6050;
+    const session = createEmptySessionState(expiry, expiry);
+    const makeSnap = (ts: number): SkewbotSpxSnapshotResponse => ({
+      ok: true,
+      provider: 'yehangshe',
+      quotaUsed: 0,
+      timestampMs: ts,
+      recvTimestampMs: ts + 50,
+      spot,
+      prevClose: spot,
+      frontExpiry: expiry,
+      chains: { [expiry]: buildSyntheticChain(spot, spot, expiry, ts) },
+    });
+
+    const p0 = computeSkewbotFrame(makeSnap(t0), session, null).latestPoint;
+    assert.equal(p0.tilt.callPaper, null);
+    assert.equal(p0.tilt.putPaper, null);
+    assert.equal(p0.tilt.callRichness, null);
+    assert.equal(p0.flex.fullPaper, null);
+
+    const t1 = t0 + 5_000;
+    const flow1: SkewbotFlowWindowInput = {
+      windowSec: 60,
+      callBuyUsd: 800_000,
+      callSellUsd: 0,
+      putBuyUsd: 0,
+      putSellUsd: 0,
+      tradeCount: 3,
+      byStrike: [],
+      trades: [
+        { strike: 6075, right: 'CALL', size: 80, txnIv: 0.22, tsMs: t1 - 500 },
+        { strike: 6085, right: 'CALL', size: 60, txnIv: 0.23, tsMs: t1 - 400 },
+      ],
+    };
+    const p1 = computeSkewbotFrame(makeSnap(t1), session, flow1).latestPoint;
+    assert.ok(p1.tilt.callPaper !== null);
+    assert.ok((p1.tilt.callRichness ?? -1) > 0, `expected positive callRichness, got ${p1.tilt.callRichness}`);
+    assert.ok(p1.flex.callPaper !== null);
+
+    let pLate = p1;
+    for (let k = 1; k <= 72; k++) {
+      pLate = computeSkewbotFrame(makeSnap(t1 + k * 5_000), session, null).latestPoint;
+    }
+    assert.ok(
+      Math.abs(pLate.tilt.callRichness ?? 9) < Math.abs(p1.tilt.callRichness ?? 0) * 0.30,
+      `expected EWMA richness decay over 360s: t1=${p1.tilt.callRichness} -> tLate=${pLate.tilt.callRichness}`,
+    );
+  });
+
+  it('enforces Liquidity guardrails (bid < 0.10, |delta| < 0.05, avgSize = 0) and uses eps = 0.5', () => {
     const expiry = '2026-12-04';
     const eventTs = Date.UTC(2026, 11, 4, 15, 0, 0);
     const recvTs = eventTs + 65_000;
     const spot = 7350;
-    const session = createEmptySessionState(expiry, expiry);
-    const contracts = buildSyntheticChain(spot, spot, expiry, eventTs).map((c) => ({
+
+    const zeroSizeContracts = buildSyntheticChain(spot, spot, expiry, eventTs).map((c) => ({
       ...c,
       bidVol: 0,
       askVol: 0,
     }));
-    const snap: SkewbotSpxSnapshotResponse = {
-      ok: true,
-      provider: 'yehangshe',
-      quotaUsed: 0,
-      timestampMs: eventTs,
-      recvTimestampMs: recvTs,
-      spot,
-      prevClose: 7405.98,
-      frontExpiry: expiry,
-      chains: { [expiry]: contracts },
-    };
-    const frame = computeSkewbotFrame(snap, session, null);
-    assert.equal(frame.latestPoint.liquidity.otmCalls, null);
-    assert.equal(frame.latestPoint.liquidity.otmPuts, null);
-    assert.equal(frame.latestPoint.liquidity.itmCalls, null);
-    assert.equal(frame.latestPoint.liquidity.itmPuts, null);
-    assert.equal(frame.latestPoint.eventTimeMs, eventTs);
-    assert.equal(frame.latestPoint.recvTimeMs, recvTs);
+    const fZero = computeSkewbotFrame(
+      {
+        ok: true,
+        provider: 'yehangshe',
+        quotaUsed: 0,
+        timestampMs: eventTs,
+        recvTimestampMs: recvTs,
+        spot,
+        prevClose: 7405.98,
+        frontExpiry: expiry,
+        chains: { [expiry]: zeroSizeContracts },
+      },
+      createEmptySessionState(expiry, expiry),
+      null,
+    );
+    assert.equal(fZero.latestPoint.liquidity.otmCalls, null);
+    assert.equal(fZero.latestPoint.liquidity.otmPuts, null);
+    assert.equal(fZero.latestPoint.liquidity.itmCalls, null);
+    assert.equal(fZero.latestPoint.liquidity.itmPuts, null);
+    assert.equal(fZero.latestPoint.eventTimeMs, eventTs);
+    assert.equal(fZero.latestPoint.recvTimeMs, recvTs);
+
+    const tYears = expiryToYears(expiry, eventTs, 0);
+    const controlled = buildSyntheticChain(spot, spot, expiry, eventTs).map((c) => {
+      if (c.right === 'CALL' && c.strike > spot) {
+        const d = bsDelta(spot, c.strike, tYears, 0.18, 'CALL');
+        if (d >= 0.08 && d <= 0.45) {
+          return { ...c, bidPrice: 1.9, askPrice: 2.1, bidVol: 4, askVol: 4 };
+        }
+        return { ...c, bidPrice: 0.05, askPrice: 0.15, bidVol: 100, askVol: 100 };
+      }
+      return c;
+    });
+    const fCtrl = computeSkewbotFrame(
+      {
+        ok: true,
+        provider: 'yehangshe',
+        quotaUsed: 0,
+        timestampMs: eventTs,
+        recvTimestampMs: recvTs,
+        spot,
+        prevClose: 7405.98,
+        frontExpiry: expiry,
+        chains: { [expiry]: controlled },
+      },
+      createEmptySessionState(expiry, expiry),
+      null,
+    );
+    // relSpreadPct = (0.2 / 2.0) * 100 = 10%, denom = sqrt(4) + 0.5 = 2.5 => exact 4.0
+    assert.ok(
+      Math.abs((fCtrl.latestPoint.liquidity.otmCalls ?? 0) - 4.0) < 0.05,
+      `expected otmCalls ~4.0, got ${fCtrl.latestPoint.liquidity.otmCalls}`,
+    );
   });
 });
