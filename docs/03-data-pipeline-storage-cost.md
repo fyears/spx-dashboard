@@ -1,0 +1,241 @@
+# 03 · 数据采集管道、存储分层、定时调度与运行成本
+
+本文档从**数仓工程师与系统架构师**视角，完整拆解本仓库全部上游数据源依赖（Futu vs Yehangshe、REST vs WebSocket）、长期流式 vs CronJob 调度机制、D1 热库与 R2 双时态冷库最终存储资产，以及各云资源与三方 API 的精细化运行成本模型。
+
+---
+
+## 1. 全链路数据架构图
+
+```mermaid
+flowchart LR
+  subgraph Upstream["上游数据源 (Futu & Yehangshe)"]
+    YHS_WS["Yehangshe WS (/v1/stream + /v1/flow/stream)"]
+    YHS_REST["Yehangshe REST (api.yehangshe.com)"]
+    FUTU_WS["Futu Cloud WS (wss://webapi-quote.futunn.com/ws)"]
+    FUTU_REST["Futu Cloud REST (webapi.futunn.com)"]
+  end
+
+  subgraph DO["MarketCollectorDO (24x5 内存引擎 + 状态机)"]
+    Agg["WsBarAggregator (1m OHLCV 成棒)"]
+    Skew["5s Skewbot + Flow Pulse 计算"]
+    Buf["流式 R2 缓冲 (5流, 5m 或 50k行/8MB 刷)"]
+  end
+
+  subgraph Cron["Worker Cron (*/15 * * * *)"]
+    Watchdog["每15m /internal/watchdog"]
+    Exporter["每小时 :15 D1->R2 增量导出器 (6流)"]
+  end
+
+  subgraph HotD1["Cloudflare D1 热库 (在线查询)"]
+    DB1["DB: bars, daily_mappings, atm_straddle_1m, skewbot_points, key_levels, accounts, kv_store, instruments"]
+    DB2["HEATMAP_DB: heatmap_buckets (Codec v1/v2), opening_dealer_gex"]
+    DB3["VISITS_DB: visit_hourly, auth_rate_limit"]
+  end
+
+  subgraph ColdR2["Cloudflare R2 永久双时态数仓 (Gzip NDJSON)"]
+    R2Stream["流式冷存: nbbo / flow / ticks / heatmap / skewbot"]
+    R2D1["确定性镜像: bars_1m / bars_1d / daily_mappings / atm_straddle_1m / opening_dealer_gex / key_levels"]
+  end
+
+  YHS_WS -->|"04:00-20:05 ET: SPX/股票/26合约NBBO/0DTE Flow"| DO
+  YHS_REST -->|"09:31-16:15 ET: 5m Heatmap + 开收盘 GEX"| DO
+  FUTU_WS -->|"19:58-04:02 ET: 夜盘 SPY/QQQ/ES/NQ/个股"| DO
+  FUTU_REST -->|"5m 增量 ES/NQ/SPX/NDX + 16:05 EOD 日线/映射"| DO
+
+  DO -->|"30s 刷盘: 1m K线 & skewbot_points"| DB1
+  DO -->|"60s/5m 刷盘: heatmap_buckets & opening_dealer_gex"| DB2
+  DO -->|"5m 或阈值满刷: Gzip NDJSON"| R2Stream
+
+  Cron --> Watchdog
+  Watchdog --> DO
+  Cron --> Exporter
+  DB1 -->|"按 updated_at 水位/摘要增量扫描"| Exporter
+  DB2 -->|"opening_dealer_gex 增量扫描"| Exporter
+  Exporter -->|"幂等覆盖/清理"| R2D1
+```
+
+---
+
+## 2. 上游数据源与协议依赖矩阵（Futu vs Yehangshe · REST vs WS）
+
+系统同时接入 **富途云端 OpenAPI（Futu）** 与 **夜航社（Yehangshe / Nightwatch）**，各品类严格按能力边界与成本最优分工：
+
+| 数据品类 | 依赖平台 | 传输协议 | 触发载体 | 关键职责与独占性说明 |
+| --- | --- | --- | --- | --- |
+| **CME 指数期货 1m**（`US.ESmain`, `US.NQmain`） | **Futu 独占** | REST (`history-kline`) + 夜盘 WS | DO 5m 定时同步 / Engine | 夜航社无期货标的；Futu 为期货唯一真实来源 |
+| **美股现金指数 1m**（`US..SPX`, `US..NDX`） | **Futu（主）+ YHS（SPX 实时）** | Futu WS/REST + YHS WS `index-price` | DO / Engine | `NDX` 仅 Futu；`SPX` 成分股真实成交量仅 Futu 拥有（YHS 指数成交量为 0，切回 Futu 自动触发 `repairZeroVolumeIndexBarsFromFutu` 回补） |
+| **ETF & 个股 1m**（`SPY/QQQ` + Watchlist + 任意个股） | **双源协同** | YHS WS `stock-trades` & REST `ohlc`/`bars`；Futu WS `quote`/`ticker` & REST `ext=[1,2]` | DO / `/api/futu/ws` / `StockFeed` | **YHS 覆盖 04:00–20:05 ET**（盘前+常规+盘后，0 credits WS）；**Futu `ext=2` 独占 20:00–04:00 ET 美股夜盘** |
+| **官方日线**（`ktype=2`） | **Futu（6 标的）+ YHS（SPX/SPY/QQQ/个股）** | REST | DO EOD (`16:05–16:45 ET`) / `/api/daily` | 双源共享 `bars (ktype=2)`；均统一对齐至美东零点（`etDateToMidnightEpochSec`）以主键去重 |
+| **SPXW 0DTE 26 合约实时 NBBO** | **Yehangshe 独占** | WS (`/v1/stream` 频道 `option-quotes`) | DO RTH (`09:28–16:02 ET`) | 0 credits 实时推流驱动 DO Skewbot（5s 帧）与 DO 1m ATM Straddle；**全量原始 NBBO 仅入 R2** |
+| **SPX 0DTE 期权订单流**（Taker / Sweep） | **Yehangshe 独占** | WS (`/v1/flow/stream` 频道 `flow`) | DO RTH (`09:28–16:02 ET`) | 0 credits `kind="order"` 推流驱动 Flow Pulse 四门评分与 Skewbot `paperIv`/`Taker`；**全量订单流仅入 R2** |
+| **Dealer Heatmap 5m Top-20** | **Yehangshe 独占** | REST (`/v1/derived/heatmap/{ticker}/snapshot` & `/history`) | DO 60s 轮询（每 5m 边界）/ 手动或脚本回填 | 1 credit/snapshot（`ETag` 304 与 503 为 0 credit）；10 credits/非空历史页 |
+| **开盘/收盘 1m Dealer GEX** | **Yehangshe 独占** | REST (`dealer-gex/{ticker}/history-1m` & `/live`) | DO `09:32–16:15` & `16:00–16:08 ET` / 手动接口 | 开盘 GEX DO 调 `history-1m`（10 credits），收盘 GEX 调 `/live`（1 credit） |
+| **1m ATM 0DTE Straddle 历史补录 & Node 录制** | **Futu（补录/Node）+ YHS NBBO（DO 实时）** | Futu REST (`history-kline`, `stock-quote`)；DO NBBO 内存聚合 | DO 60s（SPX）/ `/api/straddle/{fill,live,record-live}` | Futu 实时录制走 `stock-quote`（不扣 `history-kline` 唯一标的额度）；历史补录走期权合约 `history-kline` |
+| **Skewbot 多期限链路 & Futu 兜底** | **Futu** | REST (`option-expiration`, `option-chain`, `quote/snapshot`) | `/api/skewbot/spx/{expirations,snapshot}` | 当使用 `/skewbot` 查看远月到期日、Term 曲线或非 DO 模式时，由 Futu REST 按需拉取 |
+| **历史单张期权 1m NBBO 查询** | **Yehangshe** | REST (`/v1/options/contract-quote-history/{contract}`) | Worker `/api/yehangshe/option-quote-history` & Python 脚本 | 服务端加密 Key 代理查询或离线回测下载（约 `79 units/合约·交易日`） |
+
+### 2.1 时间戳规范对齐（数仓关键一致性）
+* **Futu 日内 K 线**：富途 REST 返回 `time_key` 为柱体**右端点（收盘时间）**；[`server/futuRest.ts`](../server/futuRest.ts) 的 `normalizeFutuKlineTimeSec()` 自动减去周期秒数（1m 减 `60s`），对齐为**左端点（开盘时间）**。
+* **Yehangshe & `WsBarAggregator`**：原生采用柱体**左端点**，与修正后的 Futu 1m 完全一致，可直接通过主键 `(symbol, ktype, time_sec)` 无缝融合去重。
+* **日线 `ktype=2`**：YHS 返回的 `bar_at` 通过 `etDateToMidnightEpochSec()` 归一为美东 `00:00:00 ET` 的 UTC 秒级时间戳，与 Futu 日线 `time_sec` 严格一致。
+
+---
+
+## 3. 长期流式、定时轮询与 CronJob 调度体系
+
+### 3.1 美东市场时间窗口状态机（[`server/marketSchedule.ts`](../server/marketSchedule.ts)）
+
+所有交易日判定基于 [`shared/usHolidays.ts`](../shared/usHolidays.ts)（内置 2026–2027 年美股休市日）。DO 的清醒/休眠切换与任务触发严格受以下 ET 窗口控制：
+
+| 窗口 / 状态函数 | 美东时间范围（ET） | 适用日 | 触发动作 |
+| --- | --- | --- | --- |
+| `isYehangsheHours` (`EXTENDED`/`RTH`) | `04:00:00 – 20:05:59` | 交易日 | DO 唤醒；直连 YHS `/v1/stream`（`index-price` + `stock-trades`）；断开 Futu Overnight WS |
+| `isRth` (`RTH`) | `09:28:00 – 16:02:59` | 交易日 | 叠加订阅 YHS `option-quotes`（26 个 SPXW 0DTE 合约）+ 开启 YHS `/v1/flow/stream` + 每分钟写 SPX ATM Straddle + 5s 计算 Skewbot/FlowPulse |
+| `isHeatmapWindow` | `09:31:00 – 16:15:59` | 交易日 | DO 按 5m 边界错峰抓取 `heatmapWatchlist` 12 标的快照（带 15s 归档偏移 `nowMs - 15_000`） |
+| 开盘 / 收盘 Dealer GEX | `09:32 – 16:15`（开）<br>`16:00 – 16:08`（收） | 交易日 | DO 每 60s 批量补全当日尚无记录的标（开盘每批最多 3 标，收盘最多 4 标） |
+| `isFutuOvernight` (`OVERNIGHT`) | `00:00 – 04:02`（早）<br>`19:58 – 23:59`（次日为交易日） | 美股交易夜 | 若已授权 Futu OAuth：DO 保持唤醒并连 Futu WS（`SPY/QQQ/ES/NQ`+个股）；否则 DO 休眠 |
+| `isCmeFuturesSyncWindow` | `00:00 – 17:24` & `18:00 – 23:59` | 交易日 / 次日交易日 | DO 每 5m 通过 Futu REST 增量同步 `US.ESmain` 与 `US.NQmain`（避开 `17:25–17:59` 维护） |
+| `isFutuIndexSyncWindow` | `09:31 – 16:10` | 交易日 | DO 每 5m 通过 Futu REST 同步 `US..SPX` 与 `US..NDX` 真实成交量 1m K 线 |
+| `isFutuEodSyncWindow` | `16:05 – 16:45` | 交易日 | DO 执行一次 EOD：修补指数零成交量日期 + 同步 6 标的 `ktype=2` 日线 + 重算并写 `daily_mappings` |
+| `CLOSED` | 休市时段 | 周末 / 节假日 / 未授权夜盘 | DO 清空内部定时器、断开上游 WS、全量刷写 D1 与 R2 后设下一次 Alarm（`03:58 ET` 或 `19:58 ET`）进入 **Hibernation 休眠（0 算力成本）** |
+
+### 3.2 长期流式连接（Durable Object）
+[`server/collectorDo.ts`](../server/collectorDo.ts) 在活跃期维持以下长连：
+1. **Yehangshe `/v1/stream`**：优先用 `fetch` 携带 `Authorization: Bearer <key>` + `Sec-WebSocket-Extensions: permessage-deflate` 发起 101 升级；失败则回退 `POST /v1/stream/token` 换取 10 分钟短期令牌以子协议 `['dataplus-v1', token]` 连接。RTH 内按当前 `latestSpot` 选取 `[-65, -40, -25, -15, -10, -5, 0, +5, +10, +15, +25, +40, +65]` 共 13 个行权价 × Call/Put = **26 个 SPXW 0DTE 合约**；当现货偏离中心行权价 `>= 15 pt` 时自动增量 `unsubscribe` / `subscribe`。
+2. **Yehangshe `/v1/flow/stream`**：仅 RTH 连接，订阅 `channel: 'flow', tickers: ['SPX'], expirations: [today], kind: 'order'`。
+3. **Futu Overnight WS**：仅在 `isFutuOvernight && hasFutuOAuth` 时开启，订阅 `['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain']` 及 `spotWatchlist` 中全部个股的 `quote` 与 `ticker`。
+4. **DO Hibernation WS Hub (`/api/ws/live`)**：面向浏览器提供 `ticks`, `skewbot`, `flow`, `heatmap`, `status` 五频道广播。配置 `WebSocketRequestResponsePair('ping', 'pong')` 使浏览器保活心跳完全不唤醒 DO JS 线程。
+
+### 3.3 DO 内部周期定时器 vs Worker CronJob
+
+| 调度机制 | 周期 / 表达式 | 核心执行内容 |
+| --- | --- | --- |
+| **DO 快定时器 (`onFast5sTick`)** | `5s` | 累计 `dailyStats.activeSec`；检查期权中心行权价；从 `nbboBook`（180s 新鲜度）+ 60s `recentFlowEvents` 计算 Skewbot Frame，写 `pendingD1Skewbot`、`skewbot` R2 缓冲并广播；更新 `flowPulseGenerations`（保留 16m / 180 帧）计算并广播 Flow Pulse |
+| **DO D1 刷盘器 (`flushD1Batches`)** | `30s` | 将 `WsBarAggregator` 中到期闭合并含 `dirty` 开盘分钟的 1m K 线写入 D1 `bars`；将 `pendingD1Skewbot` 批量写入 D1 `skewbot_points` |
+| **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① RTH 每分钟采集 1 条 `SPX` ATM Straddle 写入 `atm_straddle_1m`；② Heatmap 窗口按 5m 边界轮询 12 标的（并发 4）；③ `09:32–16:15` / `16:00–16:08` 补开收盘 GEX；④ 每 `5 分钟` 触发一次 `syncFutuRestIfDue`；⑤ 每 `5 分钟`（或流缓冲满 `50,000` 条 / `8 MB` 提前）刷写 R2 流式对象；⑥ 持久化 `dailyStats` 并广播 `status` |
+| **DO Alarm 看门狗** | 活跃 `60s` / 休眠至开盘前 2m | 活跃态每 60s 续约一次 `setAlarm(now + 60_000)` 防止 DO 意外回收；休眠态设置下一 `03:58 ET`（或有 Futu OAuth 时的 `19:58 ET`）精确唤醒 |
+| **Worker Cron Trigger** | `*/15 * * * *`（[`wrangler.toml`](../wrangler.toml)） | 每次触发做两件事：<br>1. `POST https://collector/internal/watchdog`：兜底唤醒/校验 DO 调度状态。<br>2. `runHourlyD1ArchiveIfDue()`：每小时 `:15` 分运行 D1 → R2 增量归档（若上轮触发 `maxPartitions=80` 限额留下 `resumeCursor`/`fullRunActive` 积压，则 `:30/:45/:00` 自动续跑；否则非 `:15` 时段直接跳过，0 R2 PUT） |
+
+---
+
+## 4. 存储分层与最终持久化资产清单（D1 热库 vs R2 冷库）
+
+系统采用经典的 **Lambda / Kappa 混合双层存储架构**：**D1 存低延迟可查询热数据（最近实时表 + 压缩热力图 + 状态鉴权）**，**R2 存不可变双时态原始流与全量确定性冷备份**。
+
+### 4.1 Cloudflare D1 热库（3 库共 12 张表）
+
+#### A. 行情主库 `DB`（示例名 `spx-dashboard-db`，[`server/store/schema.sql`](../server/store/schema.sql)）
+
+| 表名 | 主键 | 存储内容与数仓工程规则 |
+| --- | --- | --- |
+| `instruments` | `(symbol)` | 默认 6 核心标的 + 自动注册的单股元数据（`asset_class`, `underlying`, `extended_time`, `tick_size`） |
+| `bars` | `(symbol, ktype, time_sec)` | **严禁写入任何拟合 K 线**（`upsertBars` 强制过滤 `synthetic=true`）。`ktype=1`（1m）/ `2`（日线）。单条 SQL 严格限制 `8行×12列=96参数`（低于 D1 100 参数硬限）。写入优先级：`%-partial (rank 1) < %-ws-1m (rank 2) < 官方REST (rank 3)`，且同 rank 3 下零成交量不覆盖已有正成交量（保护 SPX/NDX 成分股真实成交量）。`trade_date`：指数用自然美东日期，期货/ETF 1m 用 CME 18:00 ET 换日规则（`computeTradeDate`）。含 `recv_ts_ms` 双时态列 |
+| `daily_mappings` | `(index_symbol, trade_date)` | 标普/纳指双族每日 `basis` (`ES-SPX`/`NQ-NDX`) 与 `ratio` (`SPX/SPY`/`NDX/QQQ`) 及来源（`live-aligned` / `daily-close` / `carried`） |
+| `kv_store` | `(key)` | 运行时轻量 KV 状态，已知 Key：`r2_d1_archive_state_v1`（D1→R2 水位游标）、`futu_oauth_pending:<state>`（PKCE 临时状态）、`yhs_ws_lease[:<scopeHash>]`（WS 租约） |
+| `key_levels` | `(symbol, trade_date, price)` | 每日关键价位点位表（`role`, `strength`, `direction`, `kind`），Core 与 `extensions/*` 共用 |
+| `atm_straddle_1m` | `(ticker, time_sec)` | 1m 0DTE（单股取最近周五）ATM 跨式期权价格与 IV（来自 `do-nbbo` / `futu-live` / `futu-1m`），含 `event_ts_ms`, `recv_ts_ms` |
+| `skewbot_points` | `(session_date, front_expiry, time_sec)` | DO 每 5s 或前端保存的完整 `SkewbotSeriesPoint` JSON 快照（每 15s 嵌入 `curveSnapshot`/`termSnapshot`），含 `event_ts_ms`, `recv_ts_ms` |
+| `accounts` | `(username)` | 用户账号、PBKDF2 密码哈希、AES-256-GCM 加密的 YHS 双 Key 与 Futu OAuth JSON、个人 Watchlist JSON |
+
+#### B. 热力图专库 `HEATMAP_DB`（示例名 `spx-heatmap-db`，[`server/store/heatmapSchema.sql`](../server/store/heatmapSchema.sql)）
+
+| 表名 | 主键 | 存储内容与压缩编码 |
+| --- | --- | --- |
+| `heatmap_buckets` | `(ticker, interval_sec, time_sec, expiration)` | 1m/5m Dealer GEX 分布桶。使用 [`shared/heatmapCodec.ts`](../shared/heatmapCodec.ts) 将 `(strike, gex)` 数组按行权价升序编码为 Base64：`codec=1`（`[0x01][uint16 count]` + `uLEB128 增量美分` + `float32 LE GEX`）；当 cell 数 `>=44` 时自动启用 `codec=2`（`deflate-raw` 压缩）。单条 SQL 写入 `7行×14列=98参数`。含运行时补列 `published_ts_ms`, `recv_ts_ms` |
+| `opening_dealer_gex` | `(ticker, session_date)` | 每个交易日 09:31 ET 开盘 1m 与 16:00 ET 收盘 0DTE Dealer GEX 汇总（`total_gex_usd`, `gamma_flip_usd`, `king_strike_usd`, `call_wall_strike_usd`, `put_wall_strike_usd`, `regime`），含运行时补列 `recv_ts_ms`, `close_recv_ts_ms` |
+
+#### C. 访客与限流专库 `VISITS_DB`（示例名 `spx-visits-db`，[`server/store/visitsSchema.sql`](../server/store/visitsSchema.sql)）
+
+| 表名 | 主键 / 表特性 | 存储内容 |
+| --- | --- | --- |
+| `visit_hourly` | `(hour_ts, ip, ua, country, action, username)` · `WITHOUT ROWID` | 按 UTC 整点聚合的访客与账号动作计数，节省约 30–40% B-Tree 空间 |
+| `auth_rate_limit` | `(key)` · `WITHOUT ROWID` | 登录防爆破计数与锁定截止时间戳（`ip:<ip>` 与 `__global__`） |
+
+### 4.2 Cloudflare R2 永久双时态数仓（`ARCHIVE_R2` / `spx-market-archive`，共 11 个数据流）
+
+所有写入 R2 的对象均为 **Gzip 压缩的 NDJSON（`Content-Type: application/x-ndjson`, `Content-Encoding: gzip`）**，每行及对象 `customMetadata` 均携带严格防前视偏差的双时态字段：`event_ts_ms`（事件/行情发生时间）与 `recv_ts_ms`（服务器实际接收时间）。
+
+#### A. DO 实时流式归档（5 个只增不改 Append-Only 流，[`server/r2Archive.ts`](../server/r2Archive.ts)）
+对象 Key 格式：`{stream}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`（按 `minRecvTs` 的美东日期与小时分区）。
+
+| 流名称 | 涵盖标的 | 采集频率与过滤规则 | 最终落地内容（JSON 行） |
+| --- | --- | --- | --- |
+| `nbbo` | `SPX`（由 `SPXW` 归一） | RTH 实时流，仅当 `bid/ask` 变化或距上次归档 `>= 250ms` 时落缓冲（降频防冗余） | **仅 R2 独有（未进 D1）**：26 合约精确 `c` (OCC), `b`, `a`, `m`, `bs`, `as`, `event_ts_ms`, `recv_ts_ms` |
+| `flow` | `SPX` + Watchlist | RTH `/v1/flow/stream` 全量 `premium_usd > 0` 订单流逐条落缓冲 | **仅 R2 独有（未进 D1）**：完整上游订单流原始字段 + `event_ts_ms`, `recv_ts_ms` |
+| `ticks` | `SPX` + Watchlist + 夜盘期货 | 逐笔 Spot / Stock / Future Tick 全量入缓冲 | **仅 R2 独有（未进 D1）**：`ticker`, `symbol`, `price`, `size`, `event_ts_ms`, `recv_ts_ms` |
+| `heatmap` | `heatmapWatchlist`（12 标的） | 每 5m 抓取到新快照时全量落缓冲 | 完整未二进制压缩的原始 `{ strike, gex }[]` 明文明细 + `spot_usd` + 双时态 |
+| `skewbot` | `SPX` | RTH 每 5s 同步落缓冲 | 完整 `SkewbotSeriesPoint`（含 `fdvRaw/Smoothed`, `tilt`, `flex`, `shear`, `liquidity`, `flow`, 15s 快照） |
+
+#### B. Cron 每小时确定性 D1 镜像归档（6 个幂等覆盖流，[`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts)）
+每小时 `:15` 按 `updated_at` 增量水位（带 `10s` 时钟偏移安全窗）或摘要比对扫描 D1，按确定性分区 Key 覆盖写入 R2：
+
+| 流名称 | 源 D1 表 | 分区粒度与确定性 Key 模板 | 特殊数仓净化规则 |
+| --- | --- | --- | --- |
+| `bars_1m` | `DB.bars (ktype=1)` | 按日：`bars_1m/{TICKER}/{YYYY-MM-DD}/bars_1m-{TICKER}-{YYYYMMDD}.ndjson.gz` | **严格过滤 `source NOT LIKE '%-partial'` 且 `time_sec < openMinuteCutoffSec`**（绝不导出未收盘分钟） |
+| `atm_straddle_1m` | `DB.atm_straddle_1m` | 按日：`atm_straddle_1m/{TICKER}/{YYYY-MM-DD}/atm_straddle_1m-{TICKER}-{YYYYMMDD}.ndjson.gz` | 按 `(ticker, session_date)` 整日覆盖 |
+| `bars_1d` | `DB.bars (ktype=2)` | 按年：`bars_1d/{TICKER}/{YYYY}/bars_1d-{TICKER}-{YYYY}.ndjson.gz` | 按 `(symbol, year)` 整年导出 |
+| `daily_mappings` | `DB.daily_mappings` | 按年：`daily_mappings/{TICKER}/{YYYY}/daily_mappings-{TICKER}-{YYYY}.ndjson.gz` | 按 `(index_symbol, year)` 整年导出 |
+| `opening_dealer_gex` | `HEATMAP_DB.opening_dealer_gex` | 按年：`opening_dealer_gex/{TICKER}/{YYYY}/opening_dealer_gex-{TICKER}-{YYYY}.ndjson.gz` | 涵盖开盘 + 收盘 GEX 字段 |
+| `key_levels` | `DB.key_levels` | 按年：`key_levels/{TICKER}/{YYYY}/key_levels-{TICKER}-{YYYY}.ndjson.gz` | 基于 `COUNT(*):MAX(updated_at)` 摘要比对；若某年分区点位被用户全部删除，自动调用 `bucket.delete(key)` 清理 R2 |
+
+> [!NOTE]
+> **哪些 D1 数据不会通过 Cron 导出到 R2？**
+> - `skewbot_points` 与 `heatmap_buckets` 已在 DO 生成时通过流式管道直接全量入 R2（`skewbot/` 与 `heatmap/`），故 Cron 导出器不重复导出这两张表。
+> - `accounts`、`kv_store`、`instruments`、`visit_hourly`、`auth_rate_limit` 属敏感凭证或运维审计数据，严禁归档至 R2。
+
+---
+
+## 5. 运行成本与额度消耗精算（按单交易日 & 21 交易日/月）
+
+基于 [`server/collectorDo.ts`](../server/collectorDo.ts) 与 [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts) 源码的实测逻辑及默认值（12 个默认 Watchlist 标的：`SPX, SPY, QQQ, AAPL, MSFT, NVDA, AMZN, GOOGL, META, TSLA, SNDK, MU`）：
+
+### 5.1 Cloudflare 基础设施成本（Workers Paid `$5/月` 套餐基准）
+
+| 资源维度 | 免费/套餐内含额度 | 单交易日实际估算（典型值） | 月度实际估算（21 交易日 + 周末空闲） | DO 安全熔断硬上限 | 预期超额费用 |
+| --- | --- | --- | --- | --- | --- |
+| **Workers 请求** | `1,000 万次 / 月`（Paid 含） | Cron `96 次/日` + 浏览器交互数百~数千次 | `~5万 ~ 20万 次 / 月` | — | **\$0** |
+| **Durable Object Active Duration** | `400,000 GB-s / 月`（128 MB 实例即 ~312.5 万秒 ≈ 868 小时/月） | 仅 YHS 时段(16h)：`57,600s`；开 Futu 夜盘(24h)：`86,400s` | 16h/日：`~1.21M s` ≈ `151k GB-s`<br>24×5：`~1.87M s` ≈ **`234k GB-s`** | `activeSecLimit = 86,400 / 日` | **\$0**（低于 400k 限额；若长期开 2 实例则会超） |
+| **D1 写入行数** | `5,000 万行写 / 月`（Paid 含） | `bars` 1m(~1.2万) + `skewbot_points`(~4.7k) + `straddle`(390) + `heatmap`(~2.8k) + `futu`(~1.5k) ≈ **2万 ~ 5万 行/日** | **45万 ~ 110万 行 / 月** | `d1RowsLimit = 80,000 / 日` | **\$0**（占限额 `< 3%`） |
+| **D1 读取 & 存储** | `250 亿行读 / 月`，`5 GB` 存储 | 看板查询 + 小时归档扫描（带索引） | 远低于限额；Heatmap 已二进制压缩（`codec=2`） | — | **\$0** |
+| **R2 Class A (PUT / LIST)** | `100 万次 / 月`（免费层） | 流式（5m×12h/24h 分桶×多 ticker）：`~2,700 ~ 3,800 PUT/日` + 小时 D1 导出：`~300 ~ 600 PUT/日` ≈ **3,000 ~ 4,500 PUT/日** | **6.5万 ~ 9.5万 次 / 月** | `r2PutsLimit = 25,000 / 日` | **\$0**（占限额 `< 10%`） |
+| **R2 存储与出站流量** | `10 GB / 月`存储，出站 `\$0` | 全部经过 Gzip 压缩（流式 + 镜像合计约 `数 MB ~ 十余 MB / 日`） | 约 `100 ~ 400 MB / 月`（视 Flow/NBBO 活跃度） | 浏览器上传单文件上限 `32 MB` | **\$0** |
+
+> [!TIP]
+> **为什么 R2 流式 PUT 数量可控？** 虽然按 12 个 ticker 分区，但 DO 默认每 `5 分钟`（300s）才刷写一次 `archiveBuffers`（`R2_FLUSH_INTERVAL_MS = 300_000`），而非每秒写一次。每轮最多约 12~15 个 PUT，16h~24h 累计仅 ~3,000 次/日。若需进一步压缩 PUT 次数，可将 `R2_FLUSH_INTERVAL_MS` 调大至 10m~15m。
+
+### 5.2 上游三方 API 额度与限流消耗
+
+#### A. 夜航社（Yehangshe）额度与流量账单
+
+1. **WebSocket 流式通道（`0 credits`）**：
+   - DO 连接 `/v1/stream`（`index-price` + `stock-trades` + RTH 26 个 `option-quotes`）与 `/v1/flow/stream` 均 **消耗 0 credits**。
+   - **唯一硬约束是出口带宽**：夜航社上游存在每日 **20 GB** 出口流量限制（超限返回错误码 `4009`）；DO 侧在 [`server/collectorDo.ts`](../server/collectorDo.ts) 主动设置了 `estEgressLimitBytes = 15 GB / 日`（15 × 1024³）安全熔断线，并统计精确消息字节数（含 `streamEgressBytes` / `flowEgressBytes`）。遇到 `4409`（连接限流）自动退避 `30s`。
+2. **DO 后台自动 REST 轮询（默认 12 标的 vs 精简 3 标的）**：
+   - **5m Heatmap Snapshot**：RTH `09:35–16:00 ET` 共 `78` 个 5m 桶 × `1 credit`（有 `ETag` 保护，未更新 `304` 与 `503` 为 `0 credit`）= **`78 units / 标的·日`**。
+     - 12 标的：`12 × 78 = 936 units / 日`（约 `19,656 units / 月`）。
+     - 3 标的（仅 `SPX, SPY, QQQ`）：`3 × 78 = 234 units / 日`。
+   - **Opening Dealer GEX**：[`server/collectorDo.ts`](../server/collectorDo.ts) `pollOpeningDealerGexBatch` 调用 `fetchOpeningDealerGex1m`（`/history-1m` 第 1 页，**`10 units / 标的·日`**，每个交易日每标的最多成功拉 1 次后写入 `openingGexChecked` 集合去重）。
+     - 12 标的：`12 × 10 = 120 units / 日`。
+     - *架构优化空间*：[`server/engine.ts`](../server/engine.ts) 已实现在 `09:31:05–09:31:59 ET` 优先调 `/live`（仅 `1 unit`），而 `collectorDo.ts` 目前固定调 `history-1m`（`10 units`）；若改用 `/live` 窗口探测，每天可再省 `108 units / 日`（`~2,268 units / 月`）。
+   - **Closing Dealer GEX**：`16:00–16:08 ET` 调 `/live`，**`1 unit / 标的·日`** → 12 标的 = `12 units / 日`。
+   - **RTH 启动 Spot 兜底**：`fetchIndexPriceNow('SPX')` 仅当 `latestSpot` 为空时调用一次 = `0~1 unit / 日`。
+   - **DO 自动 REST 合计**：
+     - **默认 12 标的观察列表**：约 **`1,068 units / 交易日`（约 `22,428 units / 月`）**。
+     - **精简 3 标的（`SPX, SPY, QQQ`）**：约 **`267 units / 交易日`（约 `5,607 units / 月`）**。
+3. **其余按需/脚本 REST 单价参考**：
+   - `GET /v1/discover`（查余额）：**0 units**
+   - `POST /v1/stream/token`（换流 Token）：**0 units**
+   - `GET /v1/stocks/ohlc/{ticker}?candle_size=1m`（最近 400 根含盘前后）：**1 unit / 次**
+   - `GET /v1/derived/heatmap/{ticker}/history`（历史回填分页）：**10 units / 非空页**（空页 0 units，404 0 units）
+   - `GET /v1/options/contract-quote-history/{contract}`（单合约日内 1m NBBO）：**约 79 units / 合约·日**
+
+#### B. 富途云端（Futu OpenAPI）额度与限频消耗
+1. **认证与费用**：只读 `scope=quote:read` 授权，无按次计费 credits，但受**接口限频（错误码 `-12011` / `-12009`）**及富途账号级别的 **`history-kline` 历史唯一标的数量额度**约束。
+2. **DO 自动同步消耗**：
+   - 日内 `5m` 增量：仅同步 `US.ESmain`, `US.NQmain`（全天 CME 窗口）与 `US..SPX`, `US..NDX`（RTH 窗口，先试免费 `cur-kline`，无数据才退回 `history-kline`），每次间隔 `120ms`。
+   - 收盘 EOD：仅固定对 **6 个核心标的**（`SPX, ESmain, SPY, NDX, NQmain, QQQ`）调 `history-kline` 拉日线及修补零量指数日。**固定仅占用 6 个 `history-kline` 唯一标的额度**。
+3. **ATM Straddle 额度差异（重要约束）**：
+   - **RTH 实时录制**（DO NBBO 或 `POST /api/straddle/record-live` / `GET /api/straddle/live`）：Futu 模式走 `POST /api/v1.0/quote/stock-quote`，**消耗 0 个 `history-kline` 标的额度**。
+   - **历史补录**（`POST /api/straddle/fill`）：需按行权价逐个查询历史 0DTE 期权合约的 `history-kline`，**每张期权合约都会消耗 1 个 Futu 历史 K 线唯一标的额度**，且以 `350ms` 节流防 `-12011` 限频（遇限频立即停止本轮并返回 `retryAfterSec: 15`）。前端可通过「自动补跨式」开关控制。
+4. **Skewbot Futu 兜底**：使用 `option-expiration`（缓存 15m）+ `option-chain`（缓存 10m）+ `POST /api/v1.0/quote/snapshot`（每批 180 合约、间隔 250ms），**0 `history-kline` 额度消耗**。
+5. **任意单股切换 (`StockFeed`)**：Futu 模式下每查看 1 只未缓存个股，对 `ext=[1, 2]` 调用 `cur-kline` + `stock-quote` + `market-state` + 10 分钟缓存日线（仅在查日线或历史向左翻页时调用 `history-kline`）。

@@ -1,196 +1,200 @@
-# SPX Dashboard — 美股指数 / 期货 / ETF 24h 纯云端实时行情与复盘终端
+# SPX Dashboard — 美股指数 / 期货 / ETF / 个股 24h 云端行情与期权微结构量化终端
 
-基于 **TypeScript + Web Standards (`WebSocket` / `fetch` / `crypto.subtle`) + TradingView `lightweight-charts` v5 + 富途云端 OpenAPI（零本地客户端）** 构建的美股 **标普系（`SPX / ESmain / SPY`）与纳指系（`NDX / NQmain / QQQ`）** 24 小时融合行情、动态三坐标价格对照、纯真实历史数据库与本地极速复盘终端（兼容 **Cloudflare Worker + D1** 与 **VPS 自部署 + SQLite/D1**）。
+基于 **TypeScript + Web Standards (`WebSocket` / `fetch` / `crypto.subtle`) + TradingView `lightweight-charts` v5 + 双云端数据源（Futu OpenAPI + 夜航社 Nightwatch）** 构建的美股 **标普系（`SPX / ESmain / SPY`）、纳指系（`NDX / NQmain / QQQ`）与任意美股个股（`US.<TICKER>`）** 24h 融合行情、期权微结构量化与双时态冷热数仓终端（兼容 **Cloudflare Worker + Durable Object + 3×D1 + R2** 与 **Node.js VPS SQLite / D1 HTTP**）。
+
+> [!NOTE]
+> 本文档面向快速上手、功能概览与本地/云端部署指引。关于全局拓扑、鉴权密码学、11 条数仓流水线与成本模型、Skewbot/Flow Pulse 公式推导、跨标的换算细节及代码变更同步规范，请参阅：
+> - **AI Agent 与开发者规范入口**：[`AGENTS.md`](./AGENTS.md)
+> - **架构与数仓深度文档目录**：[`docs/README.md`](./docs/README.md)（涵盖 [01 架构总览](./docs/01-architecture-overview.md) · [02 账号与私钥安全](./docs/02-auth-crypto-secrets.md) · [03 数据采集存储与成本](./docs/03-data-pipeline-storage-cost.md) · [04 Skewbot](./docs/04-skewbot-module.md) · [05 Flow Pulse](./docs/05-flow-pulse-module.md) · [06 Ticker 更新与换算](./docs/06-ticker-updates-and-conversion.md)）
 
 ---
 
 ## 一、核心特性
 
-### 1. 双云端数据源切换（Futu ↔ 夜航社 Nightwatch）· 零本地客户端
-- **富途（Futu）纯云端模式**：
-  - 零 `futu.exe` / 零 OpenD 依赖，Web Crypto OAuth 2.1 + PKCE 只读授权（`scope=quote:read`）。
-  - 直连富途云端 WebSocket（`wss://webapi-quote.futunn.com/ws`）覆盖 6 标的实时行情；对 `US.SPY / US.QQQ` 自动执行双通拉取（`extended_time=1` 盘前/正盘/盘后 ∪ `extended_time=2` 夜盘/正盘），彻底消除夜盘/亚盘缺失。
-- **夜航社（Yehangshe / Nightwatch）纯云端模式**：
-  - 支持标的自动聚焦为 **`SPX` / `SPY` / `QQQ`**（自动隐藏 `ES / NDX / NQ`），其中 **`SPX` 与 `SPY` 保持同步双坐标轴**，`QQQ` 采用全宽单轴。
-  - **API Key 浏览器本地隐私隔离**：在右上角夜航社弹窗输入 API Key 后**仅保存在当前浏览器 `localStorage`**，绝不落盘至后端 SQLite/D1 或服务器文件；每次请求仅通过临时请求头 `X-Yehangshe-Api-Key` 透传。
-  - **零配额消耗实时推送 + 历史复用省额度**：优先使用免费 WebSocket（`POST /v1/stream/token` + 浏览器直连 `wss://stream.yehangshe.com/v1/stream`，订阅 `stock-trades` 与 `index-price`，0 units 消耗）；历史 1m/日线**优先复用 SQLite 中已下载的 Futu 真实数据（0 消耗）**，仅在本地缺口时按需调用 `/v1/stocks/bars/{ticker}` 并统一落盘至 `bars` 表（带 `source='yehangshe-1m'/'yehangshe-1d'` 标记，日线时间归一至美东零点实现完全兼容去重）。
-  - **剩余 Credit 实时展示与每小时自动刷新**：历史拉取后立即通过免费接口 `GET /v1/discover`（0 消耗）刷新并展示剩余额度，同时每 1 小时自动静默更新一次。
+### 1. 三入口多页面终端
+- **`/`（[`index.html`](./index.html)）**：主行情与微结构终端（24h 融合 K 线、动态三坐标轴、SMC、VRVP、5m Dealer Heatmap、Opening Dealer GEX、ATM 0DTE Straddle、Flow Pulse 侧栏与图表 Overlay、Key Levels）。
+- **`/skewbot`（[`skewbot.html`](./skewbot.html)）**：SPX 0DTE（及多到期日）期权隐波曲面定量分析与日内回放终端（Black-76 / Put-Call Parity、FDV 固定 Delta 曲线、`0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX` / 因果 Peak 检测）。
+- **`/visits`（[`visits.html`](./visits.html)）**：需登录后访问的站点访客与 16 类账号行为审计统计面板（基于独立库 `VISITS_DB`，统计口径剥离敏感原值并排除原始 IP 暴露）。
 
-### 2. 六标的瞬切与动态三坐标轴优先级
-- **顶部一键切换 6 大标的**：支持在 **标普系（`SPX` / `ES` / `SPY`）** 与 **纳指系（`NDX` / `NQ` / `QQQ`）** 之间即时切换，并持久化选中标的。
-- **动态主副轴轮转**：主图右侧主纵轴始终对应当前激活标的，紧邻的两列辅助价格轴按同族优先级自动重排：
-  - `SPX` → 副轴 `ES` / `SPY`；`ES` → 副轴 `SPX` / `SPY`；`SPY` → 副轴 `SPX` / `ES`
-  - `NDX` → 副轴 `NQ` / `QQQ`；`NQ` → 副轴 `NDX` / `QQQ`；`QQQ` → 副轴 `NDX` / `NQ`
-- **历史每日动态基差/比率映射**：左滑复盘任意历史交易日时，副轴自动按视野右缘日（或十字光标悬停日）的当日真实基差（`ES - SPX` / `NQ - NDX`）与比率（`SPX / SPY` / `NDX / QQQ`）实时微调，三轴现价、VWAP、十字光标价格标签 1:1 水平对齐。
-- **期货休市精准识别**：当 CME 期货提前休市（如黑五 `13:15 ET`）而 ETF 仍在盘后交易时，准确标注期货真实收盘价（`esHalted=true`）与由 ETF 盘后实时折算的隐含参考价（`esImpliedPrice`）。
+### 2. 全服务端鉴权与零浏览器凭证落盘
+- **Fail-Closed 全站门控（[`server/siteAuth.ts`](./server/siteAuth.ts)）**：
+  - Cloudflare Worker 生产环境若 `ACCOUNT_SECRET` 与 `SITE_PASSWORD` 均未配置直接返回 `503` 拒绝访问；非本地请求强制 HTTPS。
+  - 登录校验基于 D1/SQLite `accounts` 表 **PBKDF2-SHA256（`100,000` 轮 + 防枚举占位哈希校验）**，签发 `30` 天 **`spx_site_auth` HttpOnly HMAC-SHA256 Cookie**，并由 `VISITS_DB.auth_rate_limit` 执行单 IP 阶梯锁定与 `__global__` 全局熔断。
+- **第三方私钥与 Token 全部服务端加密托管**：
+  - 夜航社行情主 Key、独立 Heatmap Key 与富途 OAuth 数据全部使用 **`ACCOUNT_SECRET` 派生的 AES-256-GCM 密钥**加密持久化在 `accounts` 表中，**绝不落盘浏览器 `localStorage`**（[`src/apiAuth.ts`](./src/apiAuth.ts) 启动时主动清扫历史遗留键，接口仅返回掩码提示）。
+  - **富途 OAuth 2.1 + PKCE 全服务端闭环（[`server/oauth.ts`](./server/oauth.ts)）**：仅申请只读权限 `scope=quote:read`；浏览器通过同源 `/api/futu/ws` 代理接收行情（Worker 服务端注入认证并拦截客户端伪造认证帧），到期 Refresh Token 通过全局单例 `MarketCollectorDO`（`/internal/futu-token` + `tokenRefreshInFlight`）**严格串行防撕裂刷新**。
+- **双云端数据源能力**：
+  - **Futu（零本地 OpenD）**：覆盖 `SPX / ESmain / SPY / NDX / NQmain / QQQ` 6 核心标的（ETF 自动拉取 `extended_time=1 ∪ 2` 覆盖夜盘）及任意美股个股（`StockFeed` 8s 轮询 + 实时 WS）。
+  - **夜航社（Yehangshe）**：聚焦 `SPX / SPY / QQQ` 24×5 流式采集、SPXW 0DTE 26 合约 NBBO 与全量成交流（`MarketCollectorDO` 长期连线）、个人自选股 OHLC（30s 冷却）、5m Dealer Heatmap 与 Opening Dealer GEX。
 
-### 3. 双维即时过滤与纯单源成交量 / VWAP 选择
-- **时段过滤（`全时段` ↔ `常规盘`）**：一键切换完整扩展时段（ETH，含盘前 / 盘后 / 隔夜）或仅显示美东常规交易时段（RTH，`09:30–16:00 ET`），支持全部 6 个标的。
-- **数据源过滤（`含拟合` ↔ `仅真实`）**：一键切换全 6 标的 24h 连续走势（`SPX/NDX` 用期货+ETF 补齐盘外；`SPY/QQQ` 优先使用 `ext=1∪2` 真实 24h 含夜盘数据，仅在周日 `18:00–20:00 ET` 或美股节假日等极少数休市缝隙用 `ES/NQ` 拟合补全；`ES/NQ` 同理在 `17:00–18:00 ET` 维护或提前休市盘后用 `SPY/QQQ` 拟合补全）或严格仅显示交易所官方真实 K 线（过滤全部 `synthetic: true` 拟合段）。
-- **纯单源成交量与 VWAP（零跨源融合）**：
-  - **Futu `SPX / NDX`**：默认使用富途指数自带成分股总成交量（`量:SPX` / `量:NDX`，盘外时段严格为 `0` 不做跨源拼接），也可一键切换为 `量:ES`（`量:NQ`，延时/休市期间保持 `0` 不拟合）或 `量:SPY`（`量:QQQ`），VWAP 与底部柱状图严格按所选单源真实成交量计算。
-  - **Futu `ES / SPY / NQ / QQQ`**：直接使用标的自身官方真实成交量（拟合缝隙段成交量为 `0`）。
-  - **夜航社 `SPX`**：默认不显示成交量与 VWAP（`量:无`，省额度），允许一键切换使用 `量:SPY` 真实成交量与 VWAP；夜航社 `SPY / QQQ` 直接使用自身真实成交量。
-  - **自动真实成交量补录**：数据库仅持久化真实成交量（绝不写入拟合量）；若夜航社写入了 `volume=0` 的 `SPX/NDX` 历史 K 线，切回 Futu 模式或刷新时自动从富途回补真实成交量。
-- **零延迟前端重算**：过滤开关与成交量源直接作用于内存 1m/日线缓存后重采样（K 线、VWAP、成交量、时段框及叠加点位全部同步重算），切换时保持视角锚点不跳动，配置自动保存至 `localStorage`。
+### 3. 六标的动态三轴、任意美股个股与 24h 内存合成
+- **顶部快切 + 个人 Watchlist**：一键切换 `SPX / ES / SPY` 与 `NDX / NQ / QQQ`（支持 `FAMILY_ALIASES` 缩写检索），并支持检索任意美股个股（保存于账号级 `spotWatchlist` / `heatmapWatchlist`）；查看个股时默认禁用 ATM Straddle 并按白名单休眠 Heatmap（`enforceStockExtrasPolicy`）。
+- **动态三坐标轴轮转与历史基差对齐**：主轴锚定当前标的，副轴自动按同族优先级排列（如 `SPX ↔ ES / SPY`、`NDX ↔ NQ / QQQ`）；向左滚动或悬停历史任意日时，根据 CME 18:00 ET 交易日历从 `daily_mappings` 动态读取当日 `basis`（`ES - SPX` / `NQ - NDX`）与 `ratio`（`SPX / SPY` / `NDX / QQQ`）实时对齐。识别 `esHalted`（期货停盘/提前休市超过 25 分钟时自动标记并平滑接管）。
+- **双维即时过滤与严格分列成交量**：
+  - 支持 `全时段 ↔ 常规盘` 与 `含拟合 ↔ 仅真实` 无刷新重算，并支持切换 `1m / 2m / 5m / 10m / 15m / 1h` 与 `1D / 1W / 1M / 1Y`。
+  - **严格分列成交量铁律**：`volume`（原生）、`volFuture`（期货手数）与 `volEtf`（ETF 股数）严禁相加混算；美股 RTH 期间收到的外部 ETF Tick（`applyLiveExternalTick`）仅累加 `volEtf`，绝不篡改指数现价 OHLC。
+- **TradingView Light Mode 与丰富叠加图层**：包括交易时段框（Asia / London / NY）、**SMC（[`src/smc/`](./src/chartPanel.ts)）**、**VRVP**、**5m Dealer Heatmap & Opening Dealer GEX**、**ATM 0DTE Straddle** 以及 **Key Levels**（支持核心格式与置于 `.gitignore` `extensions/<name>/` 下的可选扩展；注：前端扩展打包进 `dist/`，服务端扩展扫描仅 Node 模式生效，细节见 [01 架构总览](./docs/01-architecture-overview.md)）。
 
-### 4. 全周期实时重采样（`1m / 2m / 5m / 10m / 15m / 1h` + `1D / 1W / 1M / 1Y`）
-- **日内周期（`1m ~ 1h`）**：基于 1m 序列前端实时合成，同时保留精确的 **1m 基准 24h VWAP**，切换周期自动锚定当前视野中点，支持无级缩放与左滑历史无缝衔接。
-- **高周期（`1D / 1W / 1M / 1Y`）**：通过 `/api/daily` 直接读取本地数据库多年官方日线（`ktype=2`），在美东自然周 / 自然月 / 自然年边界实时聚合为周线、月线与年线，自动适配日期横轴并保留三坐标轴动态映射与实时最新日线更新。
+### 4. Skewbot & Flow Pulse 实时期权量化
+- **Skewbot（[`shared/skewbotMath.ts`](./shared/skewbotMath.ts)）**：Worker 部署下由 `MarketCollectorDO` 每 5s 消费内存 SPXW 0DTE NBBO（26 合约）与 60s 成交流零额外积分算出实时隐波曲面并推送至 `/skewbot`；非 0DTE、非 RTH 或 Futu 模式下自动降级为多到期日快照接口。所有指标（Put-Call Parity 隐含远期、Black-76 `effSpot`、`dealerIv` 零买价剔除、FDV、`0d Tilt`、`Flex`、`Shear` 与 MAD+STD 峰值报警）均**严格因果**且支持日内快照重建回放。
+- **Flow Pulse（[`shared/flowPulse/`](./shared/flowPulse/engine.ts)）**：面向 SPX 0DTE 的纯只读因果成交流脉冲检测，内置预热与昨收污染清洗、`FULL_TAPE` / `SAMPLED_SNAPSHOT` 双剖面、G1–G4 100 分制评分、三分支状态机（逆势反转 `fast_pivot_reversal` / 顺势点火防追高护栏 / 微结构共振分层）与 OTM 尾部买盘遥测（当前 DO 传参缺口详见 [05 Flow Pulse 文档](./docs/05-flow-pulse-module.md)）。
 
-### 5. 仅落盘真实行情 · 本地优先极速复盘 · SQLite / D1 双栖存储
-- **纯真实数据落盘原则**：存储层（[server/store/types.ts](server/store/types.ts)）**严格拦截任何拟合/合成/未收盘 tick 数据**，数据库 `bars` 表仅保存官方真实交易所 1m 与日线 K 线；24h 跨标的补全走势仅在内存中实时合成。
-- **本地优先历史分页（带 `dataSource` 标识）**：
-  - `/api/history` 统一以 23h 连续期货（`ESmain` / `NQmain`）为时间骨架窗口（单页最高 `2880` 根 1m K 线，避免指数 6.5h/日跨度跳过亚盘/欧盘时段），优先直读本地 SQLite/D1，仅当本地无覆盖时回源富途 REST 并自动入库。
-  - 响应体明确附带 `dataSource: "sqlite" | "futu-api"`，便于核验历史加载来源。
-- **三态部署无缝切换**：
-  - **VPS + 本地 SQLite（默认）**：基于 Node 26 内置 `node:sqlite`（`data/market.db`，WAL 模式 + `PRAGMA busy_timeout = 8000` 并发锁保护）。
-  - **VPS + Cloudflare D1 HTTP**：配置 `CF_ACCOUNT_ID` / `CF_API_TOKEN` / `CF_D1_DATABASE_ID` 自动切换为远程 D1。
-  - **Cloudflare Worker + D1**：通过 [server/worker.ts](server/worker.ts) 与 [wrangler.toml](wrangler.toml) 全托管部署，与 Node VPS 共享同一套 Web-Standards 引擎（[server/engine.ts](server/engine.ts) + [server/apiCore.ts](server/apiCore.ts)）。
-
-### 6. TradingView Light Mode 极简视觉与交易时段框
-- **38px 极窄单行工具栏**（窄屏自动横向滚动不换行裁切）+ 左上角磨砂悬浮 `OHLC / 三标的 / VWAP` Legend，K 线主图占满视口主体，辅助工具收纳为悬浮弹窗。
-- **主图底部叠加归一化成交量**：独立隐藏 `volume` 价格轴 + 按来源分组 p85 幂次归一化，避免收盘集合竞价巨量压扁盘中/夜盘柱体，同时 Legend 保留真实原始 `Vol`。
-- **美东时间与英文日期格式**：默认 `America/New_York (ET)`（一键切换 `Asia/Shanghai (UTC+8)`），横轴采用 `en-US` 日期显示（如 `Nov 9`、`Nov 9, 11:50`）。
-- **轻量化交易时段框**：极淡透明底色 + 1px 细边框（`Asia` 琥珀 / `London` 紫 / `New York` 蓝），`LDN/NY` 重叠区自然透明叠加，自动合并重合高低点标签（如 `London L / NY L`）。
-- **HTML 防旧缓存**：服务端对 `.html` 返回 `Cache-Control: no-cache, no-store, must-revalidate`，执行 `npm run build` 后刷新页面即刻生效。
-
-### 7. 可选叠加模块：Key Levels 关键点位线与极薄扩展接口
-- 作为主图的独立可选图层（工具栏 **`Key Levels`** 开关与 **`点位库`** 悬浮弹窗），支持按交易日持久化管理自定义 SPX 水平位（后端通用 `key_levels` 表，支持增量合并、覆盖保存、按日删除）。
-- 通用输入格式简单直观，输入日期与价位即可自动画线并实时同步换算至 `ES`（四舍五入至 `0.25` tick）与 `SPY` 坐标（纳指系自动隐藏）：
-  ```text
-  2026-11-28
-  7300 | Resistance | Strong
-  7200 | Pivot
-  7100 | Support | Major
-  ```
-- **极薄可选扩展机制（Open-Core）**：如需兼容私有自定义点位格式解析与画线样式，可在被 `.gitignore` 忽略的 `extensions/<name>/` 目录下放置实现 [shared/levelExtension.ts](shared/levelExtension.ts) 接口（仅需 `parseText` / `formatLine`）的 `client.ts` 与 `server.ts`，前后端启动时自动加载，与开源核心共享同一套 `key_levels` 数据库表结构。
+### 5. 纯真实 K 线落盘 + D1 热库 / R2 双时态冷归档
+- **24h 合成柱严禁落库**：`bars` 表严格拦截 `synthetic=true` 与未闭合半残柱，仅存各标的官方真实 1m 与日线；24h 跨标的互补序列仅在 [`server/synth.ts`](./server/synth.ts) 响应阶段纯内存动态合成。
+- **Cloudflare 采集与双层存储**：`MarketCollectorDO` 在美东交易窗口内长期驻留 WS 与 `5s / 30s / 60s` 定时器；Worker `*/15 * * * *` Cron 执行 DO Watchdog 自愈唤醒，并在每小时 `:15` 将 D1 增量导出为 `ARCHIVE_R2` Gzip NDJSON 永久归档（详细配额与月成本测算见 [03 数据采集存储与成本](./docs/03-data-pipeline-storage-cost.md)）。
 
 ---
 
 ## 二、目录结构
 
 ```text
-├── index.html                          # 响应式 TradingView 工具栏 + 全屏主图 + 悬浮弹窗
-├── wrangler.toml                       # Cloudflare Worker + D1 + Static Assets + Cron 配置
-├── package.json                        # lightweight-charts ^5.1.0, vite ^6.2.0, typescript ^5.8.0
-├── data/market.db                      # 本地 SQLite 数据库（仅存官方真实 K 线、映射与点位）
+├── index.html                          # 主看板终端入口 (/)
+├── skewbot.html                        # 0DTE 波动率曲面终端入口 (/skewbot)
+├── visits.html                         # 访客与账号动作审计面板入口 (/visits)
+├── AGENTS.md                           # AI Agent 统一索引、九大不变量与强制文档回填契约
+├── wrangler.example.toml               # Cloudflare Worker / DO / 3×D1 / R2 / Cron 配置模板
+├── vite.config.ts                      # Vite 多页构建配置与本地 /api (含 WS) 代理
+├── package.json                        # Node >=23.6.0, lightweight-charts ^5.1.0, vite, typescript
+├── docs/                               # 系统架构、安全、数仓成本、Skewbot/Pulse 与换算深度文档
 │
 ├── shared/
-│   ├── types.ts                        # 前后端共享类型（6 标的、快照、历史页、存储统计等）
-│   ├── resample.ts                     # 多周期重采样（1m~1h / 1D~1Y）与 CME 18:00 ET 交易日工具
-│   ├── keyLevelsParser.ts              # 通用 Key Levels 日期与点位解析/序列化工具
-│   └── levelExtension.ts               # 可选点位扩展插件接口（extensions/<name>/，已加入 .gitignore）
+│   ├── types.ts                        # 共享行情、账户、审计动作与 API 契约类型
+│   ├── resample.ts                     # 多周期重采样 (1m~1h / 1D~1Y) 与时段过滤
+│   ├── wsBarAggregator.ts              # 实时逐笔成棒、宽限窗口与 -partial 半柱隔离
+│   ├── skewbotMath.ts                  # Black-76、Put-Call Parity IV 求解、形态量化与回放重建
+│   ├── heatmapCodec.ts                 # Dealer Heatmap 二进制增量/压缩编解码
+│   ├── usHolidays.ts                   # 美股官方休市/早收盘日历
+│   ├── keyLevelsParser.ts              # Key Levels 文本解析与序列化
+│   ├── levelExtension.ts               # 可选点位扩展插件契约 (extensions/<name>/)
+│   └── flowPulse/                      # Flow Pulse 因果四门引擎、双校准档案与事件追踪器
 │
 ├── server/
-│   ├── engine.ts                       # 运行时无关核心引擎（6 标的 24h 合成、双通拉取、本地优先历史页、回填）
-│   ├── apiCore.ts                      # Web Standards Fetch Router（Worker & VPS 共用全部 /api/*）
-│   ├── index.ts                        # Node.js VPS 入口（SQLite / D1 HTTP + WS 推流 + SSE + 可选扩展加载）
-│   ├── worker.ts                       # Cloudflare Worker 入口（原生 D1 Binding + Cron + Assets）
-│   ├── futuRest.ts                     # 纯云端 HTTPS REST 客户端（webapi.futunn.com，限流退避）
-│   ├── futuWs.ts                       # 纯云端 WebSocket 推送客户端（含盘前/盘后/夜盘毫秒时间戳）
-│   ├── yehangsheRest.ts                # 夜航社纯云端无状态 REST 客户端（API Key 仅浏览器透传）
-│   ├── oauth.ts                        # Web Crypto OAuth 2.1 + PKCE 只读授权管理器
-│   ├── synth.ts                        # 6 标的 24h 内存融合合成、每日基差/比率计算、纯单源成交量通道
-│   └── store/
-│       ├── schema.sql                  # SQLite / Cloudflare D1 行情主表 DDL（5 张表）
-│       ├── heatmapSchema.sql           # SQLite / Cloudflare D1 Dealer Heatmap 压缩分桶表 DDL
-│       ├── types.ts                    # 异步 MarketStore 接口与 6 标的默认元数据
-│       ├── sqliteStore.ts              # Node node:sqlite 实现（WAL + busy_timeout）
-│       ├── heatmapSqliteStore.ts       # Heatmap 专用 SQLite 存储（data/heatmap.db）
-│       ├── d1Store.ts                  # Cloudflare D1 Binding & D1 HTTP REST 实现
-│       └── heatmapD1Store.ts           # Heatmap 专用 Cloudflare D1 存储实现
+│   ├── worker.ts                       # Cloudflare Worker 主入口 (Fetch, /api/futu/ws, Scheduled Cron)
+│   ├── index.ts                        # Node.js VPS 主入口 (SQLite/D1 HTTP, SSE, Futu WS, 扩展扫描)
+│   ├── apiCore.ts                      # 运行时共享 API 路由核 (/api/*)
+│   ├── engine.ts                       # 核心行情引擎 (本地优先历史页、24h 调度、Futu 同步与回填)
+│   ├── collectorDo.ts                  # MarketCollectorDO (24×5 流式采集、OAuth 刷新代理、R2 流冲刷)
+│   ├── marketSchedule.ts               # ET 时钟、CME/RTH/EOD 窗口判定与 SPXW 26 合约生成器
+│   ├── futuCollectorSync.ts            # DO 与 Worker 触发的富途 1m/日线同步及 daily_mappings 更新
+│   ├── synth.ts                        # 24h 纯内存四层合成、CME 18:00 ET 交易日历与三级映射计算
+│   ├── stockFeed.ts                    # 美股个股即时行情源调度 (8s Futu 轮询 / 30s YHS 冷却)
+│   ├── siteAuth.ts / accountCrypto.ts  # PBKDF2-SHA256、30d HMAC Cookie、防爆破限流、AES-256-GCM
+│   ├── oauth.ts                        # Web Crypto OAuth 2.1 + PKCE 只读授权与 Refresh Broker
+│   ├── futuRest.ts / futuWs.ts         # 富途纯云端 REST / WS 客户端
+│   ├── yehangsheRest.ts                # 夜航社纯云端 REST 客户端与配额解析
+│   ├── r2Archive.ts                    # ARCHIVE_R2 流式 Gzip NDJSON 分区写入器
+│   ├── d1ArchiveExporter.ts            # 每小时 :15 触发的 D1 -> R2 增量镜像导出器
+│   ├── visitsApi.ts                    # /visits 接口与非阻塞审计记录
+│   └── store/                          # schema.sql / heatmapSchema.sql / visitsSchema.sql 及 D1/SQLite 实现
 │
 ├── src/
-│   ├── main.ts                         # 前端主控（双源切换、6 标的、周期/过滤/成交量、响应式弹窗与 SSE）
-│   ├── chartPanel.ts                   # 全屏主图（悬浮 Legend、纯单源成交量/VWAP、动态三坐标轴、双击重置）
-│   ├── yehangsheWs.ts                  # 浏览器直连夜航社免费 WebSocket 实时推流客户端
-│   ├── sessionsPrimitive.ts            # 透明 Asia / London / NY 时段框与合并高低点 Primitive
-│   ├── nonCashPrimitive.ts             # 可选非 Cash 微淡背景 Primitive
-│   ├── levelsPrimitive.ts              # 通用每日关键点位横线居中标注 Primitive
-│   ├── keyLevels.ts                    # 通用 Key Levels 解析、ES/SPY 换算与可选扩展加载器
-│   └── style.css                       # TradingView Light Mode 响应式样式（桌面 / 平板 / 手机）
+│   ├── main.ts                         # 主看板状态管理、Provider/标的切换与模块编排
+│   ├── chartPanel.ts / chartViewport.ts # 全屏 K 线、动态三轴旋转、纯单源量价、十字光标联动
+│   ├── apiAuth.ts                      # 401 重载拦截与历史浏览器密钥清理 (purgeLegacyBrowserSecrets)
+│   ├── collectorWs.ts                  # 同源 /api/ws/live 客户端（行情、Heatmap、Skewbot、Flow）
+│   ├── futuBrowserWs.ts                # 同源 /api/futu/ws 客户端与个股额外订阅管理
+│   ├── heatmapPoller.ts / heatmapPrimitive.ts # 5m Dealer Heatmap 轮询/渲染与 ES 行权价映射
+│   ├── keyLevels.ts / levelsPrimitive.ts / sessionsPrimitive.ts / nonCashPrimitive.ts
+│   ├── skewbot.ts / skewbotCharts.ts   # /skewbot 页面控制、DO WS 订阅、本地会话缓存与回放
+│   ├── visits.ts                       # /visits 页面交互与图表渲染
+│   ├── flowPulse/                      # Flow Pulse 面板 UI、图表 Primitive、Web Audio 提醒与演示回放
+│   ├── smc/                            # Smart Money Concepts 市场结构与流动性识别
+│   └── vrvp/                           # 成交量分布图 (Visible Range Volume Profile)
 │
-└── scripts/
-    └── backfill-range.ts               # CLI 批量指定日期范围回填真实 1m/日线脚本（支持 6 标的与双通 ext=1,2）
+├── scripts/                            # CLI 历史回填与离线期权/Heatmap 下载导入工具
+└── tests/                              # 鉴权、PKCE、DO、合成、Skewbot、Flow Pulse、R2 导出等测试集
 ```
 
 ---
 
-## 三、数据库表结构（SQLite & Cloudflare D1 通用）
+## 三、存储架构概览（3 库 12 表 + R2 双时态冷数仓）
 
-行情主库定义于 [server/store/schema.sql](server/store/schema.sql)，热力图分桶库定义于 [server/store/heatmapSchema.sql](server/store/heatmapSchema.sql)（本地 SQLite 模式下由服务端启动时自动创建并初始化）：
+系统在 Cloudflare（及本地对应 3 个 SQLite 文件）划分为 **3 套独立数据库共 12 张表**，外加 `ARCHIVE_R2` 冷存储（详见 [03 数据采集存储与成本](./docs/03-data-pipeline-storage-cost.md)）：
 
-| 表名 | 用途 |
-| --- | --- |
-| `instruments` | 6 个默认标的元数据（`US..SPX`, `US.ESmain`, `US.SPY`, `US..NDX`, `US.NQmain`, `US.QQQ`）与配置 |
-| `bars` | **仅存储官方真实交易所 K 线**（主键 `(symbol, ktype, time_sec)`，`ktype=1` 为 1m、`ktype=2` 为日线） |
-| `daily_mappings` | 标普系与纳指系每日历史 `basis`（期货 - 指数）与 `ratio`（指数 / ETF）映射表 |
-| `key_levels` | 可选关键点位表（主键 `(symbol, trade_date, price)`，含 `role / strength / direction / kind`，核心与扩展通用） |
-| `kv_store` | OAuth Token 等轻量运行时状态存储（Cloudflare Worker 模式使用） |
-| `heatmap_buckets` | Dealer Heatmap 压缩分桶快照表（定义于 `heatmapSchema.sql`，支持本地 `data/heatmap.db` 与 D1） |
+| 数据库 / 存储 | DDL / 定义 | 包含对象与核心职责 |
+| :--- | :--- | :--- |
+| **`DB` 主库**（本地 `data/market.db`） | [`server/store/schema.sql`](./server/store/schema.sql) | `instruments`, `bars`（仅官方真实 1m/日线）, `daily_mappings`, `kv_store`（含 R2 导出游标 `r2_d1_archive_state_v1`）, `key_levels`, `atm_straddle_1m`, `skewbot_points`, `accounts` |
+| **`HEATMAP_DB` 热力图库**（本地 `data/heatmap.db`） | [`server/store/heatmapSchema.sql`](./server/store/heatmapSchema.sql) | `heatmap_buckets`（[`shared/heatmapCodec.ts`](./shared/heatmapCodec.ts) Base64/Deflate 压缩分桶）, `opening_dealer_gex`（每日开收盘 GEX 汇总） |
+| **`VISITS_DB` 审计与限流库**（本地 `data/visits.db`） | [`server/store/visitsSchema.sql`](./server/store/visitsSchema.sql) | `visit_hourly`（按 UTC 小时聚合的 `WITHOUT ROWID` 行为审计计数，不暴露原始 IP）, `auth_rate_limit`（登录防爆破锁定状态） |
+| **`ARCHIVE_R2` 归档桶** | [`server/r2Archive.ts`](./server/r2Archive.ts)<br>[`server/d1ArchiveExporter.ts`](./server/d1ArchiveExporter.ts) | 均采用 **Gzip NDJSON** + 双时态字段（`event_ts_ms` + `recv_ts_ms`）：<br>• **5 个 DO 实时流（只增）**：`nbbo`、`flow`、`ticks`、`heatmap`、`skewbot`<br>• **6 个小时级 Cron `:15` D1 镜像流（幂等覆盖）**：`bars_1m`（过滤 `-partial` 与未收盘柱）、`bars_1d`、`daily_mappings`、`atm_straddle_1m`、`opening_dealer_gex`、`key_levels` |
 
 ---
 
-## 四、部署、运行与历史补录
+## 四、本地开发、测试与部署
 
-### 1. 本地 / VPS 自部署（默认本地 SQLite）
-需要 **Node.js >= 23.6**（推荐 Node 24 / 26，内置 `node:sqlite` 与默认开启原生 TypeScript strip-types 支持；首次启动会自动创建 `data/market.db` 与 `data/heatmap.db` 并初始化全部表结构）：
-```powershell
+> 环境要求：**Node.js `>= 23.6.0`**（支持内置 `node:sqlite` 与原生运行 `.ts` 测试）。
+
+### 1. 本地开发与全量验证
+```bash
 npm install
-npm run build
-npm start
-# 访问 http://127.0.0.1:3001
+npx tsc --noEmit               # 全量 TypeScript 类型校验
+node --test tests/*.test.ts    # 运行全部单元测试套件
 ```
-首次使用可在页面右上角点击 `连接 WS`（或调用 `/api/oauth/start`）完成富途只读 OAuth 授权，凭据保存在本地 `.futu-dashboard-auth.json`（已被 `.gitignore` 忽略）。
+启动双进程前后端开发服务（Vite 默认将 `/api` 代理至 `127.0.0.1:3001`，含 WebSocket）：
+```bash
+npm run dev:server   # 终端 1：启动 Node 后端 (:3001)
+npm run dev:web      # 终端 2：启动 Vite 前端开发服务
+```
 
-### 2. CLI 指定起始日期批量补录历史真实 K 线
-使用 [scripts/backfill-range.ts](scripts/backfill-range.ts) 可补录任意日期区间（对 `US.SPY` / `US.QQQ` 自动双通拉取 `ext=1` 与 `ext=2`，也可传 `--ext 2` 单独补夜盘或 `--force` 强制重扫）：
-```powershell
-# 补录标普系（SPX / ESmain / SPY）自 2026-09-01 至今的真实 1m 与日线
+### 2. Node.js VPS 自部署（默认本地 SQLite）
+```bash
+# 生产构建静态资源（生成 index.html / skewbot.html / visits.html 产物并复制 reports/）
+npm run build
+
+# 建议配置鉴权与加密环境变量（若全不配置，Node 模式将以免密 'local' 开发态启动）
+export ACCOUNT_SECRET="<高强度随机主密钥>"
+export AUTH_BOOTSTRAP_USER="admin"
+export AUTH_BOOTSTRAP_PASSWORD="<10~128位初始化密码>"
+
+# 可选：切换为远程 Cloudflare D1 HTTP 模式（未全配时默认使用本地 data/*.db）
+# export CF_ACCOUNT_ID="..."
+# export CF_API_TOKEN="..."
+# export CF_D1_DATABASE_ID="..."
+# export CF_HEATMAP_D1_DATABASE_ID="..."
+# export CF_VISITS_D1_DATABASE_ID="..."
+
+npm start
+```
+
+### 3. CLI 批量补录历史真实 K 线
+[`scripts/backfill-range.ts`](./scripts/backfill-range.ts) 可按日期区间批量回填官方真实 1m（ETF 自动双通 `ext=1,2`）与日线（该脚本离线使用的 `.futu-dashboard-auth.json` 已被 `.gitignore` 忽略）：
+```bash
 node scripts/backfill-range.ts --start 2026-09-01 --symbols US..SPX,US.ESmain,US.SPY
-
-# 补录纳指系（NDX / NQmain / QQQ）自 2026-09-01 至今的真实 1m 与日线
 node scripts/backfill-range.ts --start 2026-09-01 --symbols US..NDX,US.NQmain,US.QQQ
 ```
 
-### 3. VPS 自部署 + 远程 Cloudflare D1
-先在 Cloudflare 初始化表结构（如使用 Heatmap 热力图，需一并执行 `heatmapSchema.sql`），再配置环境变量启动（`npm start` 与 `scripts/backfill-range.ts` 均会自动切换为 D1 HTTP 模式）：
-```powershell
-npx wrangler d1 execute spx-dashboard-db --remote --file=server/store/schema.sql
-npx wrangler d1 execute spx-dashboard-db --remote --file=server/store/heatmapSchema.sql
+### 4. Cloudflare Worker + DO + 3×D1 + R2 部署
+> [!CAUTION]
+> 真实 `wrangler.toml` 包含账户 ID、D1 UUID 与自定义域名，已被 `.gitignore` 忽略；请基于 [`wrangler.example.toml`](./wrangler.example.toml) 创建本地 `wrangler.toml`，**严禁提交真实 ID 或 Secret**。
 
-$env:CF_ACCOUNT_ID = "<你的 Account ID>"
-$env:CF_API_TOKEN = "<具备 D1 Edit 权限的 API Token>"
-$env:CF_D1_DATABASE_ID = "<你的 D1 Database ID>"
-npm start
-```
-
-### 4. Cloudflare Worker + D1 全托管部署
-1. 在 [wrangler.toml](wrangler.toml) 中填入你的 `database_id`。
-2. 执行建表、构建与发布：
-```powershell
-npx wrangler d1 execute spx-dashboard-db --remote --file=server/store/schema.sql
-npx wrangler d1 execute spx-dashboard-db --remote --file=server/store/heatmapSchema.sql
-npm run build
-npx wrangler deploy
-```
+1. 参照 [`wrangler.example.toml`](./wrangler.example.toml) 创建 `3` 个 D1 数据库（`DB`、`HEATMAP_DB`、`VISITS_DB`）与 `1` 个 R2 桶（`ARCHIVE_R2`），填入本地 `wrangler.toml`。
+2. 分别向远端 3 个 D1 执行建表 DDL（数据库名请与你的配置一致）：
+   ```bash
+   npx wrangler d1 execute spx-dashboard-db --remote --file=server/store/schema.sql
+   npx wrangler d1 execute spx-heatmap-db --remote --file=server/store/heatmapSchema.sql
+   npx wrangler d1 execute spx-visits-db --remote --file=server/store/visitsSchema.sql
+   ```
+3. 通过 Wrangler 注入至少 `ACCOUNT_SECRET`（Worker 未配置 `ACCOUNT_SECRET` 与 `SITE_PASSWORD` 将直接 `503` Fail-Closed）：
+   ```bash
+   npx wrangler secret put ACCOUNT_SECRET
+   ```
+4. 构建并发布（含 `MarketCollectorDO` 与 `*/15 * * * *` Cron 触发器）：
+   ```bash
+   npm run build
+   npx wrangler deploy
+   ```
 
 ---
 
-## 五、HTTP API 速查
+## 五、核心 API 模块速查
 
-| 端点 | 方法 | 说明 |
-| --- | --- | --- |
-| `/api/snapshot?symbol=US..SPX&provider=futu\|yehangshe` | `GET` | 指定标的与数据源当前 24h K 线、实时摘要、每日映射与 WS 状态 |
-| `/api/stream?symbol=US..SPX` | `GET` | Futu 模式 SSE 实时流（推送 `snapshot` / `tick` / `storage` / `heartbeat`） |
-| `/api/history?symbol=US..SPX&before=<sec>&num=2880&provider=...` | `GET` | 优先读 SQLite/D1 真实历史（双源共享复用，0 消耗），本地不足时按当前数据源回源 REST 并落盘；返回 `dataSource: "sqlite" \| "futu-api" \| "yehangshe-api"` 及 `yehangsheQuota` |
-| `/api/daily?symbol=US..SPX&provider=...` | `GET` | 读取多年官方日线（供 `1D / 1W / 1M / 1Y` 聚合展示），双源共享本地日线库 |
-| `/api/yehangshe/quota` | `GET` | 透传 `X-Yehangshe-Api-Key` 查询夜航社剩余额度（`GET /v1/discover`，0 消耗，绝不保存 Key） |
-| `/api/yehangshe/stream-token` | `POST` | 透传 `X-Yehangshe-Api-Key` 换取 10 分钟短期 WebSocket 凭据（0 消耗） |
-| `/api/storage/stats` | `GET` | 存储后端体积、6 标的真实 1m/日线条数、覆盖区间与回填进度 |
-| `/api/storage/backfill` | `POST` | 异步分页回填官方真实 K 线（`{ symbols, days, includeDaily }`） |
-| `/api/storage/bars` | `GET` | 按 `symbol / ktype / startDate / endDate / limit` 导出纯真实行情供回测 |
-| `/api/levels` | `GET` / `POST` / `DELETE` | Key Levels 关键点位库读写接口（支持按日查询、增量 `merge`、覆盖 `replace`、按日删除） |
-| `/api/oauth/status` / `/start` / `/callback` / `/logout` | `GET`/`POST` | 富途云端只读 OAuth 2.1 + PKCE 授权管理 |
-| `/api/refresh` | `POST` | 强制同步最新官方 K 线与日线映射 |
+完整 HTTP 与 WebSocket 端点清单请查阅 [`docs/01-architecture-overview.md`](./docs/01-architecture-overview.md)：
+
+| 模块分类 | 代表端点 | 说明 |
+| :--- | :--- | :--- |
+| **鉴权与账号** | `POST /api/auth/login` · `POST /api/auth/logout`<br>`GET /api/account/me` · `POST /api/account/password`<br>`PUT /api/account/yehangshe-key` · `PUT /api/account/watchlist` | PBKDF2 登录与 30d Cookie、个人双 Key（主 Key / Heatmap Key）密文保存（掩码回显）、Watchlist 持久化 |
+| **Futu OAuth** | `POST /api/oauth/start` · `POST /api/oauth/exchange` · `GET /api/oauth/status` | 服务端 PKCE 换 Token 加密落库，配合 DO `/internal/futu-token` 串行刷新 |
+| **行情与历史** | `GET /api/snapshot` · `GET /api/history` · `GET /api/daily` · `GET /api/stream` | 本地优先历史分页、24h 内存合成序列、Node SSE 实时推送 |
+| **DO & WS 代理** | `WS /api/ws/live` · `WS /api/futu/ws`<br>`GET/POST /api/collector/status` & `/control` | 浏览器复用同源 WS（行情 / Heatmap / Skewbot / Flow）及 DO 状态监控与强制重启/重载 |
+| **期权量化与点位** | `GET/POST /api/heatmap/history` & `/sync`<br>`GET/POST /api/straddle/spx`<br>`GET /api/skewbot/spx/live` · `/snapshot` · `/history`<br>`GET/POST/DELETE /api/levels` | 5m Heatmap、Opening Dealer GEX、0DTE ATM Straddle、Skewbot 曲面与 Key Levels |
+| **数仓导出与审计** | `GET /api/storage/stats` · `POST /api/storage/backfill`<br>`GET/POST /api/archive/status` & `/export`<br>`GET /api/visits/stats` | D1 存储统计、手工历史回填、D1→R2 导出水位检查/触发及 `/visits` 行为审计数据 |
