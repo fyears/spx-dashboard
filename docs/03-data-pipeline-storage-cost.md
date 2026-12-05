@@ -24,7 +24,7 @@ flowchart LR
   subgraph Cron["Worker Cron / Node 15m 调度 (runGroundTruthCronCycle)"]
     Watchdog["每15m /internal/watchdog"]
     Exporter["D1->R2 9流导出 + 20:30 ET EOD 终态化"]
-    Compactor["raw -> curated 日终去重融合 & Manifest"]
+    Compactor["raw -> curated 按小时流式/切片去重融合 & Manifest"]
   end
 
   subgraph HotD1["Cloudflare D1 / Node SQLite 热库 (在线查询)"]
@@ -117,7 +117,7 @@ flowchart LR
 | **DO D1 刷盘器 (`flushD1Batches`)** | `30s` | 将 `WsBarAggregator` 中到期闭合并含 `dirty` 开盘分钟的 1m K 线写入 D1 `bars`；将 `pendingD1Skewbot` 批量写入 D1 `skewbot_points` |
 | **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① RTH 每分钟采集 1 条 `SPX` ATM Straddle 写入 `atm_straddle_1m`；② Heatmap 窗口按 5m 边界轮询 12 标的（并发 4）；③ `09:32–16:15` / `16:00–16:08` 补开收盘 GEX；④ 每 `5 分钟` 触发一次 `syncFutuRestIfDue`；⑤ 每 `5 分钟`（或流缓冲满 `50,000` 条 / `8 MB` 提前）刷写 R2 流式对象；⑥ 持久化 `dailyStats` 并广播 `status` |
 | **DO Alarm 看门狗** | 活跃 `60s` / 休眠至开盘前 2m | 活跃态每 60s 续约一次 `setAlarm(now + 60_000)` 防止 DO 意外回收；休眠态设置下一 `03:58 ET`（或有 Futu OAuth 时的 `19:58 ET`）精确唤醒 |
-| **Worker Cron / Node 15m 周期调度** | `*/15 * * * *`（[`wrangler.example.toml`](../wrangler.example.toml) & [`runGroundTruthCronCycle`](../server/archiveApi.ts)） | 每次触发做三件事：<br>1. `POST https://collector/internal/watchdog`：兜底唤醒/校验 DO 调度状态。<br>2. `runHourlyD1ArchiveIfDue()`：每小时 `:15` 分运行 **9 流** D1→R2 导出；触发每日 `20:30 ET` EOD 终态化扫描（回扫近 3 天历史分区打标 `finalized='true'`）；若上轮留下积压（`fullRunActive`/`resumeCursor`），在 `:30/:45/:00` 自动续跑，否则跳过。<br>3. `runRawCompactionIfDue()` + 自动 `reconcileD1WithR2()` & `writeGroundTruthManifest()`：合并 `nbbo`/`flow`/`ticks` 至 `curated/`、对账全量分区并更新 `_manifests/ground-truth-latest.json` |
+| **Worker Cron / Node 15m 周期调度** | `*/15 * * * *`（[`wrangler.example.toml`](../wrangler.example.toml) & [`runGroundTruthCronCycle`](../server/archiveApi.ts)） | 每次触发做三件事：<br>1. `POST https://collector/internal/watchdog`：兜底唤醒/校验 DO 调度状态。<br>2. `runHourlyD1ArchiveIfDue()`：每小时 `:15` 分运行 **9 流** D1→R2 导出（回填批上限 `BACKLOG_MAX_PARTITIONS=80`）；触发每日 `20:30 ET` EOD 终态化扫描（回扫近 3 天历史分区打标 `finalized='true'`）；若上轮留下积压（`fullRunActive`/`resumeCursor`），在 `:30/:45/:00` 自动续跑，否则跳过。<br>3. `runRawCompactionIfDue()` + 自动 `reconcileD1WithR2()` & `writeGroundTruthManifest()`：当 D1 非重度回填（`!fullRunActive && partitionsWritten < 40`）时，以**Worker Isolate 隔离调度**执行按小时流式/时间切片融合（将 `nbbo`/`flow`/`ticks` 合并至 `curated/{stream}/{TICKER}/{DATE}/{HH}/`）、对账全量分区并更新 `_manifests/ground-truth-latest.json` |
 
 ---
 
@@ -187,8 +187,10 @@ flowchart LR
 | `key_levels` | `DB.key_levels` | 按年：`key_levels/{TICKER}/{YYYY}/key_levels-{TICKER}-{YYYY}.ndjson.gz` | `COUNT(*):MAX(updated_at)` 摘要比对 + 删空清理 `bucket.delete` |
 | `instruments` | `DB.instruments` | 全库快照：`instruments/ALL/snapshot/instruments-ALL-snapshot.ndjson.gz` | 摘要变化时重写，恒为 `finalized='true'` |
 
-#### C. 日终原始流融合、Manifest 与 R2→D1 闭环重灌（[`server/r2Compactor.ts`](../server/r2Compactor.ts) & [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts)）
-1. **Curated 原始流融合（`curated/{nbbo,flow,ticks}`）**：扫描原始碎片 `shard`，按规范主键去重（保留最早 `recv_ts_ms`），按 `(event_ts_ms ASC, recv_ts_ms ASC)` 确定性排序，写入 `curated/{stream}/{TICKER}/{YYYY-MM-DD}/{stream}-{TICKER}-{YYYYMMDD}.ndjson.gz`（永不删除原始 `raw/` 分片；单分区内存保护上限 `48 MiB`）。
+#### C. 按小时原始流融合、Manifest 与 R2→D1 闭环重灌（[`server/r2Archive.ts`](../server/r2Archive.ts), [`server/r2Compactor.ts`](../server/r2Compactor.ts) & [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts)）
+1. **Curated 按小时原始流融合（`curated/{nbbo,flow,ticks}`）**：扫描原始碎片 `shard`，按规范主键去重（保留最早 `recv_ts_ms`），按 `(event_ts_ms ASC, recv_ts_ms ASC)` 确定性排序，写入 **`curated/{stream}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz`**（ET 小时结束 `+ 10` 分钟即标 `finalized='true'`；永不删除原始 `raw/` 分片，并自动清理历史非小时旧 `curated` 对象）：
+   - **CF Worker 128 MiB Isolate 内存安全引擎**：由 [`StreamingSha256`](../server/r2Archive.ts)、[`createStreamingGzipSha256Writer`](../server/r2Archive.ts) 与 [`forEachGunzipLine`](../server/r2Archive.ts) 提供全流式分块解压/压缩与边写边摘要，彻底消除多份大字符串拷贝；
+   - **大分区时间切片两阶段模式**：单小时 `<= 2 MiB gz` 走单遍流式归并，`> 2 MiB gz`（上限 `48 MiB gz`）自动切分为 `4..24` 个半开连续时间切片 `[lo, hi)`（优先用碎片 `customMetadata` 上下界，S3 `ListObjectsV2` 缺元数据时回退 `[hourStart, hourEnd)` 切片）逐段去重排序写入同一流式 gzip 管道（输出字节流与 `sha256` 与单遍归并完全一致）；单轮预算限制 `8` 分区 / `120` 分片读 / `16 MiB gz`，并增量持久化 `kv_store` 断点。
 2. **统一真相索引 Manifest**：自动发布 `_manifests/ground-truth-latest.json`，汇总 9 流导出水位、`curated/` 分区与最近一次对账状态。
 3. **无损重建与对账（Rehydrate & Reconcile）**：[`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 下载 R2 确定性对象并**强制校验 `sha256`**（篡改即拒）后按 D1 `<100` 参数限制无损重灌进任意空/新 D1 或 SQLite 库；[`reconcileD1WithR2`](../server/r2Rehydrator.ts) 逐一核对 D1 与 R2 的分区行数、`sha256` 存在性与历史 `finalized` 状态，验证 `ARCHIVE_R2` 作为唯一 Ground Truth 的完备性。
 

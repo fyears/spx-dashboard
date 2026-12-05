@@ -17,7 +17,7 @@ import { etDateToMidnightEpochSec } from './yehangsheRest.ts';
 export const D1_ARCHIVE_STATE_KV_KEY = 'r2_d1_archive_state_v1';
 
 const DEFAULT_MAX_PARTITIONS = 80;
-const BACKLOG_MAX_PARTITIONS = 120;
+const BACKLOG_MAX_PARTITIONS = 80;
 const MIN_MAX_PARTITIONS = 1;
 const MAX_ALLOWED_PARTITIONS = 150;
 const CLOCK_SKEW_SAFETY_MS = 10_000;

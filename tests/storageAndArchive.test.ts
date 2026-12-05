@@ -240,14 +240,28 @@ describe('storage stats unregistered symbols & ticker-partitioned R2 archive', (
     ]);
 
     const curatedKeys = [
-      buildCuratedRawKey('nbbo', 'US..SPX', '2026-12-04'),
-      buildCuratedRawKey('flow', 'NVDA', '2026-12-04'),
-      buildCuratedRawKey('ticks', 'SPX', '2026-12-04'),
+      buildCuratedRawKey('nbbo', 'US..SPX', '2026-12-04', '10'),
+      buildCuratedRawKey('flow', 'NVDA', '2026-12-04', '15'),
+      buildCuratedRawKey('ticks', 'SPX', '2026-12-04', '00'),
     ];
+    assert.deepEqual(curatedKeys, [
+      'curated/nbbo/SPX/2026-12-04/10/nbbo-SPX-20261204T10.ndjson.gz',
+      'curated/flow/NVDA/2026-12-04/15/flow-NVDA-20261204T15.ndjson.gz',
+      'curated/ticks/SPX/2026-12-04/00/ticks-SPX-20261204T00.ndjson.gz',
+    ]);
     for (const k of curatedKeys) {
       assert.equal(isValidCuratedRawKey(k), true);
       assert.equal(isValidD1ArchiveKey(k), false);
       assert.equal(isValidPartitionedArchiveKey(k), false);
+    }
+    const invalidCuratedKeys = [
+      'curated/nbbo/SPX/2026-12-04/nbbo-SPX-20261204.ndjson.gz',
+      'curated/flow/NVDA/2026-12-04/flow-NVDA-20261204.ndjson.gz',
+      'curated/nbbo/SPX/2026-12-04/24/nbbo-SPX-20261204T24.ndjson.gz',
+      'curated/nbbo/SPX/2026-12-04/10/nbbo-SPX-20261204T11.ndjson.gz',
+    ];
+    for (const k of invalidCuratedKeys) {
+      assert.equal(isValidCuratedRawKey(k), false, `expected invalid curated key: ${k}`);
     }
     assert.equal(isValidGroundTruthManifestKey(GROUND_TRUTH_MANIFEST_KEY), true);
     assert.equal(isValidGroundTruthManifestKey('_manifests/daily/2026-12-04.json'), true);

@@ -3,22 +3,30 @@ import { getEtClockSnapshot, type EtClockSnapshot } from './marketSchedule.ts';
 import {
   CURATED_RAW_STREAMS,
   GROUND_TRUTH_MANIFEST_KEY,
-  gunzipUtf8,
+  createStreamingGzipSha256Writer,
+  forEachGunzipLine,
+  isValidCuratedRawKey,
   isValidPartitionedArchiveKey,
-  writeCuratedRawBatch,
-  type BiTemporalArchiveEntry,
+  putCuratedRawEncoded,
   type CuratedRawStreamName,
   type R2BucketLike,
+  type StreamingGzipSha256Writer,
 } from './r2Archive.ts';
 import type { D1DatabaseLike } from './store/d1Store.ts';
+import { etDateToMidnightEpochSec } from './yehangsheRest.ts';
 
 export const R2_RAW_COMPACTION_STATE_KV_KEY = 'r2_raw_compaction_state_v1';
 export const R2_GROUND_TRUTH_MANIFEST_KV_KEY = 'r2_ground_truth_manifest_v1';
 const R2_RECONCILE_STATE_KV_KEY_REF = 'r2_ground_truth_reconcile_v1';
 
-const DEFAULT_MAX_PARTITIONS = 12;
-const DEFAULT_MAX_SHARD_READS = 250;
-const DEFAULT_MAX_PARTITION_RAW_BYTES = 48 * 1024 * 1024;
+const DEFAULT_MAX_PARTITIONS = 8;
+const DEFAULT_MAX_SHARD_READS = 120;
+const DEFAULT_MAX_RUN_GZ_BYTES = 16 * 1024 * 1024;
+const DEFAULT_SINGLE_PASS_GZ_BYTES = 2 * 1024 * 1024;
+const DEFAULT_SLICE_TARGET_GZ_BYTES = Math.floor(1.5 * 1024 * 1024);
+const DEFAULT_MAX_PARTITION_GZ_BYTES = 48 * 1024 * 1024;
+const HOUR_FINALIZE_GRACE_MINS = 10;
+const FLUSH_BATCH_CHARS = 65_536;
 const EOD_FINALIZE_MINS = 20 * 60 + 30;
 
 export interface RawCompactedPartitionState {
@@ -51,6 +59,8 @@ export interface RawCompactionOptions {
   maxPartitions?: number;
   maxShardReads?: number;
   maxPartitionBytes?: number;
+  maxRunGzBytes?: number;
+  singlePassMaxGzBytes?: number;
   force?: boolean;
   nowMs?: number;
   source?: string;
@@ -87,12 +97,20 @@ export interface HourlyRawCompactionCronResult {
   result?: RawCompactionResult;
 }
 
+interface RawShardMeta {
+  key: string;
+  size: number;
+  minEventTsMs?: number;
+  maxEventTsMs?: number;
+}
+
 interface RawShardGroup {
   partId: string;
   stream: CuratedRawStreamName;
   ticker: string;
   dateStr: string;
-  shards: Array<{ key: string; size: number }>;
+  hourStr: string;
+  shards: RawShardMeta[];
   totalGzBytes: number;
   sourceDigest: string;
   finalized: boolean;
@@ -166,11 +184,12 @@ async function saveRawCompactionState(
     .run();
 }
 
-function isRawDateFinalized(dateStr: string, etClock: EtClockSnapshot): boolean {
-  return (
-    dateStr < etClock.dateStr ||
-    (dateStr === etClock.dateStr && etClock.mins >= EOD_FINALIZE_MINS)
-  );
+function isRawHourFinalized(dateStr: string, hourStr: string, etClock: EtClockSnapshot): boolean {
+  if (dateStr < etClock.dateStr) return true;
+  if (dateStr > etClock.dateStr) return false;
+  const hourNum = Number(hourStr);
+  if (!Number.isFinite(hourNum)) return false;
+  return etClock.mins >= (hourNum + 1) * 60 + HOUR_FINALIZE_GRACE_MINS;
 }
 
 function buildDedupeKey(stream: CuratedRawStreamName, obj: Record<string, unknown>): string {
@@ -196,7 +215,13 @@ async function listRawShards(
 ): Promise<RawShardGroup[]> {
   const byPart = new Map<
     string,
-    { stream: CuratedRawStreamName; ticker: string; dateStr: string; shards: Array<{ key: string; size: number }> }
+    {
+      stream: CuratedRawStreamName;
+      ticker: string;
+      dateStr: string;
+      hourStr: string;
+      shards: RawShardMeta[];
+    }
   >();
 
   for (const stream of streams) {
@@ -206,21 +231,32 @@ async function listRawShards(
         prefix: `${stream}/`,
         limit: 1000,
         cursor,
+        include: ['customMetadata'],
       });
       for (const obj of page.objects) {
         if (!isValidPartitionedArchiveKey(obj.key)) continue;
         const parts = obj.key.split('/');
         const ticker = parts[1]!;
         const dateStr = parts[2]!;
+        const hourStr = parts[3]!;
         if (fromDate && dateStr < fromDate) continue;
         if (toDate && dateStr > toDate) continue;
-        const partId = `${stream}|${ticker}|${dateStr}`;
+        const partId = `${stream}|${ticker}|${dateStr}|${hourStr}`;
         let grp = byPart.get(partId);
         if (!grp) {
-          grp = { stream, ticker, dateStr, shards: [] };
+          grp = { stream, ticker, dateStr, hourStr, shards: [] };
           byPart.set(partId, grp);
         }
-        grp.shards.push({ key: obj.key, size: Number(obj.size ?? 0) });
+        const rawMin = obj.customMetadata?.min_event_ts_ms;
+        const rawMax = obj.customMetadata?.max_event_ts_ms;
+        const minNum = rawMin !== undefined ? Number(rawMin) : NaN;
+        const maxNum = rawMax !== undefined ? Number(rawMax) : NaN;
+        grp.shards.push({
+          key: obj.key,
+          size: Number(obj.size ?? 0),
+          minEventTsMs: Number.isFinite(minNum) ? minNum : undefined,
+          maxEventTsMs: Number.isFinite(maxNum) ? maxNum : undefined,
+        });
       }
       if (!page.truncated || !page.cursor) break;
       cursor = page.cursor;
@@ -238,20 +274,173 @@ async function listRawShards(
       stream: grp.stream,
       ticker: grp.ticker,
       dateStr: grp.dateStr,
+      hourStr: grp.hourStr,
       shards: grp.shards,
       totalGzBytes,
       sourceDigest,
-      finalized: isRawDateFinalized(grp.dateStr, etClock),
+      finalized: isRawHourFinalized(grp.dateStr, grp.hourStr, etClock),
     });
   }
 
-  out.sort((a, b) => (a.dateStr !== b.dateStr ? (a.dateStr < b.dateStr ? -1 : 1) : a.partId < b.partId ? -1 : 1));
+  out.sort((a, b) => {
+    if (a.dateStr !== b.dateStr) return a.dateStr < b.dateStr ? -1 : 1;
+    if (a.hourStr !== b.hourStr) return a.hourStr < b.hourStr ? -1 : 1;
+    return a.partId < b.partId ? -1 : a.partId > b.partId ? 1 : 0;
+  });
   return out;
+}
+
+interface DedupedRawItem {
+  e: number;
+  r: number;
+  l: string;
+}
+
+interface TimeSliceBound {
+  lo: number;
+  hi: number;
+}
+
+interface CuratedBoundsTracker {
+  count: number;
+  minEventTs: number;
+  maxEventTs: number;
+  minRecvTs: number;
+  maxRecvTs: number;
+}
+
+function buildTimeSlices(grp: RawShardGroup): TimeSliceBound[] {
+  const k = Math.max(4, Math.min(24, Math.ceil(grp.totalGzBytes / DEFAULT_SLICE_TARGET_GZ_BYTES)));
+  let allHaveMeta = grp.shards.length > 0;
+  let minTs = Infinity;
+  let maxTs = -Infinity;
+
+  for (const shard of grp.shards) {
+    if (shard.minEventTsMs === undefined || shard.maxEventTsMs === undefined) {
+      allHaveMeta = false;
+      break;
+    }
+    if (shard.minEventTsMs < minTs) minTs = shard.minEventTsMs;
+    if (shard.maxEventTsMs > maxTs) maxTs = shard.maxEventTsMs;
+  }
+
+  if (allHaveMeta && Number.isFinite(minTs) && Number.isFinite(maxTs)) {
+    if (maxTs <= minTs) {
+      return [{ lo: -Infinity, hi: Infinity }];
+    }
+    const span = maxTs + 1 - minTs;
+    const sliceCount = Math.min(k, Math.max(1, span));
+    const slices: TimeSliceBound[] = [];
+    for (let i = 0; i < sliceCount; i++) {
+      const lo = i === 0 ? -Infinity : minTs + Math.floor((i * span) / sliceCount);
+      const hi = i === sliceCount - 1 ? Infinity : minTs + Math.floor(((i + 1) * span) / sliceCount);
+      slices.push({ lo, hi });
+    }
+    return slices;
+  }
+
+  const hourNum = Number(grp.hourStr);
+  const hourStartMs = etDateToMidnightEpochSec(grp.dateStr) * 1000 + hourNum * 3_600_000;
+  const hourEndMs = hourStartMs + 3_600_000;
+  const slices: TimeSliceBound[] = [{ lo: -Infinity, hi: hourStartMs }];
+  for (let i = 0; i < k; i++) {
+    const lo = hourStartMs + Math.floor((i * 3_600_000) / k);
+    const hi = hourStartMs + Math.floor(((i + 1) * 3_600_000) / k);
+    slices.push({ lo, hi });
+  }
+  slices.push({ lo: hourEndMs, hi: Infinity });
+  return slices;
+}
+
+function shardOverlapsSlice(shard: RawShardMeta, lo: number, hi: number): boolean {
+  if (shard.minEventTsMs === undefined || shard.maxEventTsMs === undefined) return true;
+  return shard.maxEventTsMs >= lo && shard.minEventTsMs < hi;
+}
+
+async function flushSortedSlice(
+  deduped: Map<string, DedupedRawItem>,
+  writer: StreamingGzipSha256Writer,
+  tracker: CuratedBoundsTracker,
+): Promise<void> {
+  if (deduped.size === 0) return;
+  const items: Array<DedupedRawItem | undefined> = Array.from(deduped.values());
+  deduped.clear();
+
+  items.sort((a, b) => {
+    const x = a!;
+    const y = b!;
+    if (x.e !== y.e) return x.e - y.e;
+    if (x.r !== y.r) return x.r - y.r;
+    return x.l < y.l ? -1 : x.l > y.l ? 1 : 0;
+  });
+
+  let batchParts: string[] = [];
+  let batchChars = 0;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    items[i] = undefined;
+    tracker.count += 1;
+    if (item.e < tracker.minEventTs) tracker.minEventTs = item.e;
+    if (item.e > tracker.maxEventTs) tracker.maxEventTs = item.e;
+    if (item.r < tracker.minRecvTs) tracker.minRecvTs = item.r;
+    if (item.r > tracker.maxRecvTs) tracker.maxRecvTs = item.r;
+
+    batchParts.push(`${item.l}\n`);
+    batchChars += item.l.length + 1;
+    if (batchChars >= FLUSH_BATCH_CHARS) {
+      await writer.writeText(batchParts.join(''));
+      batchParts = [];
+      batchChars = 0;
+    }
+  }
+  if (batchParts.length > 0) {
+    await writer.writeText(batchParts.join(''));
+  }
+}
+
+async function collectShardRangeIntoDedupMap(
+  deps: RawCompactionDeps,
+  stream: CuratedRawStreamName,
+  shards: readonly RawShardMeta[],
+  lo: number,
+  hi: number,
+  nowMs: number,
+  deduped: Map<string, DedupedRawItem>,
+): Promise<{ shardsRead: number; decodedRawBytes: number }> {
+  let shardsRead = 0;
+  let decodedRawBytes = 0;
+
+  for (const shard of shards) {
+    const obj = await deps.bucket.get(shard.key);
+    shardsRead += 1;
+    if (!obj) continue;
+
+    decodedRawBytes += await forEachGunzipLine(obj, (rawLine) => {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(rawLine) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const eventTsNum = Number(parsed.event_ts_ms ?? parsed.recv_ts_ms ?? nowMs);
+      const recvTsNum = Number(parsed.recv_ts_ms ?? eventTsNum);
+      const eventTsMs = Number.isFinite(eventTsNum) ? Math.floor(eventTsNum) : Math.floor(nowMs);
+      if (eventTsMs < lo || eventTsMs >= hi) return;
+      const recvTsMs = Number.isFinite(recvTsNum) ? Math.floor(recvTsNum) : eventTsMs;
+      const tieKey = buildDedupeKey(stream, parsed);
+      const existing = deduped.get(tieKey);
+      if (!existing || recvTsMs < existing.r) {
+        deduped.set(tieKey, { e: eventTsMs, r: recvTsMs, l: rawLine });
+      }
+    });
+  }
+
+  return { shardsRead, decodedRawBytes };
 }
 
 /**
  * Converges raw DO streaming shards (`nbbo`/`flow`/`ticks`) into canonical deduplicated, sorted
- * daily files under `curated/{stream}/{TICKER}/{YYYY-MM-DD}/`. Raw shards are never deleted.
+ * hourly files under `curated/{stream}/{TICKER}/{YYYY-MM-DD}/{HH}/`. Raw shards are never deleted.
  */
 export async function compactRawStreamsToR2(
   deps: RawCompactionDeps,
@@ -265,11 +454,37 @@ export async function compactRawStreamsToR2(
   const maxShardReads = Math.max(1, Math.min(2000, Math.floor(opts?.maxShardReads ?? DEFAULT_MAX_SHARD_READS)));
   const maxPartitionBytes = Math.max(
     1024 * 1024,
-    Math.floor(opts?.maxPartitionBytes ?? DEFAULT_MAX_PARTITION_RAW_BYTES),
+    Math.floor(opts?.maxPartitionBytes ?? DEFAULT_MAX_PARTITION_GZ_BYTES),
+  );
+  const maxRunGzBytes = Math.max(
+    1024 * 1024,
+    Math.floor(opts?.maxRunGzBytes ?? DEFAULT_MAX_RUN_GZ_BYTES),
+  );
+  const singlePassMaxGzBytes = Math.max(
+    1,
+    Math.floor(opts?.singlePassMaxGzBytes ?? DEFAULT_SINGLE_PASS_GZ_BYTES),
   );
   const source = opts?.source ?? 'r2-raw-compactor';
 
   const state = await loadRawCompactionState(deps.db);
+
+  // Clean up any legacy pre-hourly daily curated objects from earlier runs before scanning raw shards.
+  const legacyKeysToDelete: string[] = [];
+  for (const [partId, prev] of Object.entries(state.partitions)) {
+    if (!isValidCuratedRawKey(prev.key)) {
+      legacyKeysToDelete.push(prev.key);
+      delete state.partitions[partId];
+    }
+  }
+  if (legacyKeysToDelete.length > 0) {
+    if (typeof deps.bucket.delete === 'function') {
+      for (let i = 0; i < legacyKeysToDelete.length; i += 50) {
+        await deps.bucket.delete(legacyKeysToDelete.slice(i, i + 50));
+      }
+    }
+    await saveRawCompactionState(deps.db, state, nowMs);
+  }
+
   const groups = await listRawShards(
     deps.bucket,
     streams,
@@ -292,8 +507,10 @@ export async function compactRawStreamsToR2(
   let partitionsCompacted = 0;
   let rowsCompacted = 0;
   let shardsRead = 0;
+  let runGzBytes = 0;
   let totalRawBytes = 0;
   let totalGzBytes = 0;
+  let processedSinceSave = 0;
   let stoppedByBudget = false;
 
   for (const grp of dirtyGroups) {
@@ -301,7 +518,12 @@ export async function compactRawStreamsToR2(
       stoppedByBudget = true;
       break;
     }
-    if (shardsRead > 0 && shardsRead + grp.shards.length > maxShardReads) {
+    if (
+      shardsRead > 0 &&
+      (shardsRead >= maxShardReads ||
+        shardsRead + grp.shards.length > maxShardReads ||
+        runGzBytes >= maxRunGzBytes)
+    ) {
       stoppedByBudget = true;
       break;
     }
@@ -309,7 +531,7 @@ export async function compactRawStreamsToR2(
       skippedOversized.push({
         stream: grp.stream,
         ticker: grp.ticker,
-        dateStr: grp.dateStr,
+        dateStr: `${grp.dateStr}/${grp.hourStr}`,
         gzBytes: grp.totalGzBytes,
         rawBytes: 0,
         shards: grp.shards.length,
@@ -317,79 +539,68 @@ export async function compactRawStreamsToR2(
       continue;
     }
 
-    const deduped = new Map<
-      string,
-      { eventTsMs: number; recvTsMs: number; tieKey: string; rawLine: string }
-    >();
-    let decodedRawBytes = 0;
-    let oversized = false;
+    const writer = createStreamingGzipSha256Writer();
+    const tracker: CuratedBoundsTracker = {
+      count: 0,
+      minEventTs: Infinity,
+      maxEventTs: -Infinity,
+      minRecvTs: Infinity,
+      maxRecvTs: -Infinity,
+    };
 
-    for (const shard of grp.shards) {
-      const obj = await deps.bucket.get(shard.key);
-      shardsRead += 1;
-      if (!obj) continue;
-      const ab = await obj.arrayBuffer();
-      const text = await gunzipUtf8(new Uint8Array(ab));
-      decodedRawBytes += text.length;
-      if (decodedRawBytes > maxPartitionBytes) {
-        oversized = true;
-        break;
-      }
-
-      const lines = text.split('\n');
-      for (let i = 0; i < lines.length; i++) {
-        const rawLine = lines[i]!.trim();
-        if (!rawLine) continue;
-        let parsed: Record<string, unknown>;
-        try {
-          parsed = JSON.parse(rawLine) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        const eventTsNum = Number(parsed.event_ts_ms ?? parsed.recv_ts_ms ?? nowMs);
-        const recvTsNum = Number(parsed.recv_ts_ms ?? eventTsNum);
-        const eventTsMs = Number.isFinite(eventTsNum) ? Math.floor(eventTsNum) : Math.floor(nowMs);
-        const recvTsMs = Number.isFinite(recvTsNum) ? Math.floor(recvTsNum) : eventTsMs;
-        const tieKey = buildDedupeKey(grp.stream, parsed);
-        const existing = deduped.get(tieKey);
-        if (!existing || recvTsMs < existing.recvTsMs) {
-          deduped.set(tieKey, { eventTsMs, recvTsMs, tieKey, rawLine });
-        }
+    if (grp.totalGzBytes <= singlePassMaxGzBytes) {
+      const deduped = new Map<string, DedupedRawItem>();
+      const stats = await collectShardRangeIntoDedupMap(
+        deps,
+        grp.stream,
+        grp.shards,
+        -Infinity,
+        Infinity,
+        nowMs,
+        deduped,
+      );
+      shardsRead += stats.shardsRead;
+      await flushSortedSlice(deduped, writer, tracker);
+    } else {
+      const slices = buildTimeSlices(grp);
+      for (const slice of slices) {
+        const matchingShards = grp.shards.filter((s) => shardOverlapsSlice(s, slice.lo, slice.hi));
+        if (matchingShards.length === 0) continue;
+        const deduped = new Map<string, DedupedRawItem>();
+        const stats = await collectShardRangeIntoDedupMap(
+          deps,
+          grp.stream,
+          matchingShards,
+          slice.lo,
+          slice.hi,
+          nowMs,
+          deduped,
+        );
+        shardsRead += stats.shardsRead;
+        await flushSortedSlice(deduped, writer, tracker);
       }
     }
 
-    if (oversized) {
-      skippedOversized.push({
-        stream: grp.stream,
-        ticker: grp.ticker,
-        dateStr: grp.dateStr,
-        gzBytes: grp.totalGzBytes,
-        rawBytes: decodedRawBytes,
-        shards: grp.shards.length,
-      });
-      continue;
-    }
+    runGzBytes += grp.totalGzBytes;
 
-    const sorted = Array.from(deduped.values()).sort((a, b) => {
-      if (a.eventTsMs !== b.eventTsMs) return a.eventTsMs - b.eventTsMs;
-      if (a.recvTsMs !== b.recvTsMs) return a.recvTsMs - b.recvTsMs;
-      return a.tieKey < b.tieKey ? -1 : a.tieKey > b.tieKey ? 1 : 0;
-    });
-
-    const entries: BiTemporalArchiveEntry[] = sorted.map((item) => ({
-      line: item.rawLine,
-      eventTsMs: item.eventTsMs,
-      recvTsMs: item.recvTsMs,
-      ticker: grp.ticker,
-    }));
-
-    if (entries.length > 0) {
-      const written = await writeCuratedRawBatch(
+    if (tracker.count > 0) {
+      const encoded = await writer.finish();
+      const written = await putCuratedRawEncoded(
         deps.bucket,
         grp.stream,
         grp.ticker,
         grp.dateStr,
-        entries,
+        grp.hourStr,
+        {
+          gz: encoded.gz,
+          count: tracker.count,
+          rawBytes: encoded.rawBytes,
+          sha256: encoded.sha256,
+          minEventTs: Number.isFinite(tracker.minEventTs) ? Math.floor(tracker.minEventTs) : Math.floor(nowMs),
+          maxEventTs: Number.isFinite(tracker.maxEventTs) ? Math.floor(tracker.maxEventTs) : Math.floor(nowMs),
+          minRecvTs: Number.isFinite(tracker.minRecvTs) ? Math.floor(tracker.minRecvTs) : Math.floor(nowMs),
+          maxRecvTs: Number.isFinite(tracker.maxRecvTs) ? Math.floor(tracker.maxRecvTs) : Math.floor(nowMs),
+        },
         {
           nowMs,
           source,
@@ -410,6 +621,16 @@ export async function compactRawStreamsToR2(
       rowsCompacted += written.count;
       totalRawBytes += written.rawBytes;
       totalGzBytes += written.gzBytes;
+      processedSinceSave += 1;
+
+      if (processedSinceSave >= 4 || grp.totalGzBytes >= DEFAULT_SINGLE_PASS_GZ_BYTES) {
+        state.lastRunAtMs = nowMs;
+        state.pendingBacklog = true;
+        await saveRawCompactionState(deps.db, state, nowMs);
+        processedSinceSave = 0;
+      }
+    } else {
+      await writer.finish().catch(() => undefined);
     }
   }
 
@@ -437,7 +658,7 @@ export async function compactRawStreamsToR2(
 
 /**
  * Hourly/EOD scheduler wrapper for raw stream compaction.
- * Runs at `:15` hourly and once per day at/after `20:30 ET` to finalize raw days cleanly.
+ * Runs at `:15` hourly and once per day at/after `20:30 ET` to finalize closed hours cleanly.
  */
 export async function runRawCompactionIfDue(
   deps: RawCompactionDeps,
@@ -451,7 +672,8 @@ export async function runRawCompactionIfDue(
   const eodDue =
     etClock.mins >= EOD_FINALIZE_MINS && state.lastEodFinalizedDate !== etClock.dateStr;
 
-  const hasPendingBacklog = Boolean(state.pendingBacklog) || state.lastRunAtMs === null;
+  const hasLegacyCurated = Object.values(state.partitions).some((p) => !isValidCuratedRawKey(p.key));
+  const hasPendingBacklog = Boolean(state.pendingBacklog) || state.lastRunAtMs === null || hasLegacyCurated;
 
   if (!eodDue && !hasPendingBacklog && (utcMin < 15 || state.lastHourlyCronSlot === hourSlot)) {
     return { skipped: true, hourSlot, utcMin };

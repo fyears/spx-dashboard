@@ -34,7 +34,7 @@ function printUsageAndExit(code = 1): never {
 
 Commands:
   export      Export local SQLite / remote D1 tables -> deterministic R2 ground-truth streams (9 streams)
-  compact     Converge raw DO shards (nbbo/flow/ticks) -> curated/{stream}/{TICKER}/{DATE}/
+  compact     Converge raw DO shards (nbbo/flow/ticks) -> curated/{stream}/{TICKER}/{DATE}/{HH}/
   reconcile   Compare partition counts, SHA-256 presence & finalization across SQLite/D1 and R2
   rehydrate   Losslessly restore SQLite/D1 tables from R2 deterministic objects (verifying SHA-256)
   manifest    Write _manifests/ground-truth-latest.json from kv_store state

@@ -12,6 +12,10 @@ import {
 import { exportD1ArchiveToR2 } from '../server/d1ArchiveExporter.ts';
 import {
   GROUND_TRUTH_MANIFEST_KEY,
+  StreamingSha256,
+  forEachGunzipLine,
+  gzipUtf8,
+  sha256Hex,
   writeArchiveBatch,
   type R2BucketLike,
   type R2ListResultLike,
@@ -19,6 +23,7 @@ import {
   type R2ObjectHeadLike,
 } from '../server/r2Archive.ts';
 import {
+  R2_RAW_COMPACTION_STATE_KV_KEY,
   compactRawStreamsToR2,
   loadRawCompactionState,
   writeGroundTruthManifest,
@@ -428,8 +433,8 @@ describe('R2 raw stream compactor & ground-truth manifest', () => {
       assert.equal(res1.rowsCompacted, 3); // 2 deduped nbbo + 1 tick
 
       // Raw shards were preserved untouched
-      const nbboCuratedKey = 'curated/nbbo/SPX/2026-12-04/nbbo-SPX-20261204.ndjson.gz';
-      const ticksCuratedKey = 'curated/ticks/SPX/2026-12-04/ticks-SPX-20261204.ndjson.gz';
+      const nbboCuratedKey = 'curated/nbbo/SPX/2026-12-04/10/nbbo-SPX-20261204T10.ndjson.gz';
+      const ticksCuratedKey = 'curated/ticks/SPX/2026-12-04/10/ticks-SPX-20261204T10.ndjson.gz';
       assert.ok(stored.has(nbboCuratedKey));
       assert.ok(stored.has(ticksCuratedKey));
       assert.equal(stored.get(nbboCuratedKey)!.customMetadata.finalized, 'true');
@@ -456,6 +461,276 @@ describe('R2 raw stream compactor & ground-truth manifest', () => {
       assert.ok(stored.has(GROUND_TRUTH_MANIFEST_KEY));
       const state = await loadRawCompactionState(db);
       assert.equal(Object.keys(state.partitions).length, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('StreamingSha256 matches Web Crypto SHA-256 bit-for-bit across boundary lengths and irregular UTF-8 chunks', async () => {
+    const encoder = new TextEncoder();
+    const boundaryLengths = [0, 3, 55, 56, 63, 64, 65];
+    for (const len of boundaryLengths) {
+      const payload = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        payload[i] = (i * 31 + 7) & 0xff;
+      }
+      const expected = await sha256Hex(payload);
+      const hasher = new StreamingSha256();
+      hasher.update(payload);
+      assert.equal(hasher.digestHex(), expected, `length ${len} mismatch`);
+    }
+
+    let text = '';
+    for (let i = 0; i < 7000; i++) {
+      text += `line-${i}-αβγ-SPXW-${i % 97}\n`;
+    }
+    const bigBytes = encoder.encode(text);
+    assert.ok(bigBytes.byteLength >= 150 * 1024);
+    const expectedBig = await sha256Hex(bigBytes);
+    const chunkSizes = [1, 7, 63, 64, 65, 513, 4099];
+    const hasher = new StreamingSha256();
+    let offset = 0;
+    let step = 0;
+    while (offset < bigBytes.byteLength) {
+      const sz = chunkSizes[step++ % chunkSizes.length]!;
+      const end = Math.min(offset + sz, bigBytes.byteLength);
+      hasher.update(bigBytes.subarray(offset, end));
+      offset = end;
+    }
+    assert.equal(hasher.digestHex(), expectedBig);
+    // Calling digestHex repeatedly does not mutate internal state
+    assert.equal(hasher.digestHex(), expectedBig);
+  });
+
+  it('forEachGunzipLine decodes gzipped body streams, arrayBuffer fallbacks, and plain UTF-8 streams identically', async () => {
+    const sampleText = '{"a":1}\r\n\n{"b":2}\n{"c":3}';
+    const { bytes: gz } = await gzipUtf8(sampleText);
+    const plain = new TextEncoder().encode(sampleText);
+
+    const makeBodyStream = (bytes: Uint8Array, chunkSize: number): ReadableStream<Uint8Array> => {
+      let off = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (off >= bytes.byteLength) {
+            controller.close();
+            return;
+          }
+          const end = Math.min(off + chunkSize, bytes.byteLength);
+          controller.enqueue(bytes.slice(off, end));
+          off = end;
+        },
+      });
+    };
+
+    const collectedStreamed: string[] = [];
+    await forEachGunzipLine(
+      {
+        key: 'test-stream.ndjson.gz',
+        size: gz.byteLength,
+        body: makeBodyStream(gz, 3),
+        async arrayBuffer() {
+          throw new Error('should read from body stream');
+        },
+      },
+      (line) => collectedStreamed.push(line),
+    );
+    assert.deepEqual(collectedStreamed, ['{"a":1}', '{"b":2}', '{"c":3}']);
+
+    const collectedFallback: string[] = [];
+    await forEachGunzipLine(
+      {
+        key: 'test-ab.ndjson.gz',
+        size: gz.byteLength,
+        async arrayBuffer() {
+          return gz.slice().buffer;
+        },
+      },
+      (line) => collectedFallback.push(line),
+    );
+    assert.deepEqual(collectedFallback, ['{"a":1}', '{"b":2}', '{"c":3}']);
+
+    const collectedPlain: string[] = [];
+    await forEachGunzipLine(
+      {
+        key: 'test-plain.ndjson',
+        size: plain.byteLength,
+        body: makeBodyStream(plain, 5),
+        async arrayBuffer() {
+          return plain.slice().buffer;
+        },
+      },
+      (line) => collectedPlain.push(line),
+    );
+    assert.deepEqual(collectedPlain, ['{"a":1}', '{"b":2}', '{"c":3}']);
+  });
+
+  it('multi-slice compaction yields bit-for-bit identical curated output and sha256 with or without shard customMetadata', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-r2-multislice-'));
+    try {
+      const store = new SqliteMarketStore(join(dir, 'market.db'));
+      await store.init();
+      const db = store.getD1Adapter();
+      const { bucket, stored } = createMemoryR2Full();
+
+      const tBase = Date.UTC(2026, 11, 4, 15, 5, 0); // 10:05 ET 2026-12-04
+      // Include earlier eventTsMs (< hourStart), multiple in-hour timestamps, duplicate, and late recvTsMs
+      await writeArchiveBatch(
+        bucket,
+        'flow',
+        [
+          {
+            ticker: 'NVDA',
+            eventTsMs: tBase - 12 * 60_000, // 09:53 ET (before hourStartMs)
+            recvTsMs: tBase + 100,
+            line: JSON.stringify({ id: 'tr-early', ticker: 'NVDA', price: 140.1, size: 10, event_ts_ms: tBase - 12 * 60_000, recv_ts_ms: tBase + 100 }),
+          },
+          {
+            ticker: 'NVDA',
+            eventTsMs: tBase + 40 * 60_000, // 10:45 ET
+            recvTsMs: tBase + 40 * 60_000 + 20,
+            line: JSON.stringify({ id: 'tr-late', ticker: 'NVDA', price: 141.5, size: 20, event_ts_ms: tBase + 40 * 60_000, recv_ts_ms: tBase + 40 * 60_000 + 20 }),
+          },
+          {
+            ticker: 'NVDA',
+            eventTsMs: tBase + 15 * 60_000, // 10:20 ET
+            recvTsMs: tBase + 15 * 60_000 + 999,
+            line: JSON.stringify({ id: 'tr-mid', ticker: 'NVDA', price: 140.8, size: 15, event_ts_ms: tBase + 15 * 60_000, recv_ts_ms: tBase + 15 * 60_000 + 999 }),
+          },
+        ],
+        tBase + 100, // minRecvTs in 10 ET hour
+        'NVDA',
+      );
+      await writeArchiveBatch(
+        bucket,
+        'flow',
+        [
+          // Duplicate of tr-mid with earlier recv_ts_ms -> must win in both single & multi-slice
+          {
+            ticker: 'NVDA',
+            eventTsMs: tBase + 15 * 60_000,
+            recvTsMs: tBase + 15 * 60_000 + 100,
+            line: JSON.stringify({ id: 'tr-mid', ticker: 'NVDA', price: 140.8, size: 15, event_ts_ms: tBase + 15 * 60_000, recv_ts_ms: tBase + 15 * 60_000 + 100 }),
+          },
+          {
+            ticker: 'NVDA',
+            eventTsMs: tBase + 60 * 60_000, // >= hourEndMs (11:05 ET)
+            recvTsMs: tBase + 58 * 60_000, // still received in 10 ET hour
+            line: JSON.stringify({ id: 'tr-edge', ticker: 'NVDA', price: 142.0, size: 5, event_ts_ms: tBase + 60 * 60_000, recv_ts_ms: tBase + 58 * 60_000 }),
+          },
+        ],
+        tBase + 58 * 60_000,
+        'NVDA',
+      );
+
+      const compactNow = Date.UTC(2026, 11, 5, 2, 0, 0);
+      const curatedKey = 'curated/flow/NVDA/2026-12-04/10/flow-NVDA-20261204T10.ndjson.gz';
+
+      // 1) Single-pass reference
+      const resSingle = await compactRawStreamsToR2(
+        { db, bucket },
+        { nowMs: compactNow, singlePassMaxGzBytes: 10 * 1024 * 1024, force: true },
+      );
+      assert.equal(resSingle.partitionsCompacted, 1);
+      const singleObj = stored.get(curatedKey)!;
+      const singleRaw = gunzipSync(singleObj.bytes).toString('utf8');
+      const singleSha = singleObj.customMetadata.sha256;
+
+      // 2) Multi-slice with customMetadata present
+      const resMultiMeta = await compactRawStreamsToR2(
+        { db, bucket },
+        { nowMs: compactNow + 1000, singlePassMaxGzBytes: 1, force: true },
+      );
+      assert.equal(resMultiMeta.partitionsCompacted, 1);
+      const multiMetaObj = stored.get(curatedKey)!;
+      assert.equal(gunzipSync(multiMetaObj.bytes).toString('utf8'), singleRaw);
+      assert.equal(multiMetaObj.customMetadata.sha256, singleSha);
+
+      // 3) Multi-slice with customMetadata omitted in list() (S3 ListObjectsV2 fallback)
+      const s3ListBucket: R2BucketLike = {
+        ...bucket,
+        async list(opts) {
+          const res = await bucket.list({ ...opts, include: undefined });
+          return {
+            ...res,
+            objects: res.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded })),
+          };
+        },
+      };
+      const resMultiNoMeta = await compactRawStreamsToR2(
+        { db, bucket: s3ListBucket },
+        { nowMs: compactNow + 2000, singlePassMaxGzBytes: 1, force: true },
+      );
+      assert.equal(resMultiNoMeta.partitionsCompacted, 1);
+      const multiNoMetaObj = stored.get(curatedKey)!;
+      assert.equal(gunzipSync(multiNoMetaObj.bytes).toString('utf8'), singleRaw);
+      assert.equal(multiNoMetaObj.customMetadata.sha256, singleSha);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-cleans legacy pre-hourly daily curated objects from bucket and state', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-r2-legacy-clean-'));
+    try {
+      const store = new SqliteMarketStore(join(dir, 'market.db'));
+      await store.init();
+      const db = store.getD1Adapter();
+      const { bucket, stored } = createMemoryR2Full();
+
+      const tBase = Date.UTC(2026, 11, 4, 15, 10, 0); // 10:10 ET
+      await writeArchiveBatch(
+        bucket,
+        'nbbo',
+        [
+          {
+            ticker: 'SPX',
+            eventTsMs: tBase,
+            recvTsMs: tBase + 5,
+            line: JSON.stringify({ c: 'SPXW261204C06050000', b: 11.1, a: 11.3, bs: 3, as: 4, event_ts_ms: tBase, recv_ts_ms: tBase + 5 }),
+          },
+        ],
+        tBase + 10,
+        'SPX',
+      );
+
+      // Seed legacy daily curated object & kv_store entry
+      const legacyKey = 'curated/nbbo/SPX/2026-12-04/nbbo-SPX-20261204.ndjson.gz';
+      await bucket.put(legacyKey, new Uint8Array([1, 2, 3]), {});
+      await db
+        .prepare('INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES (?, ?, ?)')
+        .bind(
+          R2_RAW_COMPACTION_STATE_KV_KEY,
+          JSON.stringify({
+            version: 2,
+            lastRunAtMs: tBase,
+            lastHourlyCronSlot: null,
+            lastEodFinalizedDate: null,
+            pendingBacklog: false,
+            partitions: {
+              'nbbo|SPX|2026-12-04': {
+                sourceDigest: 'old',
+                compactedAtMs: tBase,
+                rows: 1,
+                sha256: 'deadbeef',
+                finalized: true,
+                key: legacyKey,
+              },
+            },
+          }),
+          tBase,
+        )
+        .run();
+
+      const compactNow = Date.UTC(2026, 11, 5, 2, 0, 0);
+      const res = await compactRawStreamsToR2({ db, bucket }, { nowMs: compactNow });
+      assert.equal(res.done, true);
+      assert.equal(res.partitionsCompacted, 1);
+      assert.equal(stored.has(legacyKey), false);
+      assert.ok(stored.has('curated/nbbo/SPX/2026-12-04/10/nbbo-SPX-20261204T10.ndjson.gz'));
+
+      const state = await loadRawCompactionState(db);
+      assert.equal(state.partitions['nbbo|SPX|2026-12-04'], undefined);
+      assert.ok(state.partitions['nbbo|SPX|2026-12-04|10']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -89,8 +89,8 @@ flowchart TB
   * `DB`（示例名 `spx-dashboard-db`）：行情主表、日映射、点位、Straddle、Skewbot 点、KV 状态、账号与加密凭证。
   * `HEATMAP_DB`（示例名 `spx-heatmap-db`，未配置时回退 `DB`）：压缩后的 1m/5m Dealer Heatmap 分桶与开收盘 Dealer GEX。
   * `VISITS_DB`（示例名 `spx-visits-db`）：访客行为小时聚合表与登录防爆破限流表（读写隔离，不干扰行情库）。
-  * `ARCHIVE_R2`（示例名 `spx-market-archive`）：Medallion 双层 Gzip NDJSON 双时态永久数仓（DO 流式 `5` 前缀 + `curated/{nbbo,flow,ticks}` 日终去重融合 `3` 流 + D1 确定性收敛 `9` 流 + `_manifests/ground-truth-latest.json`，均带 `sha256` 与 `finalized` 标记）。
-* **Cron Trigger**：`crons = ["*/15 * * * *"]`，驱动 DO watchdog 巡检与 [`runGroundTruthCronCycle`](../server/archiveApi.ts)（每小时 `:15` D1→R2 `9` 流导出 + `20:30 ET` EOD 终态化扫描 + `curated/` 融合 + D1↔R2 对账 + Manifest 发布）。
+  * `ARCHIVE_R2`（示例名 `spx-market-archive`）：Medallion 双层 Gzip NDJSON 双时态永久数仓（DO 流式 `5` 前缀 + `curated/{nbbo,flow,ticks}` 按小时流式/时间切片去重融合 `3` 流 + D1 确定性收敛 `9` 流 + `_manifests/ground-truth-latest.json`，均带 `sha256` 与 `finalized` 标记）。
+* **Cron Trigger**：`crons = ["*/15 * * * *"]`，驱动 DO watchdog 巡检与 [`runGroundTruthCronCycle`](../server/archiveApi.ts)（每小时 `:15` D1→R2 `9` 流导出 + `20:30 ET` EOD 终态化扫描 + 错峰隔离 `curated/` 按小时流式融合 + D1↔R2 对账 + Manifest 发布）。
 
 ### 2.2 Node.js VPS / 本地开发模式
 * **入口**：[`server/index.ts`](../server/index.ts)，要求 Node.js `>= 23.6.0`（环境运行实测为 `v26.14.0`，原生 strip-types + 内置 `node:sqlite`）。
@@ -115,7 +115,7 @@ flowchart TB
 | [`server/yehangsheRest.ts`](../server/yehangsheRest.ts) | 夜航社纯云端 REST 客户端（`api.yehangshe.com`）：额度查询、WS Token、OHLC/Bars、Heatmap、Dealer GEX、202 物化重试 | 运行时无关 |
 | [`server/accountCrypto.ts`](../server/accountCrypto.ts), [`server/siteAuth.ts`](../server/siteAuth.ts), [`server/oauth.ts`](../server/oauth.ts) | PBKDF2-SHA256、AES-256-GCM、Cookie HMAC-SHA256 鉴权与防爆破限流、Futu OAuth 2.1 + PKCE 管理 | 运行时无关 |
 | [`server/marketSchedule.ts`](../server/marketSchedule.ts) | 美东交易窗口状态机（RTH / EXTENDED / OVERNIGHT / CLOSED / CME / Futu EOD / Heatmap）、SPXW 0DTE 26 合约构造与 OCC 解析 | 运行时无关 |
-| [`server/r2Archive.ts`](../server/r2Archive.ts), [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts), [`server/r2Compactor.ts`](../server/r2Compactor.ts), [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts), [`server/r2S3Client.ts`](../server/r2S3Client.ts), [`server/archiveApi.ts`](../server/archiveApi.ts) | R2 v2 Ground Truth 写入与 SHA-256 校验、`9` 流 D1→R2 导出、`curated/{nbbo,flow,ticks}` 融合与 Manifest、R2→D1 无损重灌与对账、Node S3 SigV4 客户端及共享 `/api/archive/*` 路由 | 运行时无关 |
+| [`server/r2Archive.ts`](../server/r2Archive.ts), [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts), [`server/r2Compactor.ts`](../server/r2Compactor.ts), [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts), [`server/r2S3Client.ts`](../server/r2S3Client.ts), [`server/archiveApi.ts`](../server/archiveApi.ts) | R2 v2 Ground Truth 流式压缩/`StreamingSha256` 校验、`9` 流 D1→R2 导出、`curated/{nbbo,flow,ticks}` 按小时时间切片融合与 Manifest、R2→D1 无损重灌与对账、Node S3 SigV4 客户端及共享 `/api/archive/*` 路由 | 运行时无关 |
 | [`server/futuCollectorSync.ts`](../server/futuCollectorSync.ts) | DO 专用 Futu 增量 1m（CME 期货 + 现金指数）与 EOD（零量修复 + 6 日线 + `daily_mappings`）同步逻辑 | 运行时无关 |
 | [`server/visitsApi.ts`](../server/visitsApi.ts) | 访客统计非阻塞写入与 `/api/visits/stats` 聚合响应 | 运行时无关 |
 | [`server/store/`](../server/store/types.ts) | `MarketStore` / `HeatmapStore` / `VisitStore` 接口与 SQLite / D1 Binding / D1 HTTP 三栖实现及 DDL | SQLite / D1 |
@@ -147,7 +147,7 @@ flowchart TB
 | `/api/archive/object` | `PUT` | **Worker 与 Node VPS 通用（需登录）**：校验分区/D1/`curated/` key、gzip 魔数及不超过 `32 MB` 后写入 R2 |
 | `/api/archive/d1-status` | `GET` | **Worker 与 Node VPS 通用（需登录）**：返回 `r2Configured` 与 `kv_store` 中的 `r2_d1_archive_state_v1`、`r2_raw_compaction_state_v1` 及最近一次 `reconcile` 报告 |
 | `/api/archive/export-d1` | `POST` | **Worker 与 Node VPS 通用（需登录）**：手动触发 `9` 流 D1 → R2 确定性导出（`mode: 'incremental' \| 'full'`, `streams`, `maxPartitions` 1..150, `reset`）并刷新 Manifest |
-| `/api/archive/compact-raw` | `POST` | **Worker 与 Node VPS 通用（需登录）**：触发 DO 原始流 `nbbo` / `flow` / `ticks` → `curated/` 日终去重排序融合并更新 Manifest |
+| `/api/archive/compact-raw` | `POST` | **Worker 与 Node VPS 通用（需登录）**：触发 DO 原始流 `nbbo` / `flow` / `ticks` → `curated/{stream}/{TICKER}/{DATE}/{HH}/` 按小时去重排序融合并更新 Manifest |
 | `/api/archive/reconcile` | `POST` | **Worker 与 Node VPS 通用（需登录）**：全量核对 D1/SQLite 与 R2 9 流分区行数、`sha256` 存在性与历史 `finalized` 状态 |
 | `/api/archive/rehydrate` | `POST` | **Worker 与 Node VPS 通用（需登录）**：校验 `sha256` 后从 R2 无损回灌重建 D1/SQLite 业务表（支持 `streams`, `tickers`, `fromDate`, `toDate`, `dryRun`） |
 | `/api/archive/delete-legacy` | `POST` | **Worker 与 Node VPS 通用（需登录）**：严格校验 `isLegacyArchiveKey` 后批量删除旧版非 ticker 分区 R2 对象（每次 1..500 个 key） |

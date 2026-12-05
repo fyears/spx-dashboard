@@ -463,10 +463,13 @@ export async function runGroundTruthCronCycle(
     { db: deps.db, heatmapDb: deps.heatmapDb, bucket: deps.bucket },
     scheduledMs,
   );
-  const rawRes = await runRawCompactionIfDue(
-    { db: deps.db, bucket: deps.bucket },
-    scheduledMs,
-  );
+  const d1Heavy =
+    !d1Res.skipped &&
+    (Boolean(d1Res.result?.state.fullRunActive) ||
+      (d1Res.result?.partitionsWritten ?? 0) >= 40);
+  const rawRes = d1Heavy
+    ? { skipped: true, hourSlot: d1Res.hourSlot, utcMin: d1Res.utcMin, result: undefined }
+    : await runRawCompactionIfDue({ db: deps.db, bucket: deps.bucket }, scheduledMs);
 
   let reconcileRan = false;
   if (!d1Res.skipped && d1Res.result?.done && !d1Res.result.state.fullRunActive) {
