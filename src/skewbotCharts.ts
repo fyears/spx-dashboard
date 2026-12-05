@@ -2,6 +2,7 @@ import {
   FDV_KEYS,
   computeCausalFlexAlarmThreshold,
   detectCausalPeakSeries,
+  stabilizeCausalLiquidity,
   type CurveErrorStat,
   type FdvKey,
   type SkewbotComputedFrame,
@@ -51,6 +52,112 @@ export interface ChartCtrlFlags {
   curveItm: boolean;
   termWings: boolean;
   termBracket: boolean;
+  series?: Record<string, boolean>;
+}
+
+export type SubcurveView = 'tilt' | 'fdv' | 'flex' | 'shear' | 'liquidity' | 'curve' | 'term';
+
+export interface SubcurveDef {
+  key: string;
+  label: string;
+  color: string;
+  defaultOn: boolean;
+}
+
+export const SUBCURVE_DEFS: Record<SubcurveView, readonly SubcurveDef[]> = {
+  tilt: [
+    { key: 'tilt:quoteC', label: 'Quote C', color: '#22c55e', defaultOn: true },
+    { key: 'tilt:quoteP', label: 'Quote P', color: '#a855f7', defaultOn: true },
+    { key: 'tilt:txnC', label: 'Txn C', color: '#06b6d4', defaultOn: true },
+    { key: 'tilt:txnP', label: 'Txn P', color: '#ec4899', defaultOn: true },
+    { key: 'tilt:richC', label: 'Rich C', color: '#60a5fa', defaultOn: false },
+    { key: 'tilt:richP', label: 'Rich P', color: '#f59e0b', defaultOn: false },
+    { key: 'tilt:spot', label: 'Spot', color: '#f8fafc', defaultOn: true },
+  ],
+  fdv: [
+    ...FDV_KEYS.map((k) => ({
+      key: `fdv:${k}`,
+      label: k,
+      color:
+        k === 'P10' ? '#ef4444'
+        : k === 'P20' ? '#f87171'
+        : k === 'P25' ? '#fb7185'
+        : k === 'P30' ? '#fb923c'
+        : k === 'P40' ? '#facc15'
+        : k === 'ATM' ? '#38bdf8'
+        : k === 'C40' ? '#a3e635'
+        : k === 'C30' ? '#22c55e'
+        : k === 'C25' ? '#4ade80'
+        : k === 'C20' ? '#34d399'
+        : '#10b981',
+      defaultOn: true,
+    })),
+    { key: 'fdv:spot', label: 'Spot', color: '#f8fafc', defaultOn: true },
+  ],
+  flex: [
+    { key: 'flex:quoteC', label: 'Quote C', color: '#22c55e', defaultOn: true },
+    { key: 'flex:quoteP', label: 'Quote P', color: '#a855f7', defaultOn: true },
+    { key: 'flex:quoteFull', label: 'Quote Full', color: '#c084fc', defaultOn: false },
+    { key: 'flex:txnC', label: 'Txn C', color: '#06b6d4', defaultOn: true },
+    { key: 'flex:txnP', label: 'Txn P', color: '#ec4899', defaultOn: true },
+    { key: 'flex:txnFull', label: 'Txn Full', color: '#f472b6', defaultOn: false },
+    { key: 'flex:spot', label: 'Spot', color: '#f8fafc', defaultOn: true },
+  ],
+  shear: [
+    { key: 'shear:quoteUp', label: 'Quote Up', color: '#22c55e', defaultOn: true },
+    { key: 'shear:quoteDn', label: 'Quote Dn', color: '#a855f7', defaultOn: true },
+    { key: 'shear:quoteFull', label: 'Quote Full', color: '#c084fc', defaultOn: false },
+    { key: 'shear:txnUp', label: 'Txn Up', color: '#06b6d4', defaultOn: true },
+    { key: 'shear:txnDn', label: 'Txn Dn', color: '#ec4899', defaultOn: true },
+    { key: 'shear:txnFull', label: 'Txn Full', color: '#f472b6', defaultOn: false },
+    { key: 'shear:spot', label: 'Spot', color: '#f8fafc', defaultOn: true },
+  ],
+  liquidity: [
+    { key: 'liquidity:otmC', label: 'OTM C', color: '#22c55e', defaultOn: true },
+    { key: 'liquidity:otmP', label: 'OTM P', color: '#a855f7', defaultOn: true },
+    { key: 'liquidity:itmC', label: 'ITM C', color: '#06b6d4', defaultOn: true },
+    { key: 'liquidity:itmP', label: 'ITM P', color: '#ec4899', defaultOn: true },
+    { key: 'liquidity:spot', label: 'Spot', color: '#f8fafc', defaultOn: true },
+  ],
+  curve: [
+    { key: 'curve:dealerC', label: 'Dealer C', color: '#22c55e', defaultOn: true },
+    { key: 'curve:dealerP', label: 'Dealer P', color: '#a855f7', defaultOn: true },
+    { key: 'curve:paperC', label: 'Paper C', color: '#06b6d4', defaultOn: true },
+    { key: 'curve:paperP', label: 'Paper P', color: '#ec4899', defaultOn: true },
+    { key: 'curve:atmAvg', label: 'ATM Avg', color: '#eab308', defaultOn: true },
+  ],
+  term: FDV_KEYS.map((k) => ({
+    key: `term:${k}`,
+    label: k,
+    color:
+      k === 'P10' ? '#ef4444'
+      : k === 'P20' ? '#f87171'
+      : k === 'P25' ? '#fb7185'
+      : k === 'P30' ? '#fb923c'
+      : k === 'P40' ? '#facc15'
+      : k === 'ATM' ? '#38bdf8'
+      : k === 'C40' ? '#a3e635'
+      : k === 'C30' ? '#22c55e'
+      : k === 'C25' ? '#4ade80'
+      : k === 'C20' ? '#34d399'
+      : '#10b981',
+    defaultOn: true,
+  })),
+};
+
+export function createDefaultSeriesVisibility(): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const defs of Object.values(SUBCURVE_DEFS)) {
+    for (const d of defs) out[d.key] = d.defaultOn;
+  }
+  return out;
+}
+
+function isSeriesVisible(ctrl: ChartCtrlFlags, key: string, fallback: boolean): boolean {
+  if (ctrl.series && Object.prototype.hasOwnProperty.call(ctrl.series, key)) {
+    return Boolean(ctrl.series[key]);
+  }
+  return fallback;
 }
 
 export interface TermPin {
@@ -103,7 +210,7 @@ export interface RenderedBounds {
   spotMax?: number;
 }
 
-export const CHART_PAD = { l: 42, r: 54, t: 22, b: 22 };
+export const CHART_PAD = { l: 42, r: 54, t: 12, b: 22 };
 const PAD = CHART_PAD;
 
 function formatEtHm(ms: number): string {
@@ -135,9 +242,9 @@ function setupCanvas(canvas: HTMLCanvasElement) {
 interface SeriesDef {
   label: string;
   color: string;
-  dashed?: boolean;
+  fillArea?: boolean;
   width?: number;
-  getValue: (p: SkewbotSeriesPoint) => number | null;
+  getValue: (p: SkewbotSeriesPoint, idx: number) => number | null;
 }
 
 function drawYAxisGrid(
@@ -190,27 +297,6 @@ function drawYAxisGrid(
   ctx.strokeStyle = '#182235';
   ctx.strokeRect(PAD.l, PAD.t, pw, ph);
   return toY;
-}
-
-function drawInlineLegend(
-  ctx: CanvasRenderingContext2D,
-  items: Array<{ label: string; color: string }>,
-): void {
-  let x = PAD.l + 6;
-  const y = 12;
-  ctx.save();
-  ctx.font = '10px ui-monospace, sans-serif';
-  ctx.textAlign = 'left';
-  for (const it of items.slice(0, 7)) {
-    ctx.fillStyle = it.color;
-    ctx.beginPath();
-    ctx.arc(x, y - 3, 2.8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#cbd5e1';
-    ctx.fillText(it.label, x + 6, y);
-    x += ctx.measureText(it.label).width + 16;
-  }
-  ctx.restore();
 }
 
 function drawRightTag(
@@ -274,14 +360,14 @@ function drawSpotRightAxis(
   const spanS = Math.max(0.1, maxS - minS);
   const toY = (s: number) => PAD.t + ph - ((s - minS) / spanS) * ph;
   const endPast = splitIdx !== undefined && splitIdx >= 0 && splitIdx < pts.length ? splitIdx : pts.length - 1;
-  const strokeSpotSeg = (from: number, to: number, color: string, dashed: boolean) => {
+  const strokeSpotSeg = (from: number, to: number, color: string, width: number) => {
     ctx.save();
     ctx.beginPath();
     ctx.rect(PAD.l, PAD.t, pw, ph);
     ctx.clip();
     ctx.strokeStyle = color;
-    ctx.lineWidth = dashed ? 1.0 : 1.25;
-    if (dashed) ctx.setLineDash([3, 3]);
+    ctx.lineWidth = width;
+    ctx.setLineDash([]);
     ctx.beginPath();
     let prevMs: number | null = null;
     for (let i = from; i <= to; i++) {
@@ -294,9 +380,9 @@ function drawSpotRightAxis(
     ctx.stroke();
     ctx.restore();
   };
-  strokeSpotSeg(0, endPast, 'rgba(248, 250, 252, 0.78)', false);
+  strokeSpotSeg(0, endPast, 'rgba(248, 250, 252, 0.78)', 1.25);
   if (endPast < pts.length - 1) {
-    strokeSpotSeg(endPast, pts.length - 1, 'rgba(148, 163, 184, 0.25)', true);
+    strokeSpotSeg(endPast, pts.length - 1, 'rgba(148, 163, 184, 0.22)', 1.0);
   }
   ctx.save();
   ctx.fillStyle = '#60a5fa';
@@ -316,6 +402,7 @@ function drawFloatingTooltip(
   ph: number,
   hx: number,
   p: SkewbotSeriesPoint,
+  liq: SkewbotSeriesPoint['liquidity'],
   regime: string,
 ): void {
   const boxW = 230;
@@ -347,7 +434,7 @@ function drawFloatingTooltip(
   ctx.fillStyle = '#38bdf8';
   ctx.fillText(`Flex ${f3(p.flex.fullDealer)} · Txn ${f3(p.flex.callPaper)}/${f3(p.flex.putPaper)} · Sh ${f3(p.shear.fullDealer)}`, bx + 7, by + 56);
   ctx.fillStyle = '#94a3b8';
-  ctx.fillText(`Liq(压力) C ${f2(p.liquidity.otmCalls)} · P ${f2(p.liquidity.otmPuts)}`, bx + 7, by + 68);
+  ctx.fillText(`Liq(压力) C ${f2(liq.otmCalls)} · P ${f2(liq.otmPuts)}`, bx + 7, by + 68);
   if (p.flow) {
     ctx.fillStyle = '#fbbf24';
     ctx.fillText(`Taker Net C $${fUsd(p.flow.netCallUsd)} · P $${fUsd(p.flow.netPutUsd)} (${p.flow.tradeCount})`, bx + 7, by + 81);
@@ -387,24 +474,24 @@ function renderTimeChartCore(
     return null;
   }
 
-  const legendItems = series.slice(0, 5).map((s) => ({ label: s.label, color: s.color }));
-  if (opts.peakKind) legendItems.push({ label: 'Alarm/⚡', color: '#f59e0b' });
-  if (opts.showSpot) legendItems.push({ label: 'Spot', color: '#f8fafc' });
-  drawInlineLegend(ctx, legendItems);
-
   const rawMinMs = pts[0]!.timeMs;
   const rawMaxMs = pts[pts.length - 1]!.timeMs;
   let xMin = opts.timeRange ? opts.timeRange.min : rawMinMs;
   let xMax = opts.timeRange ? opts.timeRange.max : rawMaxMs;
   if (xMax - xMin < 1000) { xMin -= 15_000; xMax += 15_000; }
-  const visiblePts = pts.filter((p) => p.timeMs >= xMin && p.timeMs <= xMax);
-  const scalePts = visiblePts.length > 0 ? visiblePts : pts;
+  const visibleIdx: number[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const t = pts[i]!.timeMs;
+    if (t >= xMin && t <= xMax) visibleIdx.push(i);
+  }
+  const scaleIdx = visibleIdx.length > 0 ? visibleIdx : pts.map((_, i) => i);
+  const scalePts = scaleIdx.map((i) => pts[i]!);
 
   const vals: number[] = [];
   if (opts.refLine !== undefined && !opts.zoom?.yRange) vals.push(opts.refLine);
   for (const s of series) {
-    for (const p of scalePts) {
-      const v = s.getValue(p);
+    for (const idx of scaleIdx) {
+      const v = s.getValue(pts[idx]!, idx);
       if (v !== null && Number.isFinite(v)) vals.push(v);
     }
   }
@@ -475,16 +562,16 @@ function renderTimeChartCore(
     ctx.restore();
   }
 
-  const strokeSeriesSeg = (s: SeriesDef, from: number, to: number, color: string, lw: number, dash?: number[]) => {
+  const strokeSeriesSeg = (s: SeriesDef, from: number, to: number, color: string, lw: number) => {
     ctx.save();
     ctx.strokeStyle = color;
     ctx.lineWidth = lw;
-    if (dash) ctx.setLineDash(dash);
+    ctx.setLineDash([]);
     ctx.beginPath();
     let prevMs: number | null = null;
     for (let i = from; i <= to; i++) {
       const p = pts[i]!;
-      const v = s.getValue(p);
+      const v = s.getValue(p, i);
       if (v === null || !Number.isFinite(v)) { prevMs = null; continue; }
       const x = toX(p.timeMs), y = toY(v);
       if (prevMs === null || p.timeMs - prevMs > GAP_BREAK_MS) ctx.moveTo(x, y);
@@ -504,7 +591,7 @@ function renderTimeChartCore(
         : `rgba(168, 85, 247, ${alpha})`;
     };
     for (const s of series) {
-      if (s.dashed) continue;
+      if (!s.fillArea) continue;
       ctx.save();
       ctx.fillStyle = hexToRgba(s.color, 0.12);
       let seg: Array<{ x: number; y: number }> = [];
@@ -521,7 +608,7 @@ function renderTimeChartCore(
       };
       for (let i = 0; i <= splitIdx; i++) {
         const p = pts[i]!;
-        const v = s.getValue(p);
+        const v = s.getValue(p, i);
         if (v === null || !Number.isFinite(v)) { flushSeg(); prevMs = null; continue; }
         if (prevMs !== null && p.timeMs - prevMs > GAP_BREAK_MS) flushSeg();
         seg.push({ x: toX(p.timeMs), y: toY(v) });
@@ -533,8 +620,8 @@ function renderTimeChartCore(
   }
 
   for (const s of series) {
-    strokeSeriesSeg(s, 0, splitIdx, s.color, s.width ?? 1.5, s.dashed ? [4, 3] : undefined);
-    if (isReplay) strokeSeriesSeg(s, splitIdx, n - 1, 'rgba(148, 163, 184, 0.25)', 1.1, [3, 3]);
+    strokeSeriesSeg(s, 0, splitIdx, s.color, s.width ?? 1.5);
+    if (isReplay) strokeSeriesSeg(s, splitIdx, n - 1, 'rgba(148, 163, 184, 0.22)', 1.1);
   }
 
   if (opts.peakKind) {
@@ -564,7 +651,7 @@ function renderTimeChartCore(
     const activePt = pts[splitIdx];
     if (activePt) {
       for (const s of series) {
-        const lv = s.getValue(activePt);
+        const lv = s.getValue(activePt, splitIdx);
         if (lv !== null && Number.isFinite(lv)) {
           drawRightTag(ctx, PAD.l + pw, toY(lv), opts.fmtY(lv), s.color, s.color);
         }
@@ -606,12 +693,14 @@ function renderTimeChartCore(
       ? xMin + Math.max(0, Math.min(1, (opts.hover.normX * w - PAD.l) / Math.max(1, pw))) * (xMax - xMin)
       : null);
   if (hoverMs !== null && hoverMs >= xMin && hoverMs <= xMax) {
-    let bestPt = scalePts[0]!;
+    let bestIdx = scaleIdx[0]!;
     let bestDist = Infinity;
-    for (const p of scalePts) {
-      const d = Math.abs(p.timeMs - hoverMs);
-      if (d < bestDist) { bestDist = d; bestPt = p; }
+    for (const idx of scaleIdx) {
+      const d = Math.abs(pts[idx]!.timeMs - hoverMs);
+      if (d < bestDist) { bestDist = d; bestIdx = idx; }
     }
+    const bestPt = pts[bestIdx]!;
+    const liqSmoothed = stabilizeCausalLiquidity(pts);
     const hx = toX(bestPt.timeMs);
     ctx.save();
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.38)';
@@ -621,7 +710,7 @@ function renderTimeChartCore(
     ctx.lineTo(hx, PAD.t + ph);
     ctx.stroke();
     ctx.restore();
-    drawFloatingTooltip(ctx, w, ph, hx, bestPt, opts.regime ?? 'NEUTRAL');
+    drawFloatingTooltip(ctx, w, ph, hx, bestPt, liqSmoothed[bestIdx] ?? bestPt.liquidity, opts.regime ?? 'NEUTRAL');
   }
 
   drawBoxSelectOverlay(ctx, opts.boxSelect);
@@ -657,8 +746,10 @@ export function renderTiltChart(
 ): RenderedBounds | null {
   const s: SeriesDef[] = [];
   const flip = ctrl.tiltFlip ? -1 : 1;
-  if (ctrl.tiltQuote) {
+  if (isSeriesVisible(ctrl, 'tilt:quoteC', ctrl.tiltQuote)) {
     s.push({ label: 'Quote C', color: '#22c55e', width: 1.7, getValue: (p) => p.tilt.callDealer });
+  }
+  if (isSeriesVisible(ctrl, 'tilt:quoteP', ctrl.tiltQuote)) {
     s.push({
       label: 'Quote P',
       color: '#a855f7',
@@ -666,24 +757,27 @@ export function renderTiltChart(
       getValue: (p) => (p.tilt.putDealer !== null ? p.tilt.putDealer * flip : null),
     });
   }
-  if (ctrl.tiltTxn) {
-    s.push({ label: 'Txn C', color: '#06b6d4', dashed: true, width: 1.2, getValue: (p) => p.tilt.callPaper });
+  if (isSeriesVisible(ctrl, 'tilt:txnC', ctrl.tiltTxn)) {
+    s.push({ label: 'Txn C', color: '#06b6d4', width: 1.25, getValue: (p) => p.tilt.callPaper });
+  }
+  if (isSeriesVisible(ctrl, 'tilt:txnP', ctrl.tiltTxn)) {
     s.push({
       label: 'Txn P',
       color: '#ec4899',
-      dashed: true,
-      width: 1.2,
+      width: 1.25,
       getValue: (p) => (p.tilt.putPaper !== null ? p.tilt.putPaper * flip : null),
     });
   }
-  if (ctrl.tiltRichness) {
-    s.push({ label: 'Rich C', color: '#60a5fa', dashed: true, getValue: (p) => p.tilt.callRichness });
-    s.push({ label: 'Rich P', color: '#f59e0b', dashed: true, getValue: (p) => p.tilt.putRichness });
+  if (isSeriesVisible(ctrl, 'tilt:richC', ctrl.tiltRichness)) {
+    s.push({ label: 'Rich C', color: '#60a5fa', width: 1.25, getValue: (p) => p.tilt.callRichness });
+  }
+  if (isSeriesVisible(ctrl, 'tilt:richP', ctrl.tiltRichness)) {
+    s.push({ label: 'Rich P', color: '#f59e0b', width: 1.25, getValue: (p) => p.tilt.putRichness });
   }
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(3),
     refLine: 0,
-    showSpot: ctrl.tiltSpot,
+    showSpot: isSeriesVisible(ctrl, 'tilt:spot', ctrl.tiltSpot),
     ...opts,
   });
 }
@@ -695,18 +789,23 @@ export function renderFlexChart(
   opts: TimeRenderOpts = {},
 ): RenderedBounds | null {
   const s: SeriesDef[] = [];
-  if (ctrl.flexFull) {
-    if (ctrl.flexQuote) s.push({ label: 'Quote Full', color: '#a855f7', width: 1.8, getValue: (p) => p.flex.fullDealer });
-    if (ctrl.flexTxn) s.push({ label: 'Txn Full', color: '#ec4899', dashed: true, width: 1.3, getValue: (p) => p.flex.fullPaper });
-  } else {
-    if (ctrl.flexQuote) {
-      s.push({ label: 'Quote C', color: '#22c55e', width: 1.6, getValue: (p) => p.flex.callDealer });
-      s.push({ label: 'Quote P', color: '#a855f7', width: 1.6, getValue: (p) => p.flex.putDealer });
-    }
-    if (ctrl.flexTxn) {
-      s.push({ label: 'Txn C', color: '#06b6d4', width: 1.2, getValue: (p) => p.flex.callPaper });
-      s.push({ label: 'Txn P', color: '#ec4899', width: 1.2, getValue: (p) => p.flex.putPaper });
-    }
+  if (isSeriesVisible(ctrl, 'flex:quoteC', ctrl.flexQuote && !ctrl.flexFull)) {
+    s.push({ label: 'Quote C', color: '#22c55e', fillArea: true, width: 1.7, getValue: (p) => p.flex.callDealer });
+  }
+  if (isSeriesVisible(ctrl, 'flex:quoteP', ctrl.flexQuote && !ctrl.flexFull)) {
+    s.push({ label: 'Quote P', color: '#a855f7', fillArea: true, width: 1.7, getValue: (p) => p.flex.putDealer });
+  }
+  if (isSeriesVisible(ctrl, 'flex:quoteFull', ctrl.flexQuote && ctrl.flexFull)) {
+    s.push({ label: 'Quote Full', color: '#c084fc', fillArea: true, width: 1.8, getValue: (p) => p.flex.fullDealer });
+  }
+  if (isSeriesVisible(ctrl, 'flex:txnC', ctrl.flexTxn && !ctrl.flexFull)) {
+    s.push({ label: 'Txn C', color: '#06b6d4', width: 1.25, getValue: (p) => p.flex.callPaper });
+  }
+  if (isSeriesVisible(ctrl, 'flex:txnP', ctrl.flexTxn && !ctrl.flexFull)) {
+    s.push({ label: 'Txn P', color: '#ec4899', width: 1.25, getValue: (p) => p.flex.putPaper });
+  }
+  if (isSeriesVisible(ctrl, 'flex:txnFull', ctrl.flexTxn && ctrl.flexFull)) {
+    s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (p) => p.flex.fullPaper });
   }
   const alarmVal = ctrl.flexPeaks ? computeCausalFlexAlarmThreshold(pts) : undefined;
   return renderTimeChartCore(canvas, pts, s, {
@@ -715,7 +814,7 @@ export function renderFlexChart(
     areaBaseline: 1.0,
     alarmLine: alarmVal,
     impulseBars: ctrl.flexBars,
-    showSpot: ctrl.flexSpot,
+    showSpot: isSeriesVisible(ctrl, 'flex:spot', ctrl.flexSpot),
     showGex: ctrl.flexGex,
     peakKind: ctrl.flexPeaks ? 'flex' : undefined,
     ...opts,
@@ -729,23 +828,28 @@ export function renderShearChart(
   opts: TimeRenderOpts = {},
 ): RenderedBounds | null {
   const s: SeriesDef[] = [];
-  if (ctrl.shearFull) {
-    if (ctrl.shearQuote) s.push({ label: 'Quote Full', color: '#a855f7', getValue: (p) => p.shear.fullDealer });
-    if (ctrl.shearTxn) s.push({ label: 'Txn Full', color: '#ec4899', dashed: true, getValue: (p) => p.shear.fullPaper });
-  } else {
-    if (ctrl.shearQuote) {
-      s.push({ label: 'Quote Up', color: '#22c55e', getValue: (p) => p.shear.upsideDealer });
-      s.push({ label: 'Quote Dn', color: '#a855f7', getValue: (p) => p.shear.downsideDealer });
-    }
-    if (ctrl.shearTxn) {
-      s.push({ label: 'Txn Up', color: '#06b6d4', dashed: true, width: 1.2, getValue: (p) => p.shear.upsidePaper });
-      s.push({ label: 'Txn Dn', color: '#ec4899', dashed: true, width: 1.2, getValue: (p) => p.shear.downsidePaper });
-    }
+  if (isSeriesVisible(ctrl, 'shear:quoteUp', ctrl.shearQuote && !ctrl.shearFull)) {
+    s.push({ label: 'Quote Up', color: '#22c55e', width: 1.7, getValue: (p) => p.shear.upsideDealer });
+  }
+  if (isSeriesVisible(ctrl, 'shear:quoteDn', ctrl.shearQuote && !ctrl.shearFull)) {
+    s.push({ label: 'Quote Dn', color: '#a855f7', width: 1.7, getValue: (p) => p.shear.downsideDealer });
+  }
+  if (isSeriesVisible(ctrl, 'shear:quoteFull', ctrl.shearQuote && ctrl.shearFull)) {
+    s.push({ label: 'Quote Full', color: '#c084fc', width: 1.8, getValue: (p) => p.shear.fullDealer });
+  }
+  if (isSeriesVisible(ctrl, 'shear:txnUp', ctrl.shearTxn && !ctrl.shearFull)) {
+    s.push({ label: 'Txn Up', color: '#06b6d4', width: 1.25, getValue: (p) => p.shear.upsidePaper });
+  }
+  if (isSeriesVisible(ctrl, 'shear:txnDn', ctrl.shearTxn && !ctrl.shearFull)) {
+    s.push({ label: 'Txn Dn', color: '#ec4899', width: 1.25, getValue: (p) => p.shear.downsidePaper });
+  }
+  if (isSeriesVisible(ctrl, 'shear:txnFull', ctrl.shearTxn && ctrl.shearFull)) {
+    s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (p) => p.shear.fullPaper });
   }
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(3),
     refLine: 0,
-    showSpot: ctrl.shearSpot,
+    showSpot: isSeriesVisible(ctrl, 'shear:spot', ctrl.shearSpot),
     showGex: ctrl.shearGex,
     peakKind: ctrl.shearPeaks ? 'shear' : undefined,
     ...opts,
@@ -758,11 +862,13 @@ export function renderFdvChart(
   ctrl: ChartCtrlFlags,
   opts: TimeRenderOpts = {},
 ): RenderedBounds | null {
-  const keys: readonly FdvKey[] = ctrl.fdvWings ? FDV_KEYS : ['P30', 'ATM', 'C30'];
+  const keys = FDV_KEYS.filter((k) =>
+    isSeriesVisible(ctrl, `fdv:${k}`, ctrl.fdvWings || k === 'P30' || k === 'ATM' || k === 'C30'),
+  );
   const s: SeriesDef[] = keys.map((k) => ({
     label: k,
     color: FDV_COLORS[k],
-    width: k === 'ATM' ? 2.0 : 1.3,
+    width: k === 'ATM' ? 2.0 : 1.35,
     getValue: (p) => {
       const v = p.fdvSmoothed[k] ?? null;
       if (v === null) return null;
@@ -774,7 +880,7 @@ export function renderFdvChart(
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => (ctrl.fdvNorm ? v.toFixed(3) : `${v.toFixed(1)}%`),
     refLine: ctrl.fdvNorm ? 1.0 : undefined,
-    showSpot: ctrl.fdvSpot,
+    showSpot: isSeriesVisible(ctrl, 'fdv:spot', ctrl.fdvSpot),
     ...opts,
   });
 }
@@ -785,23 +891,24 @@ export function renderLiquidityChart(
   ctrl: ChartCtrlFlags,
   opts: TimeRenderOpts = {},
 ): RenderedBounds | null {
+  const liqSmoothed = stabilizeCausalLiquidity(pts);
   const s: SeriesDef[] = [];
-  if (ctrl.liqOtm && ctrl.liqCalls) {
-    s.push({ label: 'OTM C', color: '#22c55e', getValue: (p) => p.liquidity.otmCalls });
+  if (isSeriesVisible(ctrl, 'liquidity:otmC', ctrl.liqOtm && ctrl.liqCalls)) {
+    s.push({ label: 'OTM C', color: '#22c55e', width: 1.65, getValue: (_p, idx) => liqSmoothed[idx]?.otmCalls ?? null });
   }
-  if (ctrl.liqOtm && ctrl.liqPuts) {
-    s.push({ label: 'OTM P', color: '#a855f7', getValue: (p) => p.liquidity.otmPuts });
+  if (isSeriesVisible(ctrl, 'liquidity:otmP', ctrl.liqOtm && ctrl.liqPuts)) {
+    s.push({ label: 'OTM P', color: '#a855f7', width: 1.65, getValue: (_p, idx) => liqSmoothed[idx]?.otmPuts ?? null });
   }
-  if (ctrl.liqItm && ctrl.liqCalls) {
-    s.push({ label: 'ITM C', color: '#06b6d4', dashed: true, getValue: (p) => p.liquidity.itmCalls });
+  if (isSeriesVisible(ctrl, 'liquidity:itmC', ctrl.liqItm && ctrl.liqCalls)) {
+    s.push({ label: 'ITM C', color: '#06b6d4', width: 1.3, getValue: (_p, idx) => liqSmoothed[idx]?.itmCalls ?? null });
   }
-  if (ctrl.liqItm && ctrl.liqPuts) {
-    s.push({ label: 'ITM P', color: '#ec4899', dashed: true, getValue: (p) => p.liquidity.itmPuts });
+  if (isSeriesVisible(ctrl, 'liquidity:itmP', ctrl.liqItm && ctrl.liqPuts)) {
+    s.push({ label: 'ITM P', color: '#ec4899', width: 1.3, getValue: (_p, idx) => liqSmoothed[idx]?.itmPuts ?? null });
   }
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(2),
     refLine: 0,
-    showSpot: ctrl.liqSpot,
+    showSpot: isSeriesVisible(ctrl, 'liquidity:spot', ctrl.liqSpot),
     ...opts,
   });
 }
@@ -828,25 +935,45 @@ export function renderCurveChart(
     ctx.fillText('历史回放模式或等待 Curve 实时链...', PAD.l + 12, PAD.t + 26);
     return { readout: '--', bounds: null };
   }
-  drawInlineLegend(ctx, [
-    { label: 'Dealer C', color: '#22c55e' },
-    { label: 'Dealer P', color: '#a855f7' },
-    { label: 'Paper', color: '#ec4899' },
-    { label: 'ATM Avg', color: '#eab308' },
-  ]);
+
+  const showDealerC = isSeriesVisible(ctrl, 'curve:dealerC', ctrl.curveQuote);
+  const showDealerP = isSeriesVisible(ctrl, 'curve:dealerP', ctrl.curveQuote);
+  const showPaperC = isSeriesVisible(ctrl, 'curve:paperC', ctrl.curveTxn);
+  const showPaperP = isSeriesVisible(ctrl, 'curve:paperP', ctrl.curveTxn);
+  const showAtmAvg = isSeriesVisible(ctrl, 'curve:atmAvg', true);
+
+  const spotRef = frame.curveSpot ?? frame.spot;
+  const fwdRef = frame.impliedForward > 0 ? frame.impliedForward : spotRef;
   const strikes = contracts.map((c) => c.strike);
   const minK = zoom?.xRange ? zoom.xRange.min : Math.min(...strikes);
   const maxK = zoom?.xRange ? zoom.xRange.max : Math.max(...strikes);
   const spanK = Math.max(5, maxK - minK);
   const visible = contracts.filter((c) => c.strike >= minK && c.strike <= maxK);
   const scaleList = visible.length > 0 ? visible : contracts;
-  const ivs: number[] = [];
+
+  const atmIv = frame.atmStraddleIv ?? 0.25;
+  const tFront = contracts[0]?.tYears || 0.001;
+  const sigSqrtT = Math.max(0.002, atmIv * Math.sqrt(tFront));
+  const coreIvs: number[] = [];
+  const allIvs: number[] = [];
   for (const c of scaleList) {
-    if (ctrl.curveQuote && c.dealerIv !== null) ivs.push(c.dealerIv * 100);
-    if (ctrl.curveTxn && c.paperIv !== null) ivs.push(c.paperIv * 100);
-    if (ctrl.curveArrows && c.bidIv !== null) ivs.push(c.bidIv * 100);
-    if (ctrl.curveArrows && c.askIv !== null) ivs.push(c.askIv * 100);
+    const isCoreStrike = Math.abs(Math.log(Math.max(1, c.strike) / Math.max(1, fwdRef)) / sigSqrtT) <= 2.5;
+    const dVis = c.right === 'CALL' ? showDealerC : showDealerP;
+    const pVis = c.right === 'CALL' ? showPaperC : showPaperP;
+    const pushIv = (iv: number | null) => {
+      if (iv === null || !Number.isFinite(iv)) return;
+      const pct = iv * 100;
+      allIvs.push(pct);
+      if (isCoreStrike && pct <= 150) coreIvs.push(pct);
+    };
+    if (dVis) pushIv(c.dealerIv);
+    if (pVis) pushIv(c.paperIv);
+    if (ctrl.curveArrows && dVis) {
+      pushIv(c.bidIv);
+      pushIv(c.askIv);
+    }
   }
+  const ivs = coreIvs.length >= 2 ? coreIvs : allIvs;
   const minIv = zoom?.yRange ? zoom.yRange.min : Math.max(0, (ivs.length ? Math.min(...ivs) : 5) - 2);
   const maxIv = zoom?.yRange ? zoom.yRange.max : Math.min(200, (ivs.length ? Math.max(...ivs) : 35) + 2);
   const toX = (k: number) => PAD.l + ((k - minK) / spanK) * pw;
@@ -857,19 +984,21 @@ export function renderCurveChart(
   ctx.clip();
 
   ctx.save();
-  if (frame.spot >= minK && frame.spot <= maxK) {
+  if (spotRef >= minK && spotRef <= maxK) {
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.55)';
     ctx.lineWidth = 1.1;
-    const sx = toX(frame.spot);
+    ctx.setLineDash([]);
+    const sx = toX(spotRef);
     ctx.beginPath();
     ctx.moveTo(sx, PAD.t);
     ctx.lineTo(sx, PAD.t + ph);
     ctx.stroke();
   }
-  if (frame.sessionAvgStraddleIv !== null) {
+  if (showAtmAvg && frame.sessionAvgStraddleIv !== null) {
     const sy = toY(frame.sessionAvgStraddleIv * 100);
-    ctx.strokeStyle = 'rgba(234, 179, 8, 0.8)';
-    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = 'rgba(234, 179, 8, 0.85)';
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([]);
     ctx.beginPath();
     ctx.moveTo(PAD.l, sy);
     ctx.lineTo(PAD.l + pw, sy);
@@ -877,33 +1006,47 @@ export function renderCurveChart(
   }
   ctx.restore();
 
-  // Glowing smile path for Dealer quotes
-  if (ctrl.curveQuote) {
-    for (const right of ['PUT', 'CALL'] as const) {
-      const sidePts = contracts
-        .filter((c) => c.right === right && c.dealerIv !== null)
-        .sort((a, b) => a.strike - b.strike);
-      if (sidePts.length >= 2) {
-        ctx.save();
-        ctx.strokeStyle = right === 'CALL' ? '#22c55e' : '#a855f7';
-        ctx.lineWidth = 1.8;
-        ctx.beginPath();
-        sidePts.forEach((c, idx) => {
-          const x = toX(c.strike);
-          const y = toY(c.dealerIv! * 100);
-          if (idx === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
+  const strokeSmileBranch = (
+    right: 'CALL' | 'PUT',
+    isOtm: boolean,
+    color: string,
+    lw: number,
+    pickIv: (c: (typeof contracts)[number]) => number | null,
+  ) => {
+    const sidePts = contracts
+      .filter((c) => c.right === right && c.isOtm === isOtm && pickIv(c) !== null)
+      .sort((a, b) => a.strike - b.strike);
+    if (sidePts.length < 2) return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    sidePts.forEach((c, idx) => {
+      const x = toX(c.strike);
+      const y = toY(pickIv(c)! * 100);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  for (const otmFlag of [true, false]) {
+    const lwDealer = otmFlag ? 1.8 : 1.2;
+    const lwPaper = otmFlag ? 1.45 : 1.05;
+    if (showDealerP) strokeSmileBranch('PUT', otmFlag, '#a855f7', lwDealer, (c) => c.dealerIv);
+    if (showDealerC) strokeSmileBranch('CALL', otmFlag, '#22c55e', lwDealer, (c) => c.dealerIv);
+    if (showPaperP) strokeSmileBranch('PUT', otmFlag, '#ec4899', lwPaper, (c) => c.paperIv);
+    if (showPaperC) strokeSmileBranch('CALL', otmFlag, '#06b6d4', lwPaper, (c) => c.paperIv);
   }
 
   for (const c of contracts) {
     const x = toX(c.strike);
     const baseCol = c.right === 'CALL' ? '#22c55e' : '#a855f7';
-    if (ctrl.curveErr) {
+    const dVis = c.right === 'CALL' ? showDealerC : showDealerP;
+    const pVis = c.right === 'CALL' ? showPaperC : showPaperP;
+    if (ctrl.curveErr && dVis) {
       const st = errorStats[`${c.strike}|${c.right}`];
       if (st && st.count > 0) {
         ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
@@ -913,23 +1056,23 @@ export function renderCurveChart(
         ctx.stroke();
       }
     }
-    if (ctrl.curveArrows) {
+    if (ctrl.curveArrows && dVis) {
       ctx.fillStyle = baseCol;
       ctx.font = '8px sans-serif';
       ctx.textAlign = 'center';
       if (c.bidIv !== null) ctx.fillText('▲', x, toY(c.bidIv * 100) + 4);
       if (c.askIv !== null) ctx.fillText('▼', x, toY(c.askIv * 100) + 2);
     }
-    if (ctrl.curveQuote && c.dealerIv !== null) {
+    if (dVis && c.dealerIv !== null) {
       ctx.fillStyle = baseCol;
       ctx.beginPath();
       ctx.arc(x, toY(c.dealerIv * 100), 3, 0, Math.PI * 2);
       ctx.fill();
     }
-    if (ctrl.curveTxn && c.paperIv !== null) {
+    if (pVis && c.paperIv !== null) {
       ctx.fillStyle = c.right === 'CALL' ? '#06b6d4' : '#ec4899';
       ctx.beginPath();
-      ctx.arc(x, toY(c.paperIv * 100), 2, 0, Math.PI * 2);
+      ctx.arc(x, toY(c.paperIv * 100), 2.2, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -944,7 +1087,7 @@ export function renderCurveChart(
   }
   const targetK = hover?.active
     ? minK + Math.max(0, Math.min(1, (hover.normX * w - PAD.l) / Math.max(1, pw))) * spanK
-    : frame.spot;
+    : spotRef;
   let nearest = scaleList[0]!;
   for (const c of scaleList) {
     if (Math.abs(c.strike - targetK) < Math.abs(nearest.strike - targetK)) nearest = c;
@@ -997,12 +1140,10 @@ export function renderTermChart(
     ctx.fillText('正在加载 Term 期限结构...', PAD.l + 12, PAD.t + 26);
     return { readout: '--', dots: [], bounds: null };
   }
-  drawInlineLegend(ctx, [
-    { label: '.30Δ Put', color: '#fb923c' },
-    { label: 'ATM', color: '#38bdf8' },
-    { label: '.70Δ Call', color: '#22c55e' },
-  ]);
-  const keys: readonly FdvKey[] = ctrl.termWings ? FDV_KEYS : ['P30', 'ATM', 'C30'];
+
+  const keys = FDV_KEYS.filter((k) =>
+    isSeriesVisible(ctrl, `term:${k}`, ctrl.termWings || k === 'P30' || k === 'ATM' || k === 'C30'),
+  );
   const vals: number[] = [];
   for (const n of nodes) {
     for (const k of keys) {
@@ -1010,34 +1151,51 @@ export function renderTermChart(
       if (v !== null) vals.push(v * 100);
     }
   }
-  const xMin = zoom?.xRange ? zoom.xRange.min : -0.5;
-  const xMax = zoom?.xRange ? zoom.xRange.max : Math.max(0.5, nodes.length - 0.5);
+
+  // Maturity-aware sqrt(DTE) X-axis with minimum gap floor to keep labels legible
+  let nodeXs: number[];
+  let defaultXMin: number;
+  let defaultXMax: number;
+  if (nodes.length === 1) {
+    nodeXs = [0];
+    defaultXMin = -1;
+    defaultXMax = 1;
+  } else {
+    const rawX = nodes.map((n) => Math.sqrt(Math.max(0, n.dteDays)));
+    const rawSpan = Math.max(1, rawX[rawX.length - 1]! - rawX[0]!);
+    const minGap = Math.max(0.45, rawSpan * 0.11);
+    nodeXs = [rawX[0]!];
+    for (let i = 1; i < rawX.length; i++) {
+      nodeXs.push(Math.max(rawX[i]!, nodeXs[i - 1]! + minGap));
+    }
+    defaultXMin = nodeXs[0]! - minGap * 0.6;
+    defaultXMax = nodeXs[nodeXs.length - 1]! + minGap * 0.6;
+  }
+
+  const xMin = zoom?.xRange ? zoom.xRange.min : defaultXMin;
+  const xMax = zoom?.xRange ? zoom.xRange.max : defaultXMax;
   const minIv = zoom?.yRange ? zoom.yRange.min : Math.max(0, (vals.length ? Math.min(...vals) : 8) - 1.5);
   const maxIv = zoom?.yRange ? zoom.yRange.max : Math.min(200, (vals.length ? Math.max(...vals) : 30) + 1.5);
   const toY = drawYAxisGrid(ctx, pw, ph, minIv, maxIv, (v) => `${v.toFixed(1)}%`);
-  const toX = (i: number) => PAD.l + ((i - xMin) / Math.max(0.2, xMax - xMin)) * pw;
+  const toX = (xv: number) => PAD.l + ((xv - xMin) / Math.max(0.2, xMax - xMin)) * pw;
   ctx.save();
   ctx.beginPath();
   ctx.rect(PAD.l, PAD.t, pw, ph);
   ctx.clip();
 
-  if (ctrl.termBracket) {
-    const brackets: Array<{ key: FdvKey; color: string }> = [
-      { key: 'P30', color: '#fb923c' },
-      { key: 'ATM', color: '#38bdf8' },
-      { key: 'C30', color: '#22c55e' },
-    ];
-    for (const b of brackets) {
+  if (ctrl.termBracket && nodes.length >= 2) {
+    for (const key of keys) {
+      const isCore = key === 'P30' || key === 'ATM' || key === 'C30';
       ctx.save();
-      ctx.strokeStyle = b.color;
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = FDV_COLORS[key];
+      ctx.lineWidth = isCore ? 1.85 : 1.15;
+      ctx.setLineDash([]);
       ctx.beginPath();
       let open = false;
       nodes.forEach((n, i) => {
-        const v = n.deltas[b.key] ?? null;
+        const v = n.deltas[key] ?? null;
         if (v === null) { open = false; return; }
-        const x = toX(i);
+        const x = toX(nodeXs[i]!);
         const y = toY(v * 100);
         if (!open) { ctx.moveTo(x, y); open = true; }
         else ctx.lineTo(x, y);
@@ -1049,7 +1207,7 @@ export function renderTermChart(
 
   const dots: TermDotPosition[] = [];
   nodes.forEach((n, i) => {
-    const x = toX(i);
+    const x = toX(nodeXs[i]!);
     for (const k of keys) {
       const v = n.deltas[k] ?? null;
       if (v === null) continue;
@@ -1063,12 +1221,21 @@ export function renderTermChart(
     }
   });
 
+  if (nodes.length === 1) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '10px ui-monospace, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('当前仅含 0DTE 到期日快照', PAD.l + 8, PAD.t + 16);
+  }
+
   for (const pin of pins) {
     const match = dots.find((d) => d.expiry === pin.expiry && d.deltaKey === pin.deltaKey);
     if (!match) continue;
     ctx.save();
     ctx.strokeStyle = FDV_COLORS[pin.deltaKey];
-    ctx.setLineDash([2, 2]);
+    ctx.globalAlpha = 0.65;
+    ctx.lineWidth = 1.1;
+    ctx.setLineDash([]);
     ctx.beginPath();
     ctx.moveTo(PAD.l, match.y);
     ctx.lineTo(PAD.l + pw, match.y);
@@ -1081,7 +1248,7 @@ export function renderTermChart(
   ctx.font = '10px ui-monospace, monospace';
   ctx.textAlign = 'center';
   nodes.forEach((n, i) => {
-    const x = toX(i);
+    const x = toX(nodeXs[i]!);
     if (x >= PAD.l && x <= PAD.l + pw) {
       ctx.fillText(`${n.expiry.slice(5)} (${n.dteDays}d)`, x, h - 6);
     }
@@ -1093,7 +1260,7 @@ export function renderTermChart(
     const hx = hover.normX * w;
     let bestDist = Infinity;
     nodes.forEach((n, i) => {
-      const d = Math.abs(toX(i) - hx);
+      const d = Math.abs(toX(nodeXs[i]!) - hx);
       if (d < bestDist) { bestDist = d; active = n; }
     });
   }

@@ -18,6 +18,7 @@
               <strong>SPX · 0DTE SKEW</strong>
               <span class="sb-pill sb-pill-cyan" id="sb-provider-badge">DO NBBO · 0 QUOTA</span>
               <span class="sb-pill sb-pill-db" id="sb-db-badge">DB 0 pts</span>
+              <span class="sb-pill sb-pill-date" id="sb-active-date-badge">--</span>
             </div>
             <div class="sb-kpi-strip">
               <span class="sb-kpi">SPX <strong id="kpi-spot">--</strong> <em id="kpi-chg">--</em></span>
@@ -31,13 +32,15 @@
             </div>
           </div>
           <div class="sb-header-right">
+            <div class="sb-date-nav" id="sb-date-nav">
+              <button type="button" id="sb-date-prev-btn" class="sb-btn" title="上一交易日">◀</button>
+              <select id="session-date-select" class="sb-select" aria-label="切换日期"></select>
+              <button type="button" id="sb-date-next-btn" class="sb-btn" title="下一交易日">▶</button>
+            </div>
             <button type="button" id="sb-refresh-btn" class="sb-btn sb-btn-primary">↻ 刷新</button>
             <button type="button" id="sb-reset-view-btn" class="sb-btn" title="重置所有图表 X/Y 缩放（或双击任意图表）">↺ 视图</button>
             <button type="button" id="sb-mobile-menu-btn" class="sb-btn sb-mob-only" aria-label="展开菜单">⚙ 菜单</button>
             <div class="sb-header-menu" id="sb-header-menu">
-              <label class="sb-field">日期
-                <select id="session-date-select" class="sb-select"></select>
-              </label>
               <label class="sb-field">Front
                 <select id="front-expiry-select" class="sb-select"></select>
               </label>
@@ -90,6 +93,7 @@
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
                 </div>
               </div>
+              <div class="sb-series-bar" data-series-bar="tilt"></div>
               <div class="sb-canvas-wrap"><canvas id="canvas-tilt"></canvas></div>
             </section>
 
@@ -103,6 +107,7 @@
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
                 </div>
               </div>
+              <div class="sb-series-bar" data-series-bar="fdv"></div>
               <div class="sb-canvas-wrap"><canvas id="canvas-fdv"></canvas></div>
             </section>
 
@@ -115,13 +120,14 @@
                   <button type="button" class="sb-seg active" data-mode="flex:both">Both</button>
                   <button type="button" class="sb-seg" data-mode="flex:quote">Quote</button>
                   <button type="button" class="sb-seg" data-mode="flex:txn">Txn</button>
-                  <button type="button" class="sb-tog active" data-ctrl="flex-peaks" title="因果重定价峰值：近30点中位数 + 2.6×MAD 且较前值跳升≥4%（至少10点、2分钟冷却）">alarm</button>
+                  <button type="button" class="sb-tog active" data-ctrl="flex-peaks" title="因果重定价峰值：15–30分钟因果基线中位数 + 2.4×尺度且超额曲率跃升≥8%（至少10点、2分钟冷却）">alarm</button>
                   <button type="button" class="sb-tog" data-ctrl="flex-gex">GEX</button>
                   <button type="button" class="sb-tog" data-ctrl="flex-bars" title="显示/隐藏背景脉冲柱（绿=Call Flex / 紫=Put Flex 相对1.0的偏离）">bars</button>
                   <button type="button" class="sb-tog active" data-ctrl="flex-spot">spot</button>
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
                 </div>
               </div>
+              <div class="sb-series-bar" data-series-bar="flex"></div>
               <div class="sb-canvas-wrap"><canvas id="canvas-flex"></canvas></div>
             </section>
 
@@ -133,12 +139,13 @@
                   <button type="button" class="sb-seg active" data-mode="shear:both">Both</button>
                   <button type="button" class="sb-seg" data-mode="shear:quote">Quote</button>
                   <button type="button" class="sb-seg" data-mode="shear:txn">Txn</button>
-                  <button type="button" class="sb-tog active" data-ctrl="shear-peaks" title="因果重定价峰值：≥max(4.0, 1.35×中位) 且 > 中位+2.8×MAD 且跳升≥12%（2分钟冷却）">peaks</button>
+                  <button type="button" class="sb-tog active" data-ctrl="shear-peaks" title="因果重定价峰值：≥max(0.035, 1.6×中位) 且 > 中位+2.8×尺度 且跃升≥15%（2分钟冷却）">peaks</button>
                   <button type="button" class="sb-tog" data-ctrl="shear-gex">GEX</button>
                   <button type="button" class="sb-tog active" data-ctrl="shear-spot">spot</button>
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
                 </div>
               </div>
+              <div class="sb-series-bar" data-series-bar="shear"></div>
               <div class="sb-canvas-wrap"><canvas id="canvas-shear"></canvas></div>
             </section>
             <section class="sb-card" data-view="liquidity">
@@ -153,6 +160,7 @@
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
                 </div>
               </div>
+              <div class="sb-series-bar" data-series-bar="liquidity"></div>
               <div class="sb-canvas-wrap"><canvas id="canvas-liquidity"></canvas></div>
             </section>
 
@@ -169,12 +177,13 @@
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
                 </div>
               </div>
+              <div class="sb-series-bar" data-series-bar="curve"></div>
               <div class="sb-canvas-wrap"><canvas id="canvas-curve"></canvas></div>
             </section>
 
             <section class="sb-card sb-card-wide" data-view="term">
               <div class="sb-card-head">
-                <div class="sb-card-title"><strong>SPX · 期限结构 (Term · .30Δ / ATM / .70Δ)</strong><span id="sub-term">--</span></div>
+                <div class="sb-card-title"><strong>SPX · 期限结构 (Term · P30 / ATM / C30)</strong><span id="sub-term">--</span></div>
                 <div class="sb-card-ctrls">
                   <button type="button" class="sb-tog active" data-ctrl="term-wings">wings</button>
                   <button type="button" class="sb-tog active" data-ctrl="term-bracket">bracket</button>
@@ -182,6 +191,7 @@
                   <button type="button" class="sb-expand-btn" title="放大/还原">⛶</button>
                 </div>
               </div>
+              <div class="sb-series-bar" data-series-bar="term"></div>
               <div class="sb-canvas-wrap"><canvas id="canvas-term"></canvas></div>
             </section>
           </div>
@@ -209,8 +219,8 @@
           <div class="sb-side-card">
             <div class="sb-side-head"><strong>⚡ 重定价触发规则</strong><span>Causal Peak</span></div>
             <div class="sb-rule-box">
-              <div>• 样本：仅使用当前点前最近 <strong>30</strong> 点（至少 10 点，无未来函数，同指标 2 分钟冷却）。</div>
-              <div>• 判定：<code>Flex ≥ 1.18</code> 且 <code>&gt; Med+2.6·MAD</code>（跃升≥4%）；<code>Shear ≥ max(4, 1.35·Med)</code> 且 <code>&gt; Med+2.8·MAD</code>（跃升≥12%）。</div>
+              <div>• 样本：仅使用当前点前 <strong>15–30 分钟</strong>因果窗口（最多 30 点、至少 10 点，同指标 2 分钟冷却）。</div>
+              <div>• 判定：<code>Flex ≥ 1.0+max(0.06, 2.5·MedEx)</code> 且 <code>&gt; Med+2.4·MAD</code>（超额跃升≥8%）；<code>Shear ≥ max(0.035, 1.6·Med)</code> 且 <code>&gt; Med+2.8·MAD</code>（跃升≥15%）。</div>
               <div>• 交互：主图<strong>左键框选</strong>放大；<strong>滚轮</strong>缩时间（时序5图联动）；<strong>左/右轴区</strong>滚轮或上下拖拽缩放对应 Y 轴；<strong>右键拖拽</strong>平移；<strong>双击</strong>重置。</div>
               <div>• 触屏：支持<strong>双指捏合</strong>缩放 X/Y 轴、单指<strong>横滑平移</strong>、<strong>轴区拖拽</strong>缩放、<strong>双击</strong>重置。</div>
             </div>

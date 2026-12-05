@@ -4,9 +4,11 @@ import {
   computeSkewbotFrame,
   createEmptySessionState,
   reconstructReplayFrame,
+  stabilizeCausalLiquidity,
   type SkewbotComputedFrame,
   type SkewbotSeriesPoint,
   type SkewbotSessionState,
+  type TermExpiryNode,
 } from '../shared/skewbotMath.ts';
 import type {
   SkewbotExpirationInfo,
@@ -19,6 +21,8 @@ import type {
 } from '../shared/types.ts';
 import {
   CHART_PAD,
+  SUBCURVE_DEFS,
+  createDefaultSeriesVisibility,
   renderCurveChart,
   renderFdvChart,
   renderFlexChart,
@@ -32,6 +36,7 @@ import {
   type ChartHoverState,
   type ChartZoomState,
   type RenderedBounds,
+  type SubcurveView,
   type TermDotPosition,
   type TermPin,
 } from './skewbotCharts.ts';
@@ -120,9 +125,14 @@ const ctrl: ChartCtrlFlags = {
   curveItm: false,
   termWings: true,
   termBracket: true,
+  series: createDefaultSeriesVisibility(),
 };
 
-const CTRL_MAP: Record<string, keyof ChartCtrlFlags> = {
+const FDV_WING_KEYS = ['P10', 'P20', 'P25', 'P40', 'C40', 'C25', 'C20', 'C10'] as const;
+
+type BooleanCtrlKey = Exclude<keyof ChartCtrlFlags, 'series'>;
+
+const CTRL_MAP: Record<string, BooleanCtrlKey> = {
   'tilt-richness': 'tiltRichness',
   'tilt-flip': 'tiltFlip',
   'tilt-spot': 'tiltSpot',
@@ -158,6 +168,9 @@ const connDot = $<HTMLSpanElement>('sb-conn-dot');
 const dbBadge = $<HTMLSpanElement>('sb-db-badge');
 const authBanner = $<HTMLDivElement>('sb-auth-banner');
 const authMsg = $<HTMLSpanElement>('sb-auth-msg');
+const activeDateBadge = $<HTMLSpanElement>('sb-active-date-badge');
+const datePrevBtn = $<HTMLButtonElement>('sb-date-prev-btn');
+const dateNextBtn = $<HTMLButtonElement>('sb-date-next-btn');
 const dateSelect = $<HTMLSelectElement>('session-date-select');
 const frontSelect = $<HTMLSelectElement>('front-expiry-select');
 const pollSelect = $<HTMLSelectElement>('poll-interval-select');
@@ -206,6 +219,8 @@ const savedTimeSecs = new Set<number>();
 let latestTakerNetUsd: number | null = null;
 let doRuntimeActive = false;
 let collectorWsClient: CollectorWsClient | null = null;
+let historyReqSeq = 0;
+let liveBackTermNodes: TermExpiryNode[] = [];
 
 function upsertPointSorted(series: SkewbotSeriesPoint[], pt: SkewbotSeriesPoint): SkewbotSeriesPoint[] {
   const sec = Math.floor(pt.timeMs / 1000);
@@ -274,9 +289,13 @@ function formatGex(v: number): string {
   return v.toFixed(0);
 }
 
+function getActiveDisplayDate(): string {
+  return reviewDate ?? offHoursDisplayDate ?? session.sessionDate ?? getEtToday();
+}
+
 function renderDateSelect(): void {
   const today = getEtToday();
-  const prev = reviewDate ?? '__LIVE__';
+  const activeDate = reviewDate ?? offHoursDisplayDate;
   dateSelect.innerHTML = '';
   const liveOpt = document.createElement('option');
   liveOpt.value = '__LIVE__';
@@ -288,44 +307,73 @@ function renderDateSelect(): void {
     opt.textContent = `${d.sessionDate} (${d.pointCount} pts)`;
     dateSelect.appendChild(opt);
   }
-  dateSelect.value =
-    prev === '__LIVE__' || historyDates.some((d) => d.sessionDate === prev) ? prev : '__LIVE__';
+  if (activeDate && !historyDates.some((d) => d.sessionDate === activeDate)) {
+    const tmpOpt = document.createElement('option');
+    tmpOpt.value = activeDate;
+    tmpOpt.textContent = `${activeDate} (加载中)`;
+    dateSelect.appendChild(tmpOpt);
+  }
+  dateSelect.value = activeDate ?? '__LIVE__';
+
+  if (reviewDate) {
+    activeDateBadge.textContent = `回放 ${reviewDate}`;
+  } else if (offHoursDisplayDate) {
+    activeDateBadge.textContent = `最近 ${offHoursDisplayDate}`;
+  } else {
+    activeDateBadge.textContent = `LIVE ${today}`;
+  }
+
+  const idx = activeDate ? historyDates.findIndex((d) => d.sessionDate === activeDate) : -1;
+  const hasOlder =
+    activeDate === null ? historyDates.length > 0 : idx >= 0 && idx + 1 < historyDates.length;
+  const hasNewer =
+    activeDate !== null &&
+    (idx > 0 || (reviewDate !== null && (idx === 0 || (isRthEt(Date.now()) && idx < 0))));
+  datePrevBtn.disabled = !hasOlder;
+  dateNextBtn.disabled = !hasNewer;
 }
 
 async function fetchBackendHistory(targetDate: string): Promise<void> {
+  const reqId = ++historyReqSeq;
   try {
     const qs = new URLSearchParams({ date: targetDate });
     const res = await fetch(`/api/skewbot/spx/history?${qs.toString()}`);
-    if (!res.ok) return;
+    if (!res.ok || reqId !== historyReqSeq) return;
     const data = (await res.json()) as SkewbotHistoryResponse;
-    if (!data.ok) return;
+    if (!data.ok || reqId !== historyReqSeq) return;
     historyDates = data.dates ?? [];
-    renderDateSelect();
     const loaded: SkewbotSeriesPoint[] = [];
+    const targetSaved = new Set<number>();
     for (const sp of data.points) {
       try {
         const parsed = JSON.parse(sp.payloadJson) as SkewbotSeriesPoint;
         if (parsed && typeof parsed.timeMs === 'number' && isRthEt(parsed.timeMs)) {
           loaded.push(parsed);
-          savedTimeSecs.add(sp.timeSec);
+          targetSaved.add(sp.timeSec);
         }
       } catch { /* ignore */ }
     }
     if (reviewDate === targetDate) {
-      session = createEmptySessionState(targetDate, data.frontExpiry || '');
+      savedTimeSecs.clear();
+      for (const sec of targetSaved) savedTimeSecs.add(sec);
+      session = createEmptySessionState(targetDate, data.frontExpiry || targetDate);
       session.series = loaded;
       scrubberFollowLive = false;
       scrubberCursor = Math.max(0, loaded.length - 1);
     } else if (!reviewDate && offHoursDisplayDate === targetDate) {
-      session = createEmptySessionState(targetDate, data.frontExpiry || '');
+      savedTimeSecs.clear();
+      for (const sec of targetSaved) savedTimeSecs.add(sec);
+      session = createEmptySessionState(targetDate, data.frontExpiry || targetDate);
       session.series = loaded;
       scrubberFollowLive = true;
       scrubberCursor = Math.max(0, loaded.length - 1);
     } else if (!reviewDate && loaded.length > 0) {
+      for (const sec of targetSaved) savedTimeSecs.add(sec);
       if (!session.frontExpiry && data.frontExpiry) session.frontExpiry = data.frontExpiry;
       session.series = mergeSeriesPoints(session.series, loaded);
       saveLocalSession(session);
     }
+    renderDateSelect();
     dbBadge.textContent = `DB ${savedTimeSecs.size} pts`;
     renderAll();
   } catch { /* non-fatal */ }
@@ -377,12 +425,25 @@ function updateDiagnostics(
   const p = pts[activeIdx];
   const f3 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(3) : '--');
   const f2 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(2) : '--');
+  const activeDate = getActiveDisplayDate();
   scrubRange.max = String(Math.max(0, pts.length - 1));
   scrubRange.value = String(Math.max(0, activeIdx));
   scrubCountEl.textContent = `${pts.length} pts`;
-  scrubTimeEl.textContent = p ? `${etHmFmt.format(new Date(p.timeMs))} ET` : '--:-- ET';
-  if (!p) return;
+  scrubTimeEl.textContent = p
+    ? `${etDateFmt.format(new Date(p.timeMs))} ${etHmFmt.format(new Date(p.timeMs))} ET`
+    : `${activeDate} --:-- ET`;
+  if (!p) {
+    $<HTMLElement>('sb-mode-note').textContent = reviewDate
+      ? `历史回放 (${reviewDate}) · 暂无记录`
+      : offHoursDisplayDate
+        ? `非 RTH 时段 · 显示最近交易日 ${offHoursDisplayDate}`
+        : `实时模式 (${activeDate}) · 等待数据...`;
+    return;
+  }
 
+  const liqSmoothed = stabilizeCausalLiquidity(pts);
+  const liq = liqSmoothed[activeIdx] ?? p.liquidity;
+  const ptDate = etDateFmt.format(new Date(p.timeMs));
   const tStr = etHmsFmt.format(new Date(p.timeMs));
   $<HTMLElement>('kpi-spot').textContent = p.spot.toFixed(2);
   updateTakerAndFwdKpis(p, frameView);
@@ -397,7 +458,7 @@ function updateDiagnostics(
   const regime = frameView?.surfaceRegime ?? 'Recorded Session';
   $<HTMLElement>('kpi-regime-pill').textContent = `REGIME: ${regime.toUpperCase()}`;
   $<HTMLElement>('kpi-term-pill').textContent = `Term: ${frameView?.termState ?? '--'}`;
-  $<HTMLElement>('kpi-liq-pill').textContent = `Liq(压力): C ${f2(p.liquidity.otmCalls)} · P ${f2(p.liquidity.otmPuts)}`;
+  $<HTMLElement>('kpi-liq-pill').textContent = `Liq(压力): C ${f2(liq.otmCalls)} · P ${f2(liq.otmPuts)}`;
   $<HTMLElement>('sb-mode-note').textContent = reviewDate
     ? `历史回放 (${reviewDate}) · 当前帧 ${tStr} ET`
     : offHoursDisplayDate
@@ -409,9 +470,9 @@ function updateDiagnostics(
   $<HTMLElement>('badge-shear').textContent = `Shear ${f3(p.shear.fullDealer)}`;
   $<HTMLElement>('sub-shear').textContent = `${tStr} ET · Up ${f3(p.shear.upsideDealer)} / Dn ${f3(p.shear.downsideDealer)}`;
   $<HTMLElement>('sub-fdv').textContent = `${tStr} ET · ATM ${p.fdvSmoothed.ATM !== null ? (p.fdvSmoothed.ATM * 100).toFixed(2) + '%' : '--'}`;
-  $<HTMLElement>('sub-liq').textContent = `${tStr} ET · OTM C ${f2(p.liquidity.otmCalls)} / P ${f2(p.liquidity.otmPuts)}`;
+  $<HTMLElement>('sub-liq').textContent = `${tStr} ET · OTM C ${f2(liq.otmCalls)} / P ${f2(liq.otmPuts)}`;
 
-  $<HTMLElement>('side-time').textContent = `${tStr} ET`;
+  $<HTMLElement>('side-time').textContent = `${ptDate} ${tStr} ET`;
   $<HTMLElement>('side-regime-box').textContent = `${regime} · ${
     reviewDate ? `历史回放 (${reviewDate})` : offHoursDisplayDate ? `非 RTH · 最近交易日 ${offHoursDisplayDate}` : '实时模式'
   }`;
@@ -421,7 +482,7 @@ function updateDiagnostics(
   $<HTMLElement>('side-put-rich').textContent = f3(p.tilt.putRichness);
   $<HTMLElement>('side-flex').textContent = `${f3(p.flex.callDealer)} / ${f3(p.flex.putDealer)}`;
   $<HTMLElement>('side-shear').textContent = `${f3(p.shear.fullDealer)}`;
-  $<HTMLElement>('side-liq').textContent = `${f2(p.liquidity.otmCalls)} / ${f2(p.liquidity.otmPuts)}`;
+  $<HTMLElement>('side-liq').textContent = `${f2(liq.otmCalls)} / ${f2(liq.otmPuts)}`;
   $<HTMLElement>('side-gex').textContent = formatGex(p.netGexUsd);
 
   if (frameView) {
@@ -444,12 +505,13 @@ function renderAll(): void {
   if (scrubberFollowLive || scrubberCursor < 0 || scrubberCursor >= pts.length) {
     scrubberCursor = Math.max(0, pts.length - 1);
   }
-  const isReplay = pts.length > 0 && (!scrubberFollowLive || reviewDate !== null || scrubberCursor < pts.length - 1);
+  const viewingHistorical = reviewDate !== null || offHoursDisplayDate !== null;
+  const isReplay = pts.length > 0 && (!scrubberFollowLive || viewingHistorical || scrubberCursor < pts.length - 1);
   const liveFrontEmpty = !latestFrame || (latestFrame.curvesByExpiry[latestFrame.frontExpiry] ?? []).every((c) => c.dealerIv === null && c.paperIv === null);
-  const useReplayFrame = isReplay || (!isRthEt(Date.now()) && liveFrontEmpty && pts.length > 0);
-  const replay = useReplayFrame ? reconstructReplayFrame(pts, scrubberCursor, latestFrame, session.frontExpiry) : null;
+  const useReplayFrame = pts.length > 0 && (viewingHistorical || !scrubberFollowLive || scrubberCursor < pts.length - 1 || (!isRthEt(Date.now()) && liveFrontEmpty));
+  const replay = useReplayFrame ? reconstructReplayFrame(pts, scrubberCursor, viewingHistorical ? null : latestFrame, session.frontExpiry) : null;
   const activeFrame = replay ? replay.frame : latestFrame;
-  const errStats = isReplay || reviewDate !== null || offHoursDisplayDate !== null ? {} : session.errorStats;
+  const errStats = isReplay || viewingHistorical ? {} : session.errorStats;
   const regime = activeFrame?.surfaceRegime ?? 'NEUTRAL';
   const opts = (view: string) => ({
     regime,
@@ -477,7 +539,8 @@ function renderAll(): void {
   );
   boundsMap.curve = curveRes.bounds;
   const curvePrefix = replay ? `${replay.curveMode} · ` : !isRthEt(Date.now()) ? '盘外快照 · ' : '';
-  const curveTs = activeFrame ? `${etHmsFmt.format(new Date(activeFrame.timestampMs))} ET · ${curvePrefix}` : '';
+  const curveTsMs = activeFrame ? (activeFrame.curveTimestampMs ?? activeFrame.timestampMs) : 0;
+  const curveTs = curveTsMs > 0 ? `${etHmsFmt.format(new Date(curveTsMs))} ET · ${curvePrefix}` : '';
   $<HTMLElement>('sub-curve').textContent = `${curveTs}${curveRes.readout}`;
   const termRes = renderTermChart(
     canvases.term,
@@ -578,6 +641,21 @@ async function pollSnapshot(forceTerm = false): Promise<void> {
       authBanner.classList.add('hidden');
       return;
     }
+    if (doRuntimeActive && rthNow && data.frontExpiry === today) {
+      const computed = computeSkewbotFrame(data, createEmptySessionState(today, data.frontExpiry));
+      liveBackTermNodes = computed.termNodes.filter((n) => n.expiry > data.frontExpiry);
+      if (latestFrame && latestFrame.frontExpiry === data.frontExpiry) {
+        const frontNode = latestFrame.termNodes.find((n) => n.expiry === data.frontExpiry) ?? computed.termNodes[0];
+        if (frontNode) {
+          latestFrame.termNodes = [frontNode, ...liveBackTermNodes];
+          latestFrame.termState = computed.termState;
+        }
+      }
+      renderAll();
+      connDot.className = 'sb-dot live';
+      authBanner.classList.add('hidden');
+      return;
+    }
     if (offHoursDisplayDate !== null) {
       offHoursDisplayDate = null;
       session = loadLocalSession(today, data.frontExpiry);
@@ -587,6 +665,7 @@ async function pollSnapshot(forceTerm = false): Promise<void> {
       session.frontExpiry = data.frontExpiry;
     }
     latestFrame = computeSkewbotFrame(data, session);
+    liveBackTermNodes = latestFrame.termNodes.filter((n) => n.expiry > data.frontExpiry);
     saveLocalSession(session);
     void flushPointsToBackend(false);
     renderAll();
@@ -618,6 +697,93 @@ function restartTimer(): void {
   }
 }
 
+function syncSeriesPillStyles(): void {
+  const map = ctrl.series!;
+  document.querySelectorAll<HTMLButtonElement>('.sb-series-pill[data-series-key]').forEach((pill) => {
+    const key = pill.dataset.seriesKey ?? '';
+    pill.classList.toggle('off', !map[key]);
+  });
+}
+
+function syncGroupControlsFromSeries(): void {
+  const m = ctrl.series!;
+  ctrl.tiltQuote = Boolean(m['tilt:quoteC'] || m['tilt:quoteP']);
+  ctrl.tiltTxn = Boolean(m['tilt:txnC'] || m['tilt:txnP']);
+  ctrl.tiltRichness = Boolean(m['tilt:richC'] || m['tilt:richP']);
+  ctrl.tiltSpot = Boolean(m['tilt:spot']);
+
+  ctrl.fdvWings = FDV_WING_KEYS.some((k) => Boolean(m[`fdv:${k}`]));
+  ctrl.fdvSpot = Boolean(m['fdv:spot']);
+
+  const flexSplitOn = Boolean(m['flex:quoteC'] || m['flex:quoteP'] || m['flex:txnC'] || m['flex:txnP']);
+  const flexFullOn = Boolean(m['flex:quoteFull'] || m['flex:txnFull']);
+  ctrl.flexFull = flexFullOn && !flexSplitOn;
+  ctrl.flexQuote = Boolean(m['flex:quoteC'] || m['flex:quoteP'] || m['flex:quoteFull']);
+  ctrl.flexTxn = Boolean(m['flex:txnC'] || m['flex:txnP'] || m['flex:txnFull']);
+  ctrl.flexSpot = Boolean(m['flex:spot']);
+
+  const shearSplitOn = Boolean(m['shear:quoteUp'] || m['shear:quoteDn'] || m['shear:txnUp'] || m['shear:txnDn']);
+  const shearFullOn = Boolean(m['shear:quoteFull'] || m['shear:txnFull']);
+  ctrl.shearFull = shearFullOn && !shearSplitOn;
+  ctrl.shearQuote = Boolean(m['shear:quoteUp'] || m['shear:quoteDn'] || m['shear:quoteFull']);
+  ctrl.shearTxn = Boolean(m['shear:txnUp'] || m['shear:txnDn'] || m['shear:txnFull']);
+  ctrl.shearSpot = Boolean(m['shear:spot']);
+
+  ctrl.liqOtm = Boolean(m['liquidity:otmC'] || m['liquidity:otmP']);
+  ctrl.liqItm = Boolean(m['liquidity:itmC'] || m['liquidity:itmP']);
+  ctrl.liqCalls = Boolean(m['liquidity:otmC'] || m['liquidity:itmC']);
+  ctrl.liqPuts = Boolean(m['liquidity:otmP'] || m['liquidity:itmP']);
+  ctrl.liqSpot = Boolean(m['liquidity:spot']);
+
+  ctrl.curveQuote = Boolean(m['curve:dealerC'] || m['curve:dealerP']);
+  ctrl.curveTxn = Boolean(m['curve:paperC'] || m['curve:paperP']);
+  ctrl.termWings = FDV_WING_KEYS.some((k) => Boolean(m[`term:${k}`]));
+
+  document.querySelectorAll<HTMLButtonElement>('.sb-tog[data-ctrl]').forEach((btn) => {
+    const key = CTRL_MAP[btn.dataset.ctrl ?? ''];
+    if (key) btn.classList.toggle('active', Boolean(ctrl[key]));
+  });
+  const syncSeg = (view: string, q: boolean, t: boolean) => {
+    const mode = q && t ? 'both' : q ? 'quote' : t ? 'txn' : '';
+    document.querySelectorAll<HTMLButtonElement>(`.sb-seg[data-mode^="${view}:"]`).forEach((b) => {
+      b.classList.toggle('active', b.dataset.mode === `${view}:${mode}`);
+    });
+  };
+  syncSeg('tilt', ctrl.tiltQuote, ctrl.tiltTxn);
+  syncSeg('flex', ctrl.flexQuote, ctrl.flexTxn);
+  syncSeg('shear', ctrl.shearQuote, ctrl.shearTxn);
+}
+
+function initSeriesBars(): void {
+  for (const [view, defs] of Object.entries(SUBCURVE_DEFS) as Array<[SubcurveView, typeof SUBCURVE_DEFS[SubcurveView]]>) {
+    const bar = document.querySelector<HTMLDivElement>(`.sb-series-bar[data-series-bar="${view}"]`);
+    if (!bar) continue;
+    bar.innerHTML = '';
+    for (const def of defs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sb-series-pill';
+      btn.dataset.seriesKey = def.key;
+      btn.title = `点击显示/隐藏 ${def.label}`;
+      const dot = document.createElement('span');
+      dot.className = 'sb-series-dot';
+      dot.style.background = def.color;
+      const lbl = document.createElement('span');
+      lbl.textContent = def.label;
+      btn.append(dot, lbl);
+      btn.addEventListener('click', () => {
+        ctrl.series![def.key] = !ctrl.series![def.key];
+        syncGroupControlsFromSeries();
+        syncSeriesPillStyles();
+        renderAll();
+      });
+      bar.appendChild(btn);
+    }
+  }
+  syncSeriesPillStyles();
+}
+initSeriesBars();
+
 document.querySelectorAll<HTMLButtonElement>('.sb-seg[data-mode]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const [view, mode] = (btn.dataset.mode ?? '').split(':');
@@ -627,19 +793,96 @@ document.querySelectorAll<HTMLButtonElement>('.sb-seg[data-mode]').forEach((btn)
     });
     const showQ = mode === 'both' || mode === 'quote';
     const showT = mode === 'both' || mode === 'txn';
-    if (view === 'tilt') { ctrl.tiltQuote = showQ; ctrl.tiltTxn = showT; }
-    if (view === 'flex') { ctrl.flexQuote = showQ; ctrl.flexTxn = showT; }
-    if (view === 'shear') { ctrl.shearQuote = showQ; ctrl.shearTxn = showT; }
+    const m = ctrl.series!;
+    if (view === 'tilt') {
+      ctrl.tiltQuote = showQ;
+      ctrl.tiltTxn = showT;
+      m['tilt:quoteC'] = showQ;
+      m['tilt:quoteP'] = showQ;
+      m['tilt:txnC'] = showT;
+      m['tilt:txnP'] = showT;
+    } else if (view === 'flex') {
+      ctrl.flexQuote = showQ;
+      ctrl.flexTxn = showT;
+      m['flex:quoteC'] = showQ && !ctrl.flexFull;
+      m['flex:quoteP'] = showQ && !ctrl.flexFull;
+      m['flex:quoteFull'] = showQ && ctrl.flexFull;
+      m['flex:txnC'] = showT && !ctrl.flexFull;
+      m['flex:txnP'] = showT && !ctrl.flexFull;
+      m['flex:txnFull'] = showT && ctrl.flexFull;
+    } else if (view === 'shear') {
+      ctrl.shearQuote = showQ;
+      ctrl.shearTxn = showT;
+      m['shear:quoteUp'] = showQ && !ctrl.shearFull;
+      m['shear:quoteDn'] = showQ && !ctrl.shearFull;
+      m['shear:quoteFull'] = showQ && ctrl.shearFull;
+      m['shear:txnUp'] = showT && !ctrl.shearFull;
+      m['shear:txnDn'] = showT && !ctrl.shearFull;
+      m['shear:txnFull'] = showT && ctrl.shearFull;
+    }
+    syncSeriesPillStyles();
     renderAll();
   });
 });
 
 document.querySelectorAll<HTMLButtonElement>('.sb-tog[data-ctrl]').forEach((btn) => {
   btn.addEventListener('click', () => {
-    const key = CTRL_MAP[btn.dataset.ctrl ?? ''];
+    const ctrlName = btn.dataset.ctrl ?? '';
+    const key = CTRL_MAP[ctrlName];
     if (!key) return;
     ctrl[key] = !ctrl[key];
-    btn.classList.toggle('active', ctrl[key]);
+    btn.classList.toggle('active', Boolean(ctrl[key]));
+    const m = ctrl.series!;
+    if (ctrlName === 'tilt-richness') {
+      m['tilt:richC'] = ctrl.tiltRichness;
+      m['tilt:richP'] = ctrl.tiltRichness;
+    } else if (ctrlName === 'tilt-spot') {
+      m['tilt:spot'] = ctrl.tiltSpot;
+    } else if (ctrlName === 'flex-full') {
+      m['flex:quoteC'] = ctrl.flexQuote && !ctrl.flexFull;
+      m['flex:quoteP'] = ctrl.flexQuote && !ctrl.flexFull;
+      m['flex:quoteFull'] = ctrl.flexQuote && ctrl.flexFull;
+      m['flex:txnC'] = ctrl.flexTxn && !ctrl.flexFull;
+      m['flex:txnP'] = ctrl.flexTxn && !ctrl.flexFull;
+      m['flex:txnFull'] = ctrl.flexTxn && ctrl.flexFull;
+    } else if (ctrlName === 'flex-spot') {
+      m['flex:spot'] = ctrl.flexSpot;
+    } else if (ctrlName === 'shear-full') {
+      m['shear:quoteUp'] = ctrl.shearQuote && !ctrl.shearFull;
+      m['shear:quoteDn'] = ctrl.shearQuote && !ctrl.shearFull;
+      m['shear:quoteFull'] = ctrl.shearQuote && ctrl.shearFull;
+      m['shear:txnUp'] = ctrl.shearTxn && !ctrl.shearFull;
+      m['shear:txnDn'] = ctrl.shearTxn && !ctrl.shearFull;
+      m['shear:txnFull'] = ctrl.shearTxn && ctrl.shearFull;
+    } else if (ctrlName === 'shear-spot') {
+      m['shear:spot'] = ctrl.shearSpot;
+    } else if (ctrlName === 'fdv-wings') {
+      for (const k of FDV_WING_KEYS) m[`fdv:${k}`] = ctrl.fdvWings;
+      m['fdv:P30'] = true;
+      m['fdv:ATM'] = true;
+      m['fdv:C30'] = true;
+    } else if (ctrlName === 'fdv-spot') {
+      m['fdv:spot'] = ctrl.fdvSpot;
+    } else if (ctrlName === 'liq-otm' || ctrlName === 'liq-itm' || ctrlName === 'liq-calls' || ctrlName === 'liq-puts') {
+      m['liquidity:otmC'] = ctrl.liqOtm && ctrl.liqCalls;
+      m['liquidity:otmP'] = ctrl.liqOtm && ctrl.liqPuts;
+      m['liquidity:itmC'] = ctrl.liqItm && ctrl.liqCalls;
+      m['liquidity:itmP'] = ctrl.liqItm && ctrl.liqPuts;
+    } else if (ctrlName === 'liq-spot') {
+      m['liquidity:spot'] = ctrl.liqSpot;
+    } else if (ctrlName === 'curve-quote') {
+      m['curve:dealerC'] = ctrl.curveQuote;
+      m['curve:dealerP'] = ctrl.curveQuote;
+    } else if (ctrlName === 'curve-txn') {
+      m['curve:paperC'] = ctrl.curveTxn;
+      m['curve:paperP'] = ctrl.curveTxn;
+    } else if (ctrlName === 'term-wings') {
+      for (const k of FDV_WING_KEYS) m[`term:${k}`] = ctrl.termWings;
+      m['term:P30'] = true;
+      m['term:ATM'] = true;
+      m['term:C30'] = true;
+    }
+    syncSeriesPillStyles();
     renderAll();
   });
 });
@@ -982,32 +1225,75 @@ scrubPlayBtn.addEventListener('click', () => {
     renderAll();
   }, 100);
 });
+function syncDateUrlParam(targetDate: string | null): void {
+  try {
+    const url = new URL(window.location.href);
+    if (targetDate) url.searchParams.set('date', targetDate);
+    else url.searchParams.delete('date');
+    window.history.replaceState(null, '', url.toString());
+  } catch { /* ignore */ }
+}
+
+function switchToDate(targetDate: string | null): void {
+  stopPlay();
+  sharedTimeRange = null;
+  for (const k of Object.keys(zooms)) delete zooms[k];
+  savedTimeSecs.clear();
+  termPins = [];
+  clearAllHover();
+  syncDateUrlParam(targetDate);
+  if (targetDate === null) {
+    reviewDate = null;
+    offHoursDisplayDate = null;
+    scrubberFollowLive = true;
+    renderDateSelect();
+    restartTimer();
+    void initLiveSession();
+  } else {
+    reviewDate = targetDate;
+    offHoursDisplayDate = null;
+    scrubberFollowLive = false;
+    renderDateSelect();
+    restartTimer();
+    void fetchBackendHistory(targetDate);
+  }
+}
+
 $<HTMLButtonElement>('scrub-live-btn').addEventListener('click', () => {
   stopPlay();
   scrubberFollowLive = true;
   if (reviewDate !== null) {
-    reviewDate = null;
-    dateSelect.value = '__LIVE__';
-    restartTimer();
-    void initLiveSession();
+    switchToDate(null);
   } else {
     renderAll();
   }
 });
 
 dateSelect.addEventListener('change', () => {
-  stopPlay();
   const val = dateSelect.value;
-  if (val === '__LIVE__') {
-    reviewDate = null;
-    scrubberFollowLive = true;
-    restartTimer();
-    void initLiveSession();
-  } else {
-    reviewDate = val;
-    offHoursDisplayDate = null;
-    restartTimer();
-    void fetchBackendHistory(val);
+  switchToDate(val === '__LIVE__' ? null : val);
+});
+
+datePrevBtn.addEventListener('click', () => {
+  const activeDate = reviewDate ?? offHoursDisplayDate;
+  if (activeDate === null) {
+    if (historyDates.length > 0) switchToDate(historyDates[0]!.sessionDate);
+    return;
+  }
+  const idx = historyDates.findIndex((d) => d.sessionDate === activeDate);
+  if (idx >= 0 && idx + 1 < historyDates.length) {
+    switchToDate(historyDates[idx + 1]!.sessionDate);
+  }
+});
+
+dateNextBtn.addEventListener('click', () => {
+  const activeDate = reviewDate ?? offHoursDisplayDate;
+  if (activeDate === null) return;
+  const idx = historyDates.findIndex((d) => d.sessionDate === activeDate);
+  if (idx > 0) {
+    switchToDate(historyDates[idx - 1]!.sessionDate);
+  } else if (reviewDate !== null) {
+    switchToDate(null);
   }
 });
 
@@ -1019,10 +1305,15 @@ $<HTMLButtonElement>('sb-mobile-menu-btn').addEventListener('click', () => {
 frontSelect.addEventListener('change', () => { cachedTermChains = {}; void pollSnapshot(true); });
 pollSelect.addEventListener('change', restartTimer);
 timespanSelect.addEventListener('change', () => { sharedTimeRange = null; renderAll(); });
-refreshBtn.addEventListener('click', () => void pollSnapshot(true));
+refreshBtn.addEventListener('click', () => {
+  if (reviewDate !== null) void fetchBackendHistory(reviewDate);
+  else if (offHoursDisplayDate !== null) void fetchBackendHistory(offHoursDisplayDate);
+  else void pollSnapshot(true);
+});
 clearBtn.addEventListener('click', () => {
-  session = createEmptySessionState(getEtToday(), frontSelect.value || '');
-  localStorage.removeItem(STORAGE_PREFIX + session.sessionDate);
+  const active = getActiveDisplayDate();
+  session = createEmptySessionState(active, frontSelect.value || '');
+  localStorage.removeItem(STORAGE_PREFIX + active);
   savedTimeSecs.clear();
   dbBadge.textContent = 'DB 0 pts';
   renderAll();
@@ -1040,12 +1331,16 @@ async function fetchDoLiveSkewbot(): Promise<boolean> {
       frontExpiry?: string;
     };
     if (!data.ok || !data.frame) return false;
+    const today = getEtToday();
+    const targetDate = data.sessionDate || today;
+    if (!isRthEt(Date.now()) && targetDate !== today) {
+      return false;
+    }
     doRuntimeActive = true;
     const badge = document.getElementById('sb-provider-badge');
     if (badge) badge.textContent = 'DO NBBO + FLOW';
     const frame = data.frame;
     if (reviewDate === null) {
-      const targetDate = data.sessionDate || getEtToday();
       if (offHoursDisplayDate !== null && isRthEt(Date.now())) {
         offHoursDisplayDate = null;
       }
@@ -1055,9 +1350,16 @@ async function fetchDoLiveSkewbot(): Promise<boolean> {
       }
       if (!session.frontExpiry) session.frontExpiry = frame.frontExpiry;
       session.series = upsertPointSorted(session.series, frame.latestPoint);
+      if (frame.termNodes.length <= 1 && liveBackTermNodes.length > 0) {
+        const extra = liveBackTermNodes.filter((n) => n.expiry > frame.frontExpiry);
+        if (extra.length > 0) {
+          frame.termNodes = [...frame.termNodes, ...extra].sort((a, b) => a.expiry.localeCompare(b.expiry));
+        }
+      }
       latestFrame = frame;
       connDot.className = 'sb-dot live';
       authBanner.classList.add('hidden');
+      renderDateSelect();
       renderAll();
     }
     return true;
@@ -1098,16 +1400,29 @@ function ensureCollectorWsStarted(): void {
       if (session.sessionDate !== msg.sessionDate) {
         session = createEmptySessionState(msg.sessionDate, msg.frontExpiry);
         savedTimeSecs.clear();
+        liveBackTermNodes = [];
         void fetchExpirations().catch(() => undefined);
       }
       if (!session.frontExpiry) session.frontExpiry = msg.frontExpiry;
       session.series = upsertPointSorted(session.series, msg.frame.latestPoint);
       savedTimeSecs.add(Math.floor(msg.frame.latestPoint.timeMs / 1000));
       dbBadge.textContent = `DB ${Math.max(savedTimeSecs.size, session.series.length)} pts`;
+      if (msg.frame.termNodes.length <= 1 && liveBackTermNodes.length > 0) {
+        const extra = liveBackTermNodes.filter((n) => n.expiry > msg.frontExpiry);
+        if (extra.length > 0) {
+          msg.frame.termNodes = [...msg.frame.termNodes, ...extra].sort((a, b) => a.expiry.localeCompare(b.expiry));
+          const withAtm = msg.frame.termNodes.filter((n) => n.deltas.ATM !== null);
+          if (withAtm.length >= 2) {
+            const diff = withAtm[withAtm.length - 1]!.deltas.ATM! - withAtm[0]!.deltas.ATM!;
+            msg.frame.termState = diff > 0.006 ? 'Contango' : diff < -0.006 ? 'Backwardation' : 'Flat';
+          }
+        }
+      }
       latestFrame = msg.frame;
       connDot.className = 'sb-dot live';
       authBanner.classList.add('hidden');
       saveLocalSession(session);
+      renderDateSelect();
       renderAll();
     },
   });
@@ -1118,6 +1433,7 @@ async function initLiveSession(): Promise<void> {
   offHoursDisplayDate = null;
   const today = getEtToday();
   session = loadLocalSession(today, '');
+  renderDateSelect();
   renderAll();
   ensureCollectorWsStarted();
   await Promise.all([
@@ -1125,23 +1441,29 @@ async function initLiveSession(): Promise<void> {
     fetchBackendHistory(today),
     fetchDoLiveSkewbot(),
   ]);
-  if (!isRthEt(Date.now()) && !doRuntimeActive) {
+  if (reviewDate !== null) return;
+  if (!isRthEt(Date.now()) && session.series.length === 0) {
     const latest = historyDates[0]?.sessionDate;
     if (latest) {
       offHoursDisplayDate = latest;
-      if (latest !== today || session.series.length === 0) {
-        await fetchBackendHistory(latest);
-      } else {
-        renderAll();
-      }
+      renderDateSelect();
+      await fetchBackendHistory(latest);
+      if (reviewDate !== null) return;
     }
   }
-  if (!doRuntimeActive || !isRthEt(Date.now())) {
+  if (reviewDate === null && offHoursDisplayDate === null && (!doRuntimeActive || !isRthEt(Date.now()))) {
+    void pollSnapshot(true);
+  } else if (isRthEt(Date.now()) && liveBackTermNodes.length === 0) {
     void pollSnapshot(true);
   }
 }
 
+const initUrlDate = new URLSearchParams(window.location.search).get('date')?.trim() ?? '';
 renderDateSelect();
 renderAll();
 restartTimer();
-void initLiveSession();
+if (/^\d{4}-\d{2}-\d{2}$/.test(initUrlDate)) {
+  switchToDate(initUrlDate);
+} else {
+  void initLiveSession();
+}

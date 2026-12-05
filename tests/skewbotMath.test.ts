@@ -10,6 +10,9 @@ import {
   computeSkewbotFrame,
   createEmptySessionState,
   expiryToYears,
+  recomputeSkewbotPointFromCurveSnapshot,
+  reconstructReplayFrame,
+  stabilizeCausalLiquidity,
   type SkewbotFlowWindowInput,
   type SkewbotSeriesPoint,
 } from '../shared/skewbotMath.ts';
@@ -420,5 +423,238 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
       Math.abs((fCtrl.latestPoint.liquidity.otmCalls ?? 0) - 4.0) < 0.05,
       `expected otmCalls ~4.0, got ${fCtrl.latestPoint.liquidity.otmCalls}`,
     );
+  });
+
+  it('resists 15:06-style tight-spread outlier in Flex/Tilt while still flagging Shear dislocation', () => {
+    const expiry = '2026-12-04';
+    const nowMs = Date.UTC(2026, 11, 4, 20, 6, 0); // 15:06 ET
+    const spot = 7280;
+    const tYears = expiryToYears(expiry, nowMs, 0);
+    const zScale = 0.375 * Math.sqrt(tYears);
+    const contracts: SkewbotOptionContract[] = [];
+    for (let strike = 7250; strike <= 7335; strike += 5) {
+      const z = Math.log(strike / spot) / zScale;
+      const baseIv = 0.375 * (1 - 0.13 * z + 0.03 * z * z);
+      for (const right of ['CALL', 'PUT'] as const) {
+        const isOutlierPut = right === 'PUT' && strike === 7270;
+        const iv = isOutlierPut ? baseIv + 0.065 : baseIv;
+        const mid = bsPrice(spot, strike, tYears, iv, right);
+        const spread = isOutlierPut ? Math.max(0.05, mid * 0.008) : Math.max(0.05, mid * 0.03);
+        const bid = +(mid - spread * 0.5).toFixed(2);
+        if (bid <= 0.01) continue;
+        contracts.push({
+          code: `SPXW-${strike}-${right[0]}`,
+          expiry,
+          strike,
+          right,
+          dteDays: 0,
+          lastPrice: mid,
+          bidPrice: bid,
+          askPrice: +(mid + spread * 0.5).toFixed(2),
+          bidVol: 10,
+          askVol: 10,
+          volume: 100,
+          openInterest: 500,
+          futuIv: null,
+          futuDelta: null,
+          futuGamma: null,
+          futuVega: null,
+          futuTheta: null,
+          updateTimeMs: nowMs,
+        });
+      }
+    }
+    const pt = computeSkewbotFrame(
+      {
+        ok: true,
+        provider: 'yehangshe',
+        quotaUsed: 0,
+        timestampMs: nowMs,
+        recvTimestampMs: nowMs + 50,
+        spot,
+        prevClose: 7350,
+        frontExpiry: expiry,
+        chains: { [expiry]: contracts },
+      },
+      createEmptySessionState(expiry, expiry),
+      null,
+    ).latestPoint;
+
+    assert.ok(
+      pt.flex.putDealer !== null && pt.flex.putDealer > 0.98 && pt.flex.putDealer < 1.12,
+      `expected robust putFlex near ~1.03, got ${pt.flex.putDealer}`,
+    );
+    assert.ok(
+      pt.tilt.putDealer !== null && pt.tilt.putDealer > -0.22 && pt.tilt.putDealer < -0.05,
+      `expected clean putTilt, got ${pt.tilt.putDealer}`,
+    );
+    assert.ok(
+      pt.shear.downsideDealer !== null && pt.shear.downsideDealer > 0.1,
+      `expected Shear to still flag K=7270P dislocation, got ${pt.shear.downsideDealer}`,
+    );
+  });
+
+  it('keeps Shear low on smooth core smiles with far-wing |z| > 1.85 ticks and isolates OTM ATM IV', () => {
+    const expiry = '2026-12-04';
+    const nowMs = Date.UTC(2026, 11, 4, 20, 26, 0); // 15:26 ET
+    const spot = 7271;
+    const tYears = expiryToYears(expiry, nowMs, 0);
+    const zScale = 0.45 * Math.sqrt(tYears);
+    const contracts: SkewbotOptionContract[] = [];
+    for (let strike = 7200; strike <= 7340; strike += 5) {
+      const z = Math.log(strike / spot) / zScale;
+      // Smooth core smile; far wing |z| > 2.0 flares upward smoothly without local kink
+      const wingExtra = Math.abs(z) > 1.9 ? 0.06 * (Math.abs(z) - 1.9) : 0;
+      const otmIv = 0.45 * (1 - 0.1 * z + 0.025 * z * z) + wingExtra;
+      for (const right of ['CALL', 'PUT'] as const) {
+        // Poison ITM strikes near ATM (7265 CALL / 7275 PUT) with huge wide spreads
+        const isToxicItm = (right === 'CALL' && strike < spot - 3) || (right === 'PUT' && strike > spot + 3);
+        const iv = isToxicItm ? 0.88 : otmIv;
+        const mid = bsPrice(spot, strike, tYears, iv, right);
+        const spread = Math.max(0.05, mid * 0.025);
+        const bid = +(mid - spread * 0.5).toFixed(2);
+        if (bid <= 0.01) continue;
+        contracts.push({
+          code: `SPXW-${strike}-${right[0]}`,
+          expiry,
+          strike,
+          right,
+          dteDays: 0,
+          lastPrice: mid,
+          bidPrice: bid,
+          askPrice: +(mid + spread * 0.5).toFixed(2),
+          bidVol: 12,
+          askVol: 12,
+          volume: 100,
+          openInterest: 500,
+          futuIv: null,
+          futuDelta: null,
+          futuGamma: null,
+          futuVega: null,
+          futuTheta: null,
+          updateTimeMs: nowMs,
+        });
+      }
+    }
+    const pt = computeSkewbotFrame(
+      {
+        ok: true,
+        provider: 'yehangshe',
+        quotaUsed: 0,
+        timestampMs: nowMs,
+        recvTimestampMs: nowMs + 50,
+        spot,
+        prevClose: 7350,
+        frontExpiry: expiry,
+        chains: { [expiry]: contracts },
+      },
+      createEmptySessionState(expiry, expiry),
+      null,
+    ).latestPoint;
+
+    assert.ok(
+      pt.atmStraddleIv !== null && pt.atmStraddleIv < 0.50,
+      `expected OTM-only ATM IV near 0.45 without ITM pollution, got ${pt.atmStraddleIv}`,
+    );
+    assert.ok(
+      pt.shear.upsideDealer !== null && pt.shear.upsideDealer < 0.03,
+      `expected low core Shear despite |z| > 1.9 wing flare, got ${pt.shear.upsideDealer}`,
+    );
+  });
+
+  it('hardens Liquidity with median/delta guardrails and strictly causal 5-sample stabilization', () => {
+    const expiry = '2026-12-04';
+    const baseMs = Date.UTC(2026, 11, 4, 19, 0, 0); // 14:00 ET (multiple OTM strikes active)
+    const spot = 7296;
+
+    // 1. Single 1-lot wide stub quote should not blow up median OTM Liquidity, and deep ITM |delta|>0.92 excluded
+    const contracts = buildSyntheticChain(spot, spot, expiry, baseMs).map((c) => {
+      if (c.right === 'CALL' && c.strike === spot + 15) {
+        return { ...c, bidPrice: 0.2, askPrice: 0.6, bidVol: 1, askVol: 1 };
+      }
+      if (c.right === 'PUT' && c.strike >= spot + 35) {
+        // Deep ITM put with |delta| > 0.92 and wide quote
+        return { ...c, bidPrice: 30, askPrice: 55, bidVol: 1, askVol: 1 };
+      }
+      return c;
+    });
+    const ptWithStub = computeSkewbotFrame(
+      {
+        ok: true,
+        provider: 'yehangshe',
+        quotaUsed: 0,
+        timestampMs: baseMs,
+        recvTimestampMs: baseMs + 50,
+        spot,
+        prevClose: spot,
+        frontExpiry: expiry,
+        chains: { [expiry]: contracts },
+      },
+      createEmptySessionState(expiry, expiry),
+      null,
+    ).latestPoint;
+    assert.ok(
+      ptWithStub.liquidity.otmCalls !== null && ptWithStub.liquidity.otmCalls < 2.5,
+      `expected median OTM liquidity to ignore single 100% stub quote, got ${ptWithStub.liquidity.otmCalls}`,
+    );
+    assert.ok(
+      ptWithStub.liquidity.itmPuts === null || ptWithStub.liquidity.itmPuts < 3.0,
+      `expected deep ITM |delta|>0.92 wide quote to be rejected, got ${ptWithStub.liquidity.itmPuts}`,
+    );
+
+    // 2. Causal trailing 5-sample median suppresses 1-frame 15:50-style blink without look-ahead
+    const lateMs = Date.UTC(2026, 11, 4, 20, 49, 40);
+    const mkPt = (i: number, liqVal: number): SkewbotSeriesPoint => ({
+      ...ptWithStub,
+      timeMs: lateMs + i * 5_000,
+      liquidity: { otmCalls: liqVal, otmPuts: liqVal, itmCalls: liqVal, itmPuts: liqVal },
+    });
+    const seriesA = [mkPt(0, 0.5), mkPt(1, 0.6), mkPt(2, 0.55), mkPt(3, 0.65), mkPt(4, 15.27), mkPt(5, 0.7)];
+    const seriesB = [...seriesA.slice(0, 5), mkPt(5, 999.0)];
+    const stabA = stabilizeCausalLiquidity(seriesA);
+    const stabB = stabilizeCausalLiquidity(seriesB);
+    assert.ok((stabA[4]?.otmCalls ?? 99) < 1.0, `expected 1-frame blink suppressed, got ${stabA[4]?.otmCalls}`);
+    assert.equal(stabA[4]?.otmCalls, stabB[4]?.otmCalls, 'stabilizeCausalLiquidity must be strictly causal');
+  });
+
+  it('isolates historical replay Term structure from different-date liveFrame and deterministically recomputes curveSnapshots', () => {
+    const histDate = '2026-12-03';
+    const liveDate = '2026-12-07';
+    const tHist = Date.UTC(2026, 11, 3, 20, 6, 0);
+    const session = createEmptySessionState(histDate, histDate);
+    const snap = {
+      ok: true,
+      provider: 'yehangshe' as const,
+      quotaUsed: 0,
+      timestampMs: tHist,
+      recvTimestampMs: tHist + 50,
+      spot: 7400,
+      prevClose: 7400,
+      frontExpiry: histDate,
+      chains: { [histDate]: buildSyntheticChain(7400, 7400, histDate, tHist) },
+    };
+    const histFrame = computeSkewbotFrame(snap, session, null);
+    const ptHist = histFrame.latestPoint;
+    assert.ok(ptHist.curveSnapshot && ptHist.curveSnapshot.length > 10);
+
+    const poisonedPt: SkewbotSeriesPoint = {
+      ...ptHist,
+      flex: { ...ptHist.flex, putDealer: 0.5, fullDealer: 0.65 },
+    };
+    const recomputed = recomputeSkewbotPointFromCurveSnapshot(poisonedPt, histDate, [], -Infinity, -Infinity);
+    assert.ok((recomputed.flex.putDealer ?? 0) > 0.95, 'recomputeSkewbotPointFromCurveSnapshot should restore clean Flex');
+
+    const fakeLiveFrame = {
+      ...histFrame,
+      frontExpiry: liveDate,
+      termNodes: [
+        { expiry: liveDate, dteDays: 2, deltas: ptHist.fdvRaw },
+        { expiry: '2026-12-10', dteDays: 5, deltas: ptHist.fdvRaw },
+      ],
+    };
+    const replay = reconstructReplayFrame([recomputed], 0, fakeLiveFrame, histDate);
+    assert.equal(replay.frame?.termNodes.length, 1);
+    assert.equal(replay.frame?.termNodes[0]?.expiry, histDate);
+    assert.equal(replay.termMode, '仅0DTE历史');
   });
 });

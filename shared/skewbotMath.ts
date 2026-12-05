@@ -183,6 +183,10 @@ export interface SkewbotComputedFrame {
   curvesByExpiry: Record<string, EnrichedOptionContract[]>;
   termNodes: TermExpiryNode[];
   latestPoint: SkewbotSeriesPoint;
+  /** Spot price at the exact curveSnapshot frame during replay (falls back to spot). */
+  curveSpot?: number;
+  /** Timestamp of the exact curveSnapshot frame during replay (falls back to timestampMs). */
+  curveTimestampMs?: number;
 }
 
 export function createEmptySessionState(
@@ -225,8 +229,41 @@ const etCloseHourFmt = new Intl.DateTimeFormat('en-GB', {
   hour12: false,
 });
 
+const etDateOnlyFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 export function dteToYears(dteDays: number): number {
   return Math.max(dteDays > 0 ? dteDays : 0.25, 0.05) / 365;
+}
+
+function expiryToCloseMs(expiry: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiry);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  // Probe 20:00 UTC (EDT 16:00) vs 21:00 UTC (EST 16:00)
+  const edt = Date.UTC(y, mo - 1, d, 20, 0, 0);
+  const est = Date.UTC(y, mo - 1, d, 21, 0, 0);
+  return etCloseHourFmt.format(new Date(edt)) === '16' ? edt : est;
+}
+
+/**
+ * Exact calendar days (in America/New_York) from `nowMs` until `expiry`.
+ */
+export function expiryToDteDays(expiry: string, nowMs: number, fallbackDteDays = 0): number {
+  const expMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiry);
+  if (!expMatch) return Math.max(0, fallbackDteDays);
+  const nowEt = etDateOnlyFmt.format(new Date(nowMs));
+  const nowMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(nowEt);
+  if (!nowMatch) return Math.max(0, fallbackDteDays);
+  const d0 = Date.UTC(Number(nowMatch[1]), Number(nowMatch[2]) - 1, Number(nowMatch[3]));
+  const d1 = Date.UTC(Number(expMatch[1]), Number(expMatch[2]) - 1, Number(expMatch[3]));
+  return Math.max(0, Math.round((d1 - d0) / 86_400_000));
 }
 
 /**
@@ -234,15 +271,8 @@ export function dteToYears(dteDays: number): number {
  * Uses a 60-second floor to prevent late-session BSM divergence near 16:00 ET.
  */
 export function expiryToYears(expiry: string, nowMs: number, fallbackDteDays: number): number {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiry);
-  if (!m) return dteToYears(fallbackDteDays);
-  const y = Number(m[1]);
-  const mo = Number(m[2]);
-  const d = Number(m[3]);
-  // Probe 20:00 UTC (EDT 16:00) vs 21:00 UTC (EST 16:00)
-  const edt = Date.UTC(y, mo - 1, d, 20, 0, 0);
-  const est = Date.UTC(y, mo - 1, d, 21, 0, 0);
-  const closeMs = etCloseHourFmt.format(new Date(edt)) === '16' ? edt : est;
+  const closeMs = expiryToCloseMs(expiry);
+  if (closeMs === null) return dteToYears(fallbackDteDays);
   const remSec = Math.max(60, Math.floor((closeMs - nowMs) / 1000));
   return remSec / (365 * 86_400);
 }
@@ -547,23 +577,38 @@ function truncateWingVix(sortedOutward: EnrichedOptionContract[]): EnrichedOptio
 
 /**
  * 3-strike smoothed ATM IV around impliedForward (`0.5 * iv[K_atm] + 0.25 * iv[K_atm-1] + 0.25 * iv[K_atm+1]`).
+ * Prefers OTM quotes away from forward (`|K - refPrice| > 2.5`) to keep wide ITM quotes from polluting ATM IV.
  */
 function computeAtmStraddleIv(contracts: EnrichedOptionContract[], refPrice: number): number | null {
-  const byStrike = new Map<number, number[]>();
+  const byStrike = new Map<number, { call?: number; put?: number }>();
   for (const c of contracts) {
     if (c.dealerIv === null || !Number.isFinite(c.dealerIv) || c.dealerIv <= 0) continue;
-    let arr = byStrike.get(c.strike);
-    if (!arr) {
-      arr = [];
-      byStrike.set(c.strike, arr);
+    let slot = byStrike.get(c.strike);
+    if (!slot) {
+      slot = {};
+      byStrike.set(c.strike, slot);
     }
-    arr.push(c.dealerIv);
+    if (c.right === 'CALL') slot.call = c.dealerIv;
+    else slot.put = c.dealerIv;
   }
   if (byStrike.size === 0) return null;
 
-  const strikeAvg = Array.from(byStrike.entries())
-    .map(([strike, ivs]) => ({ strike, iv: ivs.reduce((a, b) => a + b, 0) / ivs.length }))
-    .sort((a, b) => a.strike - b.strike);
+  const strikeAvg: Array<{ strike: number; iv: number }> = [];
+  for (const [strike, slot] of byStrike.entries()) {
+    let iv: number | undefined;
+    if (strike < refPrice - 2.5) {
+      iv = slot.put ?? slot.call;
+    } else if (strike > refPrice + 2.5) {
+      iv = slot.call ?? slot.put;
+    } else if (slot.call !== undefined && slot.put !== undefined) {
+      iv = 0.5 * (slot.call + slot.put);
+    } else {
+      iv = slot.call ?? slot.put;
+    }
+    if (iv !== undefined) strikeAvg.push({ strike, iv });
+  }
+  strikeAvg.sort((a, b) => a.strike - b.strike);
+  if (strikeAvg.length === 0) return null;
 
   if (strikeAvg.length === 1 || refPrice <= strikeAvg[0]!.strike) {
     return strikeAvg[0]!.iv;
@@ -930,9 +975,9 @@ export function computeFixedDeltaNodes(
   const calls: Array<{ delta: number; iv: number; strike: number }> = [];
   for (const c of contracts) {
     if (c.dealerIv === null || c.delta === null) continue;
-    if (c.right === 'PUT' && c.delta <= -0.04 && c.delta >= -0.65) {
+    if (c.right === 'PUT' && c.delta <= -0.04 && c.delta >= -0.55) {
       puts.push({ delta: Math.abs(c.delta), iv: c.dealerIv, strike: c.strike });
-    } else if (c.right === 'CALL' && c.delta >= 0.04 && c.delta <= 0.65) {
+    } else if (c.right === 'CALL' && c.delta >= 0.04 && c.delta <= 0.55) {
       calls.push({ delta: c.delta, iv: c.dealerIv, strike: c.strike });
     }
   }
@@ -964,13 +1009,15 @@ export interface SmileSlopeInput {
 }
 
 /**
- * Spec 2.4 Tilt: anchored weighted least squares slope `d(IV/ATM)/dz` over `0.10 <= |delta| <= 0.45`.
+ * Spec 2.4 Tilt: anchored robust Huber-IRLS slope `d(IV/ATM)/dz` over `0.10 <= |delta| <= 0.45`,
+ * capping extreme tight-spread leverage at 2.5x median weight.
  * - Call Tilt > 0 when upside calls get richer above ATM
  * - Put  Tilt < 0 when downside puts get richer below ATM
  */
 export function computeTiltFromSmile(
   nodes: readonly SmileSlopeInput[],
   right: 'CALL' | 'PUT',
+  robust = true,
 ): number | null {
   const core: SmileSlopeInput[] = [];
   const fallback: SmileSlopeInput[] = [];
@@ -989,36 +1036,92 @@ export function computeTiltFromSmile(
   const sample = active.length > 0 ? active : fallback;
   if (sample.length === 0) return null;
 
-  let num = 0;
-  let den = 0;
-  for (const n of sample) {
-    num += n.w * n.z * (n.normIv - 1.0);
-    den += n.w * n.z * n.z;
+  const rawW = sample.map((n) => Math.max(1e-4, n.w));
+  const medW = computeMedian(rawW) ?? 1;
+  const baseW = rawW.map((w) => Math.min(w, medW * 2.5));
+  if (!robust || sample.length < 3) {
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < sample.length; i++) {
+      const n = sample[i]!;
+      const wi = baseW[i]!;
+      num += wi * n.z * (n.normIv - 1.0);
+      den += wi * n.z * n.z;
+    }
+    if (!(den > 1e-9)) return null;
+    const val = num / den;
+    return Number.isFinite(val) ? Math.max(-2.0, Math.min(2.0, val)) : null;
   }
-  if (!(den > 1e-9)) return null;
-  const val = num / den;
-  return Number.isFinite(val) ? Math.max(-2.0, Math.min(2.0, val)) : null;
+
+  const slopes = sample.map((n) => (n.normIv - 1.0) / n.z);
+  let slope = computeMedian(slopes) ?? 0;
+  const deltaH = 0.025;
+  let irlsW = baseW.map((bw, i) => {
+    const n = sample[i]!;
+    const resid = Math.abs(n.normIv - 1.0 - slope * n.z);
+    return resid <= deltaH ? bw : bw * (deltaH / resid);
+  });
+
+  for (let iter = 0; iter < 8; iter++) {
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < sample.length; i++) {
+      const n = sample[i]!;
+      const wi = irlsW[i]!;
+      num += wi * n.z * (n.normIv - 1.0);
+      den += wi * n.z * n.z;
+    }
+    if (!(den > 1e-9)) return null;
+    slope = num / den;
+    for (let i = 0; i < sample.length; i++) {
+      const n = sample[i]!;
+      const resid = Math.abs(n.normIv - 1.0 - slope * n.z);
+      irlsW[i] = resid <= deltaH ? baseW[i]! : baseW[i]! * (deltaH / resid);
+    }
+  }
+  return Number.isFinite(slope) ? Math.max(-2.0, Math.min(2.0, slope)) : null;
 }
 
 /**
- * Huber-IRLS anchored quadratic fit `y = b1 * z + b2 * z^2` where `y = norm_iv - 1.0`.
- * Orthogonalizes curvature (`b2`) from linear slope (`b1` = Tilt) and resists isolated strike spikes.
+ * Redescending Tukey-biweight IRLS (for Dealer quotes) or capped-weight Huber (for sparse Paper flow)
+ * anchored quadratic fit `y = b1 * z + b2 * z^2` where `y = norm_iv - 1.0`.
  */
 function fitHuberAnchoredQuadratic(
   pts: ReadonlyArray<{ z: number; y: number; w: number }>,
-  ridge = 0,
+  ridge = 0.008,
   deltaH = 0.015,
+  robustTukey = true,
 ): { b1: number; b2: number } | null {
   if (pts.length < 3) return null;
+  const rawW = pts.map((p) => Math.max(1e-4, p.w));
+  const medW = computeMedian(rawW) ?? 1;
+  const cappedW = rawW.map((w) => Math.min(w, medW * 2.5));
   let wSum = 0;
-  for (const p of pts) wSum += Math.max(1e-4, p.w);
+  for (const w of cappedW) wSum += w;
   const scaleW = wSum > 0 ? pts.length / wSum : 1;
-  const baseW = pts.map((p) => Math.max(1e-4, p.w) * scaleW);
-  let w = [...baseW];
-  let b1 = 0;
+  const baseW = cappedW.map((w) => w * scaleW);
+
+  const slopes = pts.filter((p) => Math.abs(p.z) >= 0.1).map((p) => p.y / p.z);
+  let b1 = computeMedian(slopes) ?? 0;
   let b2 = 0;
 
-  for (let iter = 0; iter < 15; iter++) {
+  const buildWeights = (resids: number[], cut: number): number[] => {
+    if (robustTukey) {
+      const tukey = resids.map((r, i) => {
+        const u = r / cut;
+        return u < 1 ? baseW[i]! * (1 - u * u) ** 2 : 0;
+      });
+      if (tukey.filter((wi) => wi > 1e-6).length >= 3) return tukey;
+    }
+    return resids.map((r, i) => (r <= deltaH ? baseW[i]! : baseW[i]! * (deltaH / r)));
+  };
+
+  const initResids = pts.map((p) => Math.abs(p.y - b1 * p.z));
+  const initMad = computeMedian(initResids) ?? 0.01;
+  let cCut = Math.max(0.045, 4.685 * Math.max(1.4826 * initMad, 0.012));
+  let w = robustTukey ? buildWeights(initResids, cCut) : [...baseW];
+
+  for (let iter = 0; iter < (robustTukey ? 15 : 8); iter++) {
     let a11 = 1e-9;
     let a12 = 0;
     let a22 = 1e-9 + ridge;
@@ -1027,6 +1130,7 @@ function fitHuberAnchoredQuadratic(
     for (let i = 0; i < pts.length; i++) {
       const { z, y } = pts[i]!;
       const wi = w[i]!;
+      if (!(wi > 0)) continue;
       const z2 = z * z;
       a11 += wi * z2;
       a12 += wi * z2 * z;
@@ -1038,20 +1142,22 @@ function fitHuberAnchoredQuadratic(
     if (Math.abs(det) < 1e-12) return null;
     b1 = (a22 * r1 - a12 * r2) / det;
     b2 = (a11 * r2 - a12 * r1) / det;
-    for (let i = 0; i < pts.length; i++) {
-      const resid = Math.abs(pts[i]!.y - (b1 * pts[i]!.z + b2 * pts[i]!.z * pts[i]!.z));
-      w[i] = resid <= deltaH ? baseW[i]! : baseW[i]! * (deltaH / resid);
-    }
+
+    const resids = pts.map((p) => Math.abs(p.y - (b1 * p.z + b2 * p.z * p.z)));
+    const mad = computeMedian(resids) ?? 0.01;
+    cCut = Math.max(0.045, 4.685 * Math.max(1.4826 * mad, 0.012));
+    w = buildWeights(resids, cCut);
   }
   return Number.isFinite(b1) && Number.isFinite(b2) ? { b1, b2 } : null;
 }
 
 /**
- * Spec 2.6 Flex (1.0 neutral baseline, orthogonal to Tilt, Huber-protected against single spikes).
+ * Spec 2.6 Flex (1.0 neutral baseline, orthogonal to Tilt, Tukey-protected against single spikes).
  * Freezes to null when either wing collapses below 3 strikes near 0DTE close.
  */
 export function computeFlexFromSmile(
   nodes: ReadonlyArray<{ z: number; normIv: number; w: number }>,
+  robust = true,
 ): { callFlex: number | null; putFlex: number | null; fullFlex: number | null } {
   const callPts: Array<{ z: number; y: number; w: number }> = [];
   const putPts: Array<{ z: number; y: number; w: number }> = [];
@@ -1067,9 +1173,10 @@ export function computeFlexFromSmile(
   if (minWing < 3) {
     return { callFlex: null, putFlex: null, fullFlex: null };
   }
-  const ridge = minWing <= 4 ? 0.05 : 0;
-  const cFit = fitHuberAnchoredQuadratic(callPts, ridge);
-  const pFit = fitHuberAnchoredQuadratic(putPts, ridge);
+  const ridge = minWing <= 4 ? 0.05 : 0.008;
+  const deltaH = robust ? 0.015 : 0.05;
+  const cFit = fitHuberAnchoredQuadratic(callPts, ridge, deltaH, robust);
+  const pFit = fitHuberAnchoredQuadratic(putPts, ridge, deltaH, robust);
   const clampFlex = (b2: number) => Math.max(0.5, Math.min(6.0, 1.0 + b2));
   const callFlex = cFit ? clampFlex(cFit.b2) : null;
   const putFlex = pFit ? clampFlex(pFit.b2) : null;
@@ -1080,10 +1187,11 @@ export function computeFlexFromSmile(
 
 /**
  * Spec 2.7 Shear (fractional L_inf dislocation from Huber-SVI, or O(N) Local Kink fallback).
+ * Evaluated on the core tradeable smile (`|z| <= 1.85` when available) to avoid deep-wing strike-range boundary jumps.
  * Freezes to null when either wing collapses below 3 strikes near 0DTE close.
  */
 export function computeShearFromSmile(
-  sortedOtm: ReadonlyArray<{ k: number; iv: number }>,
+  sortedOtm: ReadonlyArray<{ k: number; z?: number; iv: number }>,
   sigmaAtm: number,
   svi: HuberSviFit | null,
   minWingCount: number,
@@ -1091,6 +1199,11 @@ export function computeShearFromSmile(
   if (minWingCount < 3 || sortedOtm.length < 4 || !(sigmaAtm > 0)) {
     return { upside: null, downside: null, full: null };
   }
+  const hasZ = sortedOtm.some((p) => typeof p.z === 'number' && Number.isFinite(p.z));
+  const core = hasZ
+    ? sortedOtm.filter((p) => typeof p.z === 'number' && Math.abs(p.z) <= 1.85)
+    : sortedOtm;
+  const evalPts = core.length >= 4 ? core : sortedOtm;
 
   let upMax = 0;
   let dnMax = 0;
@@ -1100,7 +1213,7 @@ export function computeShearFromSmile(
   let hasAny = false;
 
   if (svi) {
-    for (const p of sortedOtm) {
+    for (const p of evalPts) {
       const modelIv = svi.evalIv(p.k);
       const r = Math.abs(p.iv - modelIv) / sigmaAtm;
       if (!Number.isFinite(r)) continue;
@@ -1116,7 +1229,7 @@ export function computeShearFromSmile(
     }
   } else {
     // O(N) Local Kink fallback when 3 <= minWing <= 4
-    const sorted = [...sortedOtm].sort((a, b) => a.k - b.k);
+    const sorted = [...evalPts].sort((a, b) => a.k - b.k);
     for (let i = 1; i < sorted.length - 1; i++) {
       const prev = sorted[i - 1]!;
       const cur = sorted[i]!;
@@ -1159,12 +1272,21 @@ function computeLiquidityBuckets(contracts: EnrichedOptionContract[]): {
     itmPuts: [] as number[],
   };
   for (const c of contracts) {
-    // Spec 2.8 guardrails: bid >= 0.10, valid positive ask > bid, |delta| >= 0.05, avgSize > 0, eps = 0.5
+    // Guardrails: bid >= 0.10, ask > bid, valid dealerIv & delta, bounded OTM/ITM delta, bounded spread, avgSize > 0
     if (!(c.bidPrice >= 0.1) || !(c.askPrice > c.bidPrice)) continue;
-    if (c.delta !== null && Math.abs(c.delta) < 0.05) continue;
+    if (c.dealerIv === null || !Number.isFinite(c.dealerIv) || c.delta === null || !Number.isFinite(c.delta)) {
+      continue;
+    }
+    const absDelta = Math.abs(c.delta);
+    if (c.isOtm) {
+      if (absDelta < 0.05 || absDelta > 0.55) continue;
+    } else {
+      if (absDelta < 0.45 || absDelta > 0.92) continue;
+    }
     const mid = 0.5 * (c.bidPrice + c.askPrice);
     if (mid <= 0) continue;
     const relSpreadPct = ((c.askPrice - c.bidPrice) / mid) * 100;
+    if (!(relSpreadPct <= 100)) continue;
     const avgSize = 0.5 * (Math.max(0, c.bidVol) + Math.max(0, c.askVol));
     if (!(avgSize > 0)) continue;
     const score = relSpreadPct / (Math.sqrt(avgSize) + 0.5);
@@ -1175,14 +1297,45 @@ function computeLiquidityBuckets(contracts: EnrichedOptionContract[]): {
       (c.isOtm ? buckets.otmPuts : buckets.itmPuts).push(score);
     }
   }
-  const mean = (arr: number[]): number | null =>
-    arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
   return {
-    otmCalls: mean(buckets.otmCalls),
-    otmPuts: mean(buckets.otmPuts),
-    itmCalls: mean(buckets.itmCalls),
-    itmPuts: mean(buckets.itmPuts),
+    otmCalls: computeMedian(buckets.otmCalls),
+    otmPuts: computeMedian(buckets.otmPuts),
+    itmCalls: computeMedian(buckets.itmCalls),
+    itmPuts: computeMedian(buckets.itmPuts),
   };
+}
+
+/**
+ * Strictly causal trailing median stabilizer for Liquidity buckets (`j <= i`, `<= windowMs`, up to `maxSamples`).
+ * Eliminates 1-2 frame MOC/closing quote blinks without look-ahead bias or altering 60s-sampled sessions.
+ */
+export function stabilizeCausalLiquidity(
+  pts: readonly SkewbotSeriesPoint[],
+  windowMs = 30_000,
+  maxSamples = 5,
+): Array<SkewbotSeriesPoint['liquidity']> {
+  const keys = ['otmCalls', 'otmPuts', 'itmCalls', 'itmPuts'] as const;
+  return pts.map((pt, i) => {
+    const out: SkewbotSeriesPoint['liquidity'] = {
+      otmCalls: null,
+      otmPuts: null,
+      itmCalls: null,
+      itmPuts: null,
+    };
+    for (const k of keys) {
+      const cur = pt.liquidity[k];
+      if (cur === null || !Number.isFinite(cur)) continue;
+      const win: number[] = [cur];
+      for (let j = i - 1; j >= 0 && win.length < maxSamples; j--) {
+        const prev = pts[j]!;
+        if (pt.timeMs - prev.timeMs > windowMs) break;
+        const pv = prev.liquidity[k];
+        if (pv !== null && Number.isFinite(pv)) win.push(pv);
+      }
+      out[k] = computeMedian(win);
+    }
+    return out;
+  });
 }
 
 function computeFrontGex(contracts: EnrichedOptionContract[], spot: number): number {
@@ -1203,19 +1356,67 @@ function computeMedian(values: readonly number[]): number | null {
   return sorted.length % 2 === 1 ? sorted[mid]! : 0.5 * (sorted[mid - 1]! + sorted[mid]!);
 }
 
+function buildCausalHistoryValues(
+  pts: readonly SkewbotSeriesPoint[],
+  upToIdx: number,
+  getValue: (p: SkewbotSeriesPoint) => number | null | undefined,
+  windowMs = 30 * 60_000,
+  minSpacingMs = 25_000,
+  maxPoints = 30,
+): number[] {
+  if (upToIdx < 0 || pts.length === 0) return [];
+  const end = Math.min(pts.length - 1, upToIdx);
+  const anchorMs = pts[end]!.timeMs;
+
+  const pickedRev: number[] = [];
+  let lastPickedMs = Infinity;
+  for (let i = end; i >= 0 && pickedRev.length < maxPoints; i--) {
+    const p = pts[i]!;
+    if (anchorMs - p.timeMs > windowMs) break;
+    const v = getValue(p);
+    if (v === null || v === undefined || !Number.isFinite(v)) continue;
+    // Always preserve immediate latest value as `prev`, then downsample dense 5s points to >=25s
+    if (pickedRev.length === 0 || lastPickedMs - p.timeMs >= minSpacingMs) {
+      pickedRev.push(v);
+      lastPickedMs = p.timeMs;
+    }
+  }
+  if (pickedRev.length < 12) {
+    const rawRev: number[] = [];
+    for (let i = end; i >= 0 && rawRev.length < maxPoints; i--) {
+      const p = pts[i]!;
+      if (anchorMs - p.timeMs > windowMs && rawRev.length >= 12) break;
+      const v = getValue(p);
+      if (v !== null && v !== undefined && Number.isFinite(v)) rawRev.push(v);
+    }
+    if (rawRev.length > pickedRev.length) return rawRev.reverse();
+  }
+  return pickedRev.reverse();
+}
+
+function findImpulseBaselinePoint(
+  history: readonly SkewbotSeriesPoint[],
+  nowMs: number,
+): SkewbotSeriesPoint | undefined {
+  if (history.length === 0) return undefined;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const p = history[i]!;
+    if (nowMs - p.timeMs >= 30_000) {
+      return nowMs - p.timeMs <= 180_000 ? p : history[history.length - 1];
+    }
+  }
+  return history[history.length - 1];
+}
+
 /**
- * Causal dynamic Flex alarm line (~1.0 + max(0.06, 2.5 * median(flex - 1.0)) over previous <= 30 points).
+ * Causal dynamic Flex alarm line (~1.0 + max(0.06, 2.5 * median(flex - 1.0))) over a 15-30m causal baseline.
  */
 export function computeCausalFlexAlarmThreshold(
   pts: readonly SkewbotSeriesPoint[],
   upToIdx?: number,
 ): number {
   const end = upToIdx !== undefined ? Math.min(pts.length - 1, upToIdx) : pts.length - 1;
-  const vals: number[] = [];
-  for (let i = Math.max(0, end - 30); i <= end; i++) {
-    const v = pts[i]?.flex.fullDealer;
-    if (v !== null && v !== undefined && Number.isFinite(v)) vals.push(v);
-  }
+  const vals = buildCausalHistoryValues(pts, end, (p) => p.flex.fullDealer);
   const med = computeMedian(vals);
   if (med === null) return 1.06;
   const medExcess = Math.max(0, med - 1.0);
@@ -1255,16 +1456,16 @@ function isCausalPeakPoint(
 
 export function detectCausalPeakSeries(pts: SkewbotSeriesPoint[], kind: 'flex' | 'shear'): boolean[] {
   const out: boolean[] = new Array(pts.length).fill(false);
-  const hist: number[] = [];
+  const getVal = (p: SkewbotSeriesPoint) => (kind === 'flex' ? p.flex.fullDealer : p.shear.fullDealer);
   let lastPeakMs = -Infinity;
   for (let i = 0; i < pts.length; i++) {
     const p = pts[i]!;
-    const v = kind === 'flex' ? p.flex.fullDealer : p.shear.fullDealer;
+    const v = getVal(p);
+    const hist = buildCausalHistoryValues(pts, i - 1, getVal);
     if (isCausalPeakPoint(hist, v, kind, lastPeakMs, p.timeMs)) {
       out[i] = true;
       lastPeakMs = p.timeMs;
     }
-    if (v !== null && Number.isFinite(v)) hist.push(v);
   }
   return out;
 }
@@ -1347,7 +1548,7 @@ export function computeSkewbotFrame(
     const enriched = res.contracts;
     curvesByExpiry[exp] = enriched;
     const atm = computeAtmStraddleIv(enriched, res.impliedForward);
-    const dteDays = enriched[0]?.dteDays ?? 0;
+    const dteDays = expiryToDteDays(exp, snapshot.timestampMs, enriched[0]?.dteDays ?? 0);
     let expSvi: HuberSviFit | null = null;
     const expSmile = atm !== null ? buildCleanOtmSmile(enriched, res.impliedForward, atm, res.tFront, (c) => c.dealerIv) : { nodes: [], callCount: 0, putCount: 0 };
     if (atm !== null && expSmile.nodes.length >= 10 && Math.min(expSmile.callCount, expSmile.putCount) >= 5) {
@@ -1422,13 +1623,13 @@ export function computeSkewbotFrame(
       paperSmile.nodes.length >= 10 && minWingP >= 5
         ? fitHuberSvi(paperSmile.nodes, frontTYears, atmStraddleIv)
         : null;
-    callP = computeTiltFromSmile(paperSmile.nodes, 'CALL');
-    putP = computeTiltFromSmile(paperSmile.nodes, 'PUT');
-    flexPaper = computeFlexFromSmile(paperSmile.nodes);
+    callP = computeTiltFromSmile(paperSmile.nodes, 'CALL', false);
+    putP = computeTiltFromSmile(paperSmile.nodes, 'PUT', false);
+    flexPaper = computeFlexFromSmile(paperSmile.nodes, false);
     shearPaper = computeShearFromSmile(paperSmile.nodes, atmStraddleIv, paperSvi, minWingP);
   }
 
-  const prevPoint = session.series[session.series.length - 1];
+  const prevPoint = findImpulseBaselinePoint(session.series, snapshot.timestampMs);
   const prevCallFlex = prevPoint?.flex.callDealer ?? flexDealer.callFlex ?? 1.0;
   const prevPutFlex = prevPoint?.flex.putDealer ?? flexDealer.putFlex ?? 1.0;
   const impulseCall =
@@ -1508,14 +1709,14 @@ export function computeSkewbotFrame(
         }
       : {}),
     flexPeak: isCausalPeakPoint(
-      session.series.map((s) => s.flex.fullDealer).filter((v): v is number => v !== null),
+      buildCausalHistoryValues(session.series, session.series.length - 1, (s) => s.flex.fullDealer),
       flexDealer.fullFlex,
       'flex',
       lastFlexPeakMs,
       snapshot.timestampMs,
     ),
     shearPeak: isCausalPeakPoint(
-      session.series.map((s) => s.shear.fullDealer).filter((v): v is number => v !== null),
+      buildCausalHistoryValues(session.series, session.series.length - 1, (s) => s.shear.fullDealer),
       shearDealer.full,
       'shear',
       lastShearPeakMs,
@@ -1524,7 +1725,13 @@ export function computeSkewbotFrame(
     ...(needSnap
       ? {
           curveSnapshot: frontContracts
-            .filter((c) => c.dealerIv !== null || c.paperIv !== null)
+            .filter(
+              (c) =>
+                (c.isOtm && (c.dealerIv !== null || c.paperIv !== null)) ||
+                (!c.isOtm &&
+                  ((c.dealerIv !== null && c.dealerIv <= 1.5) ||
+                    (c.paperIv !== null && c.paperIv <= 1.5))),
+            )
             .map((c) => ({
               k: c.strike,
               r: c.right === 'CALL' ? 'C' : 'P',
@@ -1630,7 +1837,7 @@ export function recomputeSkewbotPointFromFdv(
   const flexD = computeFlexFromSmile(nodes);
   const shearD = computeShearFromSmile(nodes, atm, null, minWing);
 
-  const prev = history[history.length - 1];
+  const prev = findImpulseBaselinePoint(history, pt.timeMs);
   const prevC = prev?.flex.callDealer ?? flexD.callFlex ?? 1.0;
   const prevP = prev?.flex.putDealer ?? flexD.putFlex ?? 1.0;
   const impulseCall =
@@ -1674,19 +1881,203 @@ export function recomputeSkewbotPointFromFdv(
       total: Math.round((impulseCall + impulsePut) * 1000) / 1000,
     },
     flexPeak: isCausalPeakPoint(
-      history.map((s) => s.flex.fullDealer).filter((v): v is number => v !== null),
+      buildCausalHistoryValues(history, history.length - 1, (s) => s.flex.fullDealer),
       flexD.fullFlex,
       'flex',
       lastFlexPeakMs,
       pt.timeMs,
     ),
     shearPeak: isCausalPeakPoint(
-      history.map((s) => s.shear.fullDealer).filter((v): v is number => v !== null),
+      buildCausalHistoryValues(history, history.length - 1, (s) => s.shear.fullDealer),
       shearD.full,
       'shear',
       lastShearPeakMs,
       pt.timeMs,
     ),
+  };
+}
+
+/**
+ * Recomputes ATM IV, FDV, Tilt, Flex, Shear, Impulse, and Causal Peaks deterministically
+ * from a point's stored `curveSnapshot` using the current robust math pipeline.
+ */
+export function recomputeSkewbotPointFromCurveSnapshot(
+  pt: SkewbotSeriesPoint,
+  frontExpiry: string,
+  history: readonly SkewbotSeriesPoint[],
+  lastFlexPeakMs: number,
+  lastShearPeakMs: number,
+): SkewbotSeriesPoint {
+  if (!pt.curveSnapshot || pt.curveSnapshot.length === 0) return pt;
+  const fwd = pt.impliedForward && pt.impliedForward > 0 ? pt.impliedForward : pt.spot;
+  const tYears = expiryToYears(frontExpiry, pt.timeMs, 0);
+  const effSpot = fwd * Math.exp(-RISK_FREE_RATE * tYears);
+
+  const contracts: EnrichedOptionContract[] = pt.curveSnapshot.map((n) => {
+    const right: 'CALL' | 'PUT' = n.r === 'C' ? 'CALL' : 'PUT';
+    const isOtm = right === 'CALL' ? n.k >= fwd : n.k <= fwd;
+    let bidPrice = 0;
+    let askPrice = 0;
+    let lastPrice = 0;
+    if (n.d !== null && n.d > 0) {
+      lastPrice = bsPrice(effSpot, n.k, tYears, n.d, right);
+      if (n.b !== null && n.a !== null && n.a > n.b && n.b > 0) {
+        bidPrice = Math.max(0.01, bsPrice(effSpot, n.k, tYears, n.b, right));
+        askPrice = Math.max(bidPrice + 0.01, bsPrice(effSpot, n.k, tYears, n.a, right));
+      } else {
+        const mid = Math.max(0.05, lastPrice);
+        bidPrice = mid * 0.975;
+        askPrice = mid * 1.025;
+      }
+    }
+    const delta = n.d !== null && n.d > 0 ? bsDelta(effSpot, n.k, tYears, n.d, right) : null;
+    const gamma = n.d !== null && n.d > 0 ? bsGamma(effSpot, n.k, tYears, n.d) : null;
+    const vega = n.d !== null && n.d > 0 ? bsVega(effSpot, n.k, tYears, n.d) : null;
+    return {
+      code: `${frontExpiry}-${n.k}-${n.r}`,
+      expiry: frontExpiry,
+      strike: n.k,
+      right,
+      dteDays: 0,
+      tYears,
+      lastPrice,
+      bidPrice,
+      askPrice,
+      bidVol: 0,
+      askVol: 0,
+      volume: 0,
+      openInterest: 0,
+      futuIv: n.d,
+      futuDelta: delta,
+      futuGamma: gamma,
+      futuVega: vega,
+      futuTheta: null,
+      updateTimeMs: pt.timeMs,
+      dealerIv: n.d,
+      bidIv: n.b,
+      askIv: n.a,
+      paperIv: n.p,
+      delta,
+      gamma,
+      vega,
+      isOtm,
+    };
+  });
+
+  const atmStraddleIv = computeAtmStraddleIv(contracts, fwd);
+  if (atmStraddleIv === null || !(atmStraddleIv > 0)) return pt;
+
+  const dealerSmile = buildCleanOtmSmile(contracts, fwd, atmStraddleIv, tYears, (c) => c.dealerIv);
+  const minWingD = Math.min(dealerSmile.callCount, dealerSmile.putCount);
+  const sviD =
+    dealerSmile.nodes.length >= 10 && minWingD >= 5
+      ? fitHuberSvi(dealerSmile.nodes, tYears, atmStraddleIv)
+      : null;
+
+  const fdvRaw = computeFixedDeltaNodes(contracts, atmStraddleIv, sviD, effSpot, fwd, tYears);
+  const windowPts = history.filter((p) => pt.timeMs - p.timeMs <= 30_000);
+  const fdvSmoothed = emptyFdvMap();
+  for (const k of FDV_KEYS) {
+    const vals = windowPts.map((p) => p.fdvRaw[k] ?? null).filter((v): v is number => v !== null);
+    if (fdvRaw[k] !== null) vals.push(fdvRaw[k]!);
+    fdvSmoothed[k] = vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  }
+
+  const callDealer = computeTiltFromSmile(dealerSmile.nodes, 'CALL');
+  const putDealer = computeTiltFromSmile(dealerSmile.nodes, 'PUT');
+  const flexD = computeFlexFromSmile(dealerSmile.nodes);
+  const shearD = computeShearFromSmile(dealerSmile.nodes, atmStraddleIv, sviD, minWingD);
+
+  let callPaper: number | null = pt.tilt.callPaper;
+  let putPaper: number | null = pt.tilt.putPaper;
+  let flexP: { callFlex: number | null; putFlex: number | null; fullFlex: number | null } = {
+    callFlex: pt.flex.callPaper,
+    putFlex: pt.flex.putPaper,
+    fullFlex: pt.flex.fullPaper,
+  };
+  let shearP: { upside: number | null; downside: number | null; full: number | null } = {
+    upside: pt.shear.upsidePaper,
+    downside: pt.shear.downsidePaper,
+    full: pt.shear.fullPaper,
+  };
+  if (contracts.some((c) => c.paperIv !== null && c.paperIv > 0)) {
+    const paperSmile = buildCleanOtmSmile(contracts, fwd, atmStraddleIv, tYears, (c) => c.paperIv);
+    const minWingP = Math.min(paperSmile.callCount, paperSmile.putCount);
+    const sviP =
+      paperSmile.nodes.length >= 10 && minWingP >= 5
+        ? fitHuberSvi(paperSmile.nodes, tYears, atmStraddleIv)
+        : null;
+    callPaper = computeTiltFromSmile(paperSmile.nodes, 'CALL', false);
+    putPaper = computeTiltFromSmile(paperSmile.nodes, 'PUT', false);
+    flexP = computeFlexFromSmile(paperSmile.nodes, false);
+    shearP = computeShearFromSmile(paperSmile.nodes, atmStraddleIv, sviP, minWingP);
+  }
+
+  const prev = findImpulseBaselinePoint(history, pt.timeMs);
+  const prevC = prev?.flex.callDealer ?? flexD.callFlex ?? 1.0;
+  const prevP = prev?.flex.putDealer ?? flexD.putFlex ?? 1.0;
+  const impulseCall =
+    flexD.callFlex !== null
+      ? 10 * Math.max(0, flexD.callFlex - prevC) + 3.5 * Math.max(0, flexD.callFlex - 1.0)
+      : 0;
+  const impulsePut =
+    flexD.putFlex !== null
+      ? 10 * Math.max(0, flexD.putFlex - prevP) + 3.5 * Math.max(0, flexD.putFlex - 1.0)
+      : 0;
+
+  return {
+    ...pt,
+    atmStraddleIv,
+    fdvRaw,
+    fdvSmoothed,
+    tilt: {
+      callDealer,
+      putDealer,
+      callPaper,
+      putPaper,
+      callRichness: callPaper !== null && callDealer !== null ? callPaper - callDealer : null,
+      putRichness: putDealer !== null && putPaper !== null ? putDealer - putPaper : null,
+    },
+    flex: {
+      callDealer: flexD.callFlex,
+      putDealer: flexD.putFlex,
+      fullDealer: flexD.fullFlex,
+      callPaper: flexP.callFlex,
+      putPaper: flexP.putFlex,
+      fullPaper: flexP.fullFlex,
+    },
+    shear: {
+      upsideDealer: shearD.upside,
+      downsideDealer: shearD.downside,
+      fullDealer: shearD.full,
+      upsidePaper: shearP.upside,
+      downsidePaper: shearP.downside,
+      fullPaper: shearP.full,
+    },
+    repricingImpulse: {
+      call: Math.round(impulseCall * 1000) / 1000,
+      put: Math.round(impulsePut * 1000) / 1000,
+      total: Math.round((impulseCall + impulsePut) * 1000) / 1000,
+    },
+    flexPeak: isCausalPeakPoint(
+      buildCausalHistoryValues(history, history.length - 1, (s) => s.flex.fullDealer),
+      flexD.fullFlex,
+      'flex',
+      lastFlexPeakMs,
+      pt.timeMs,
+    ),
+    shearPeak: isCausalPeakPoint(
+      buildCausalHistoryValues(history, history.length - 1, (s) => s.shear.fullDealer),
+      shearD.full,
+      'shear',
+      lastShearPeakMs,
+      pt.timeMs,
+    ),
+    ...(pt.termSnapshot?.length === 1
+      ? {
+          termSnapshot: [{ ...pt.termSnapshot[0]!, deltas: fdvRaw }],
+        }
+      : {}),
   };
 }
 
@@ -1770,16 +2161,37 @@ export function reconstructReplayFrame(
       return [mkBase(k, n.right, true, iv, null, null, null, n.delta)];
     });
   }
-  const termNodes: TermExpiryNode[] = termSnapPt?.termSnapshot
-    ? termSnapPt.termSnapshot
-    : liveFrame?.termNodes.length
-      ? liveFrame.termNodes.map((n, idx) => (n.expiry === exp || idx === 0 ? { ...n, deltas: pt.fdvRaw } : n))
-      : [{ expiry: exp, dteDays: 0, deltas: pt.fdvRaw }];
-  const termMode = termSnapPt?.termSnapshot
-    ? '历史快照'
-    : liveFrame?.termNodes.length
-      ? '0DTE联动(旧数据无历史多期限)'
-      : '仅0DTE历史';
+  const canMergeLiveBackTerms =
+    Boolean(liveFrame && liveFrame.frontExpiry === exp && liveFrame.termNodes.some((n) => n.expiry > exp));
+  let termNodes: TermExpiryNode[];
+  let termMode: string;
+  if (termSnapPt?.termSnapshot && termSnapPt.termSnapshot.length > 1) {
+    termNodes = termSnapPt.termSnapshot;
+    termMode = '历史多期限';
+  } else if (termSnapPt?.termSnapshot && termSnapPt.termSnapshot.length === 1) {
+    if (canMergeLiveBackTerms && liveFrame) {
+      termNodes = [termSnapPt.termSnapshot[0]!, ...liveFrame.termNodes.filter((n) => n.expiry > exp)];
+      termMode = '0DTE历史+实时远期';
+    } else {
+      termNodes = termSnapPt.termSnapshot;
+      termMode = '仅0DTE历史';
+    }
+  } else if (canMergeLiveBackTerms && liveFrame) {
+    termNodes = [
+      { expiry: exp, dteDays: 0, deltas: pt.fdvRaw },
+      ...liveFrame.termNodes.filter((n) => n.expiry > exp),
+    ];
+    termMode = '0DTE历史+实时远期';
+  } else {
+    termNodes = [{ expiry: exp, dteDays: 0, deltas: pt.fdvRaw }];
+    termMode = '仅0DTE历史';
+  }
+  termNodes = termNodes
+    .map((n) => ({
+      ...n,
+      dteDays: expiryToDteDays(n.expiry, pt.timeMs, n.dteDays),
+    }))
+    .sort((a, b) => a.expiry.localeCompare(b.expiry));
   const ivs = pts.slice(0, activeIdx + 1).map((x) => x.atmStraddleIv).filter((v): v is number => v !== null);
   return {
     curveMode,
@@ -1799,6 +2211,8 @@ export function reconstructReplayFrame(
       curvesByExpiry: { [exp]: frontContracts },
       termNodes,
       latestPoint: pt,
+      curveSpot: curveSnapPt ? curveSnapPt.spot : pt.spot,
+      curveTimestampMs: curveSnapPt ? curveSnapPt.timeMs : pt.timeMs,
     },
   };
 }

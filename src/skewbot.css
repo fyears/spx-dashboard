@@ -68,6 +68,9 @@ html, body {
 }
 .sb-pill-cyan { background: rgba(34, 211, 238, 0.12); color: var(--sb-cyan); border-color: rgba(34, 211, 238, 0.35); }
 .sb-pill-db { background: rgba(34, 197, 94, 0.12); color: #86efac; border-color: rgba(34, 197, 94, 0.3); }
+.sb-pill-date { background: rgba(245, 158, 11, 0.14); color: #fde68a; border-color: rgba(245, 158, 11, 0.4); font-weight: 600; }
+.sb-date-nav { display: inline-flex; align-items: center; gap: 3px; }
+.sb-date-nav .sb-btn { padding: 2px 5px; }
 .sb-kpi-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-left: 4px; }
 .sb-kpi { color: var(--sb-muted); font-size: 11px; }
 .sb-kpi strong { color: #f8fafc; font-weight: 600; margin-left: 3px; }
@@ -91,6 +94,10 @@ html, body {
   font-size: 10px;
   padding: 2px 6px;
   cursor: pointer;
+}
+.sb-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 .sb-btn-primary, .sb-btn-cyan {
   background: rgba(34, 211, 238, 0.14);
@@ -155,6 +162,42 @@ html, body {
 .sb-card-title strong { font-size: 11px; color: #f8fafc; white-space: nowrap; }
 .sb-card-title span { font-size: 10px; color: var(--sb-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sb-card-ctrls { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
+.sb-series-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-bottom: 1px solid rgba(24, 34, 53, 0.75);
+  background: #080d18;
+}
+.sb-series-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(51, 65, 85, 0.75);
+  background: rgba(15, 23, 42, 0.85);
+  color: #e2e8f0;
+  font-size: 10px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: opacity 0.12s ease, border-color 0.12s ease;
+}
+.sb-series-pill:hover { border-color: var(--sb-cyan); }
+.sb-series-pill.off {
+  opacity: 0.36;
+  text-decoration: line-through;
+  background: rgba(9, 13, 22, 0.55);
+  border-color: rgba(30, 41, 59, 0.55);
+}
+.sb-series-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
 .sb-canvas-wrap { position: relative; flex: 1; min-height: 220px; background: #060911; }
 .sb-canvas-wrap canvas { width: 100%; height: 100%; display: block; cursor: crosshair; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
 .sb-sidebar { display: flex; flex-direction: column; gap: 8px; }

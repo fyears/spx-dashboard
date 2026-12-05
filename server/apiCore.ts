@@ -30,6 +30,7 @@ import {
   normalizeStockTicker,
 } from '../shared/types.ts';
 import { addUsTradingDays, isUsTradingDayStr } from '../shared/usHolidays.ts';
+import { expiryToYears } from '../shared/skewbotMath.ts';
 import {
   encryptSecret,
   hashPassword,
@@ -116,14 +117,57 @@ async function getCachedSpxChainForExpiry(
   return items;
 }
 
-function selectContractsAroundSpot(
+function pickEvenly<T>(arr: readonly T[], count: number): T[] {
+  if (count <= 0 || arr.length === 0) return [];
+  if (count >= arr.length) return [...arr];
+  const out: T[] = [];
+  for (let i = 0; i < count; i++) {
+    const idx = Math.floor(((i + 0.5) * arr.length) / count);
+    out.push(arr[idx]!);
+  }
+  return out;
+}
+
+/**
+ * Volatility-scaled strike selection per expiry so front (0DTE) and back (1D–30DTE) maturities
+ * all cover `±2.3σ` wings (`P10..ATM..C10`) plus the 7 tightest ATM strikes for parity forward.
+ */
+function selectContractsForExpiry(
   items: SpxChainItem[],
   spot: number,
-  maxStrikes: number,
+  expiry: string,
+  nowMs: number,
+  isFront: boolean,
 ): SpxChainItem[] {
-  const strikes = Array.from(new Set(items.map((x) => x.strikePrice)));
-  strikes.sort((a, b) => Math.abs(a - spot) - Math.abs(b - spot));
-  const allowed = new Set(strikes.slice(0, maxStrikes));
+  const targetStrikes = isFront ? 65 : 35;
+  const uniqueStrikes = Array.from(new Set(items.map((x) => x.strikePrice))).sort((a, b) => a - b);
+  if (uniqueStrikes.length <= targetStrikes) return items;
+
+  const allowed = new Set<number>();
+  const byDist = [...uniqueStrikes].sort((a, b) => Math.abs(a - spot) - Math.abs(b - spot));
+  for (const k of byDist.slice(0, 7)) allowed.add(k);
+
+  const tYears = expiryToYears(expiry, nowMs, isFront ? 0 : 1);
+  const sigmaMove = Math.max(25, spot * 0.22 * Math.sqrt(tYears));
+  const loBound = spot - 2.3 * sigmaMove;
+  const hiBound = spot + 2.3 * sigmaMove;
+
+  const inBand = uniqueStrikes.filter((k) => k >= loBound && k <= hiBound && !allowed.has(k));
+  const pool = inBand.length >= 10 ? inBand : byDist.slice(7, Math.min(byDist.length, targetStrikes * 2));
+  const below = pool.filter((k) => k < spot).sort((a, b) => a - b);
+  const above = pool.filter((k) => k >= spot).sort((a, b) => a - b);
+
+  const rem = Math.max(0, targetStrikes - allowed.size);
+  let belowQuota = Math.min(below.length, Math.ceil(rem / 2));
+  let aboveQuota = Math.min(above.length, rem - belowQuota);
+  if (belowQuota + aboveQuota < rem) {
+    const extra = rem - (belowQuota + aboveQuota);
+    if (below.length > belowQuota) belowQuota = Math.min(below.length, belowQuota + extra);
+    else if (above.length > aboveQuota) aboveQuota = Math.min(above.length, aboveQuota + extra);
+  }
+
+  for (const k of pickEvenly(below, belowQuota)) allowed.add(k);
+  for (const k of pickEvenly(above, aboveQuota)) allowed.add(k);
   return items.filter((x) => allowed.has(x.strikePrice));
 }
 
@@ -1287,11 +1331,11 @@ async function routeApiRequest(
       }
 
       const targetExpiries = [frontExpiry, ...termExpiries];
+      const snapNowMs = Date.now();
       const chainEntries = await Promise.all(
         targetExpiries.map(async (exp) => {
           const items = await getCachedSpxChainForExpiry(rest, exp);
-          const maxStrikes = exp === frontExpiry ? 85 : 22;
-          return [exp, selectContractsAroundSpot(items, refSpot, maxStrikes)] as const;
+          return [exp, selectContractsForExpiry(items, refSpot, exp, snapNowMs, exp === frontExpiry)] as const;
         }),
       );
 
