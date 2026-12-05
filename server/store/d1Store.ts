@@ -5,18 +5,23 @@ import type {
   SkewbotHistoryDateInfo,
   StorageInstrument,
   StorageStatsResponse,
-  StorageSymbolStat,
   StoredKeyLevel,
   StoredSkewbotPoint,
   StraddleTicker,
 } from '../../shared/types.ts';
-import { DEFAULT_INSTRUMENTS, computeTradeDate } from './types.ts';
+import {
+  DEFAULT_INSTRUMENTS,
+  STORAGE_STATS_BY_SYMBOL_SQL,
+  computeTradeDate,
+  mergeStorageSymbolStats,
+} from './types.ts';
 import type {
   AccountCredentialsPatch,
   Aligned1mSample,
   BarsRangeOptions,
   LatestBarMeta,
   MarketStore,
+  RawBarStatRow,
   StoredAccountRecord,
 } from './types.ts';
 
@@ -696,33 +701,8 @@ class BaseD1MarketStore implements MarketStore {
     backfillProgress: string | null,
   ): Promise<StorageStatsResponse> {
     const instruments = await this.listInstruments();
-    const rows = await this.exec.queryAll<{
-      symbol: string;
-      c1m: number | null;
-      c1d: number | null;
-      min1m: number | null;
-      max1m: number | null;
-    }>(`
-      SELECT
-        symbol,
-        SUM(CASE WHEN ktype = 1 THEN 1 ELSE 0 END) AS c1m,
-        SUM(CASE WHEN ktype = 2 THEN 1 ELSE 0 END) AS c1d,
-        MIN(CASE WHEN ktype = 1 THEN time_sec ELSE NULL END) AS min1m,
-        MAX(CASE WHEN ktype = 1 THEN time_sec ELSE NULL END) AS max1m
-      FROM bars
-      GROUP BY symbol
-    `);
-    const bySym = new Map(rows.map((r) => [r.symbol, r]));
-    const stats: StorageSymbolStat[] = instruments.map((inst) => {
-      const row = bySym.get(inst.symbol);
-      return {
-        ...inst,
-        bar1mCount: Number(row?.c1m ?? 0),
-        bar1dCount: Number(row?.c1d ?? 0),
-        earliest1mSec: row?.min1m ? Number(row.min1m) : null,
-        latest1mSec: row?.max1m ? Number(row.max1m) : null,
-      };
-    });
+    const rows = await this.exec.queryAll<RawBarStatRow>(STORAGE_STATS_BY_SYMBOL_SQL);
+    const stats = mergeStorageSymbolStats(instruments, rows);
 
     return {
       dbPath: this.locationLabel,

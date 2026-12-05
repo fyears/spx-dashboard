@@ -8,14 +8,15 @@ import type {
   SkewbotHistoryDateInfo,
   StorageInstrument,
   StorageStatsResponse,
-  StorageSymbolStat,
   StoredKeyLevel,
   StoredSkewbotPoint,
   StraddleTicker,
 } from '../../shared/types.ts';
 import {
   DEFAULT_INSTRUMENTS,
+  STORAGE_STATS_BY_SYMBOL_SQL,
   computeTradeDate,
+  mergeStorageSymbolStats,
 } from './types.ts';
 import type {
   AccountCredentialsPatch,
@@ -23,6 +24,7 @@ import type {
   BarsRangeOptions,
   LatestBarMeta,
   MarketStore,
+  RawBarStatRow,
   StoredAccountRecord,
 } from './types.ts';
 
@@ -639,28 +641,10 @@ export class SqliteMarketStore implements MarketStore {
     backfillProgress: string | null,
   ): Promise<StorageStatsResponse> {
     const instruments = await this.listInstruments();
-    const statStmt = this.db.prepare(`
-      SELECT
-        SUM(CASE WHEN ktype = 1 THEN 1 ELSE 0 END) AS c1m,
-        SUM(CASE WHEN ktype = 2 THEN 1 ELSE 0 END) AS c1d,
-        MIN(CASE WHEN ktype = 1 THEN time_sec ELSE NULL END) AS min1m,
-        MAX(CASE WHEN ktype = 1 THEN time_sec ELSE NULL END) AS max1m
-      FROM bars
-      WHERE symbol = ?
-    `);
-
-    const stats: StorageSymbolStat[] = instruments.map((inst) => {
-      const row = statStmt.get(inst.symbol) as
-        | { c1m: number | null; c1d: number | null; min1m: number | null; max1m: number | null }
-        | undefined;
-      return {
-        ...inst,
-        bar1mCount: row?.c1m ?? 0,
-        bar1dCount: row?.c1d ?? 0,
-        earliest1mSec: row?.min1m ?? null,
-        latest1mSec: row?.max1m ?? null,
-      };
-    });
+    const rows = this.db
+      .prepare(STORAGE_STATS_BY_SYMBOL_SQL)
+      .all() as unknown as RawBarStatRow[];
+    const stats = mergeStorageSymbolStats(instruments, rows);
 
     let dbSizeBytes = 0;
     try {

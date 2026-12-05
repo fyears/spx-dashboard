@@ -5,6 +5,7 @@ import type {
   SkewbotHistoryDateInfo,
   StorageInstrument,
   StorageStatsResponse,
+  StorageSymbolStat,
   StoredKeyLevel,
   StoredSkewbotPoint,
   StraddleTicker,
@@ -65,6 +66,74 @@ export const DEFAULT_INSTRUMENTS: StorageInstrument[] = [
     tickSize: 0.01,
   },
 ];
+
+export const STORAGE_STATS_BY_SYMBOL_SQL = `
+  SELECT
+    symbol,
+    SUM(CASE WHEN ktype = 1 THEN 1 ELSE 0 END) AS c1m,
+    SUM(CASE WHEN ktype = 2 THEN 1 ELSE 0 END) AS c1d,
+    MIN(CASE WHEN ktype = 1 THEN time_sec ELSE NULL END) AS min1m,
+    MAX(CASE WHEN ktype = 1 THEN time_sec ELSE NULL END) AS max1m
+  FROM bars
+  GROUP BY symbol
+`;
+
+export interface RawBarStatRow {
+  symbol: string;
+  c1m: number | null;
+  c1d: number | null;
+  min1m: number | null;
+  max1m: number | null;
+}
+
+export function buildFallbackInstrument(symbol: string): StorageInstrument {
+  const isIndex = symbol.startsWith('US..');
+  const cleanName = symbol.replace(/^US\.\.?/, '') || symbol;
+  return {
+    symbol,
+    name: cleanName,
+    assetClass: isIndex ? 'index' : 'stock',
+    underlying: null,
+    extendedTime: isIndex ? 0 : 1,
+    tickSize: 0.01,
+  };
+}
+
+export function mergeStorageSymbolStats(
+  instruments: readonly StorageInstrument[],
+  rows: readonly RawBarStatRow[],
+): StorageSymbolStat[] {
+  const bySym = new Map(rows.map((r) => [r.symbol, r]));
+  const seen = new Set<string>();
+  const stats: StorageSymbolStat[] = [];
+
+  for (const inst of instruments) {
+    seen.add(inst.symbol);
+    const row = bySym.get(inst.symbol);
+    stats.push({
+      ...inst,
+      bar1mCount: Number(row?.c1m ?? 0),
+      bar1dCount: Number(row?.c1d ?? 0),
+      earliest1mSec: row?.min1m ? Number(row.min1m) : null,
+      latest1mSec: row?.max1m ? Number(row.max1m) : null,
+    });
+  }
+
+  const extraRows = rows
+    .filter((r) => !seen.has(r.symbol))
+    .sort((a, b) => a.symbol.localeCompare(b.symbol));
+  for (const row of extraRows) {
+    stats.push({
+      ...buildFallbackInstrument(row.symbol),
+      bar1mCount: Number(row.c1m ?? 0),
+      bar1dCount: Number(row.c1d ?? 0),
+      earliest1mSec: row.min1m ? Number(row.min1m) : null,
+      latest1mSec: row.max1m ? Number(row.max1m) : null,
+    });
+  }
+
+  return stats;
+}
 
 const etDateFmt = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'America/New_York',

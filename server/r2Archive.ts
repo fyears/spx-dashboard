@@ -1,7 +1,8 @@
 /**
  * Pure Web-Standards Bi-Temporal R2 Archive Writer.
- * Compresses NDJSON batches via Web Standard `CompressionStream('gzip')` and stores them under
- * ET date/hour prefixes with both `event_ts_ms` and `recv_ts_ms` metadata bounds for zero-lookahead backtesting.
+ * Compresses NDJSON batches via Web Standard `CompressionStream('gzip')` and stores them
+ * partitioned by stream/ticker/ET-date/ET-hour with `event_ts_ms` & `recv_ts_ms` bounds
+ * for zero-lookahead backtesting.
  */
 
 export interface R2ObjectBodyLike {
@@ -44,6 +45,17 @@ export interface BiTemporalArchiveEntry {
   line: string;
   eventTsMs: number;
   recvTsMs: number;
+  ticker?: string;
+}
+
+export function sanitizeArchiveTicker(raw: string | null | undefined): string {
+  const clean = (raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/^US\.\.?/, '')
+    .replace(/[^A-Z0-9._-]/g, '_')
+    .slice(0, 24);
+  return clean || 'ALL';
 }
 
 const etPartsFmt = new Intl.DateTimeFormat('en-US', {
@@ -112,6 +124,7 @@ export async function writeArchiveBatch(
   stream: ArchiveStreamName,
   entries: readonly BiTemporalArchiveEntry[],
   nowMs = Date.now(),
+  ticker?: string,
 ): Promise<{ key: string; count: number; rawBytes: number; gzBytes: number }> {
   if (entries.length === 0) {
     return { key: '', count: 0, rawBytes: 0, gzBytes: 0 };
@@ -132,6 +145,7 @@ export async function writeArchiveBatch(
     if (e.recvTsMs > maxRecvTs) maxRecvTs = e.recvTsMs;
   }
 
+  const cleanTicker = sanitizeArchiveTicker(ticker ?? entries[0]?.ticker);
   const ndjson = `${lines.join('\n')}\n`;
   const { bytes: gz, rawBytes } = await gzipUtf8(ndjson);
   const { dateStr, hourStr, compactTs } = formatEtPartition(
@@ -143,7 +157,7 @@ export async function writeArchiveBatch(
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 
-  const key = `${stream}/${dateStr}/${hourStr}/${stream}-${compactTs}-${String(entries.length)}-${randHex}.ndjson.gz`;
+  const key = `${stream}/${cleanTicker}/${dateStr}/${hourStr}/${stream}-${cleanTicker}-${compactTs}-${String(entries.length)}-${randHex}.ndjson.gz`;
 
   await bucket.put(key, gz, {
     httpMetadata: {
@@ -152,6 +166,7 @@ export async function writeArchiveBatch(
     },
     customMetadata: {
       stream,
+      ticker: cleanTicker,
       count: String(entries.length),
       raw_bytes: String(rawBytes),
       gz_bytes: String(gz.byteLength),
@@ -168,4 +183,52 @@ export async function writeArchiveBatch(
     rawBytes,
     gzBytes: gz.byteLength,
   };
+}
+
+export async function writePartitionedArchiveBatch(
+  bucket: R2BucketLike,
+  stream: ArchiveStreamName,
+  entries: readonly BiTemporalArchiveEntry[],
+  nowMs = Date.now(),
+): Promise<{ puts: number; count: number; rawBytes: number; gzBytes: number; keys: string[] }> {
+  if (entries.length === 0) {
+    return { puts: 0, count: 0, rawBytes: 0, gzBytes: 0, keys: [] };
+  }
+
+  const byTicker = new Map<string, BiTemporalArchiveEntry[]>();
+  for (const e of entries) {
+    const tk = sanitizeArchiveTicker(e.ticker);
+    let bucketArr = byTicker.get(tk);
+    if (!bucketArr) {
+      bucketArr = [];
+      byTicker.set(tk, bucketArr);
+    }
+    bucketArr.push(e);
+  }
+
+  const groups = Array.from(byTicker.entries());
+  let puts = 0;
+  let count = 0;
+  let rawBytes = 0;
+  let gzBytes = 0;
+  const keys: string[] = [];
+
+  const concurrency = 4;
+  for (let i = 0; i < groups.length; i += concurrency) {
+    const slice = groups.slice(i, i + concurrency);
+    const results = await Promise.all(
+      slice.map(([tk, group]) => writeArchiveBatch(bucket, stream, group, nowMs, tk)),
+    );
+    for (const res of results) {
+      if (res.count > 0) {
+        puts += 1;
+        count += res.count;
+        rawBytes += res.rawBytes;
+        gzBytes += res.gzBytes;
+        keys.push(res.key);
+      }
+    }
+  }
+
+  return { puts, count, rawBytes, gzBytes, keys };
 }

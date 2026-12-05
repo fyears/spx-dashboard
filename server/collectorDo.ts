@@ -43,7 +43,8 @@ import {
 } from './marketSchedule.ts';
 import { FutuOAuthManager, type OAuthTokenPersistence, type StoredOAuthData } from './oauth.ts';
 import {
-  writeArchiveBatch,
+  sanitizeArchiveTicker,
+  writePartitionedArchiveBatch,
   type ArchiveStreamName,
   type BiTemporalArchiveEntry,
   type R2BucketLike,
@@ -51,7 +52,11 @@ import {
 import { createD1BindingStore, type D1DatabaseLike } from './store/d1Store.ts';
 import { createD1BindingHeatmapStore } from './store/heatmapD1Store.ts';
 import { computeTradingDaysDte } from './store/heatmapTypes.ts';
-import type { MarketStore, StoredAccountRecord } from './store/types.ts';
+import {
+  buildFallbackInstrument,
+  type MarketStore,
+  type StoredAccountRecord,
+} from './store/types.ts';
 import { classifyGammaRegime, formatEtDate, YehangsheRestClient } from './yehangsheRest.ts';
 
 export interface CollectorDoEnv {
@@ -149,6 +154,7 @@ const FUTU_WS_HTTP = 'https://webapi-quote.futunn.com/ws';
 const FUTU_WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
 const YEHANGSHE_STREAM_HTTP = 'https://stream.yehangshe.com/v1/stream';
 const YEHANGSHE_FLOW_HTTP = 'https://stream.yehangshe.com/v1/flow/stream';
+const R2_FLUSH_INTERVAL_MS = 5 * 60_000;
 
 function emptyDailyStats(date: string): DailyCollectorStats {
   return {
@@ -360,7 +366,17 @@ export class MarketCollectorDO {
     skewbot: 0,
   };
   private lastFlushAtMs: number | null = null;
+  private lastArchiveFlushAtMs = 0;
   private flushInFlight: Promise<void> | null = null;
+  private readonly streamFlushInFlight = new Set<ArchiveStreamName>();
+  private readonly registeredInstruments = new Set<string>([
+    'US..SPX',
+    'US.ESmain',
+    'US.SPY',
+    'US..NDX',
+    'US.NQmain',
+    'US.QQQ',
+  ]);
 
   constructor(ctx: DurableObjectStateLike, env: CollectorDoEnv) {
     this.ctx = ctx;
@@ -646,18 +662,20 @@ export class MarketCollectorDO {
 
   private pushArchiveEntry(
     stream: ArchiveStreamName,
+    ticker: string,
     obj: Record<string, unknown>,
     eventTsMs: number,
     recvTsMs: number,
   ): void {
     const line = JSON.stringify(obj);
-    this.archiveBuffers[stream].push({ line, eventTsMs, recvTsMs });
+    const cleanTicker = sanitizeArchiveTicker(ticker);
+    this.archiveBuffers[stream].push({ line, eventTsMs, recvTsMs, ticker: cleanTicker });
     this.archiveBufferBytes[stream] += line.length + 1;
     if (
       this.archiveBuffers[stream].length >= 50_000 ||
       this.archiveBufferBytes[stream] >= 8 * 1024 * 1024
     ) {
-      void this.flushArchiveBuffers();
+      void this.flushArchiveStream(stream);
     }
   }
 
@@ -1128,6 +1146,7 @@ export class MarketCollectorDO {
           this.dailyStats.nbboRowsArchived += 1;
           this.pushArchiveEntry(
             'nbbo',
+            parsed.root === 'SPXW' ? 'SPX' : parsed.root,
             {
               c: parsed.occNoPrefix,
               b: bid,
@@ -1171,6 +1190,7 @@ export class MarketCollectorDO {
     this.dailyStats.tickRowsArchived += 1;
     this.pushArchiveEntry(
       'ticks',
+      ticker,
       {
         ticker,
         symbol,
@@ -1349,6 +1369,7 @@ export class MarketCollectorDO {
       this.dailyStats.flowRowsArchived += 1;
       this.pushArchiveEntry(
         'flow',
+        isSpxFlow ? 'SPX' : rowTicker,
         {
           ...row,
           event_ts_ms: eventTsMs,
@@ -1796,6 +1817,7 @@ export class MarketCollectorDO {
 
     this.pushArchiveEntry(
       'skewbot',
+      'SPX',
       {
         ...pt,
         event_ts_ms: stored.eventTsMs,
@@ -1866,6 +1888,14 @@ export class MarketCollectorDO {
     }
     for (const [sym, bars] of bySym.entries()) {
       try {
+        if (!this.registeredInstruments.has(sym)) {
+          await this.store
+            .registerInstrument(buildFallbackInstrument(sym))
+            .then(() => {
+              this.registeredInstruments.add(sym);
+            })
+            .catch(() => undefined);
+        }
         const written = await this.store.upsertBars(sym, 1, bars, source);
         this.dailyStats.d1RowsWritten += Math.max(written, bars.length);
       } catch (err) {
@@ -1900,27 +1930,42 @@ export class MarketCollectorDO {
     this.lastFlushAtMs = Date.now();
   }
 
-  private async flushArchiveBuffers(): Promise<void> {
+  private async flushArchiveStream(stream: ArchiveStreamName): Promise<void> {
     const bucket = this.env.ARCHIVE_R2;
-    if (!bucket) return;
+    if (!bucket || this.streamFlushInFlight.has(stream)) return;
+    const entries = this.archiveBuffers[stream];
+    if (entries.length === 0) return;
+
+    this.streamFlushInFlight.add(stream);
+    const batch = entries.splice(0, entries.length);
+    this.archiveBufferBytes[stream] = 0;
+    try {
+      const res = await writePartitionedArchiveBatch(bucket, stream, batch, Date.now());
+      if (res.count > 0) {
+        this.dailyStats.r2Puts += res.puts;
+        this.dailyStats.r2BytesWritten += res.gzBytes;
+      }
+      this.lastFlushAtMs = Date.now();
+    } catch (err) {
+      console.warn(`[collector:r2:${stream}]`, err instanceof Error ? err.message : err);
+      const restored = batch.slice(-1000);
+      const restoredBytes = restored.reduce((s, e) => s + e.line.length + 1, 0);
+      this.archiveBuffers[stream].unshift(...restored);
+      this.archiveBufferBytes[stream] += restoredBytes;
+    } finally {
+      this.streamFlushInFlight.delete(stream);
+    }
+  }
+
+  private async flushArchiveBuffers(): Promise<void> {
+    if (!this.env.ARCHIVE_R2) return;
     const streams: ArchiveStreamName[] = ['nbbo', 'flow', 'ticks', 'heatmap', 'skewbot'];
     for (const stream of streams) {
-      const entries = this.archiveBuffers[stream];
-      if (entries.length === 0) continue;
-      const batch = entries.splice(0, entries.length);
-      this.archiveBufferBytes[stream] = 0;
-      try {
-        const res = await writeArchiveBatch(bucket, stream, batch, Date.now());
-        if (res.count > 0) {
-          this.dailyStats.r2Puts += 1;
-          this.dailyStats.r2BytesWritten += res.gzBytes;
-        }
-      } catch (err) {
-        console.warn(`[collector:r2:${stream}]`, err instanceof Error ? err.message : err);
-        this.archiveBuffers[stream].unshift(...batch.slice(-1000));
-      }
+      await this.flushArchiveStream(stream);
     }
-    this.lastFlushAtMs = Date.now();
+    const nowMs = Date.now();
+    this.lastArchiveFlushAtMs = nowMs;
+    this.lastFlushAtMs = nowMs;
   }
 
   private async flushAll(forceDisconnect = false): Promise<void> {
@@ -1966,7 +2011,11 @@ export class MarketCollectorDO {
       }
     }
 
-    await this.flushArchiveBuffers();
+    if (this.lastArchiveFlushAtMs === 0) {
+      this.lastArchiveFlushAtMs = now;
+    } else if (now - this.lastArchiveFlushAtMs >= R2_FLUSH_INTERVAL_MS) {
+      await this.flushArchiveBuffers();
+    }
     await this.ctx.storage.put('dailyStats', this.dailyStats);
     this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
   }
@@ -2093,6 +2142,7 @@ export class MarketCollectorDO {
               this.lastHeatmapAtMs = res.recvTsMs;
               this.pushArchiveEntry(
                 'heatmap',
+                ticker,
                 {
                   ticker,
                   bucket_sec: bucketSec,
