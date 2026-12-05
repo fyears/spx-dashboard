@@ -10,7 +10,11 @@ import { MarketEngine, getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
-import type { R2BucketLike } from './r2Archive.ts';
+import {
+  isLegacyArchiveKey,
+  isValidPartitionedArchiveKey,
+  type R2BucketLike,
+} from './r2Archive.ts';
 import { createD1BindingStore } from './store/d1Store.ts';
 import type { D1DatabaseLike } from './store/d1Store.ts';
 import { createD1BindingHeatmapStore } from './store/heatmapD1Store.ts';
@@ -508,9 +512,14 @@ async function handleWorkerRequest(
     }
     const prefix = (url.searchParams.get('prefix') || '').replace(/^\/+/, '');
     const limitRaw = Number(url.searchParams.get('limit') || 50);
-    const limit = Math.max(1, Math.min(200, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 50));
+    const limit = Math.max(1, Math.min(1000, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 50));
     const cursor = url.searchParams.get('cursor') || undefined;
-    const listed = await env.ARCHIVE_R2.list({ prefix: prefix || undefined, limit, cursor });
+    const listed = await env.ARCHIVE_R2.list({
+      prefix: prefix || undefined,
+      limit,
+      cursor,
+      include: ['customMetadata'],
+    });
     return Response.json({
       ok: true,
       prefix,
@@ -522,6 +531,166 @@ async function handleWorkerRequest(
         uploadedAt: o.uploaded instanceof Date ? o.uploaded.toISOString() : null,
         customMetadata: o.customMetadata,
       })),
+    });
+  }
+
+  if (request.method === 'PUT' && url.pathname === '/api/archive/object') {
+    if (!authUsername) {
+      return Response.json(
+        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+      );
+    }
+    if (!env.ARCHIVE_R2) {
+      return Response.json({ ok: false, error: 'ARCHIVE_R2 unavailable' }, { status: 503 });
+    }
+    const key = (url.searchParams.get('key') || '').trim();
+    if (!isValidPartitionedArchiveKey(key)) {
+      return Response.json({ ok: false, error: 'Invalid partitioned archive key' }, { status: 400 });
+    }
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (
+      buf.byteLength < 20 ||
+      buf.byteLength > 32 * 1024 * 1024 ||
+      buf[0] !== 0x1f ||
+      buf[1] !== 0x8b
+    ) {
+      return Response.json({ ok: false, error: 'Invalid gzipped NDJSON body' }, { status: 400 });
+    }
+    const segments = key.split('/');
+    const keyStream = segments[0]!;
+    const keyTicker = segments[1]!;
+    const hdr = (name: string): string => (request.headers.get(name) || '').trim();
+    const metaStream = hdr('x-archive-stream') || keyStream;
+    const metaTicker = hdr('x-archive-ticker') || keyTicker;
+    if (metaStream !== keyStream || metaTicker !== keyTicker) {
+      return Response.json(
+        { ok: false, error: 'Archive metadata headers do not match key partition' },
+        { status: 400 },
+      );
+    }
+    const customMetadata: Record<string, string> = {
+      stream: metaStream,
+      ticker: metaTicker,
+      count: hdr('x-archive-count') || '0',
+      raw_bytes: hdr('x-archive-raw-bytes') || '0',
+      gz_bytes: hdr('x-archive-gz-bytes') || String(buf.byteLength),
+      min_event_ts_ms: hdr('x-archive-min-event-ts-ms') || '0',
+      max_event_ts_ms: hdr('x-archive-max-event-ts-ms') || '0',
+      min_recv_ts_ms: hdr('x-archive-min-recv-ts-ms') || '0',
+      max_recv_ts_ms: hdr('x-archive-max-recv-ts-ms') || '0',
+    };
+    const sourceHdr = hdr('x-archive-source');
+    if (sourceHdr) {
+      customMetadata.source = sourceHdr.slice(0, 64);
+    }
+    const backfilledAtHdr = hdr('x-archive-backfilled-at-ms');
+    if (backfilledAtHdr) {
+      customMetadata.backfilled_at_ms = backfilledAtHdr.slice(0, 32);
+    }
+    await env.ARCHIVE_R2.put(key, buf, {
+      httpMetadata: {
+        contentType: 'application/x-ndjson',
+        contentEncoding: 'gzip',
+      },
+      customMetadata,
+    });
+    return Response.json({
+      ok: true,
+      key,
+      gzBytes: buf.byteLength,
+    });
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/archive/delete-legacy') {
+    if (!authUsername) {
+      return Response.json(
+        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+      );
+    }
+    if (!env.ARCHIVE_R2 || typeof env.ARCHIVE_R2.delete !== 'function') {
+      return Response.json({ ok: false, error: 'ARCHIVE_R2 delete unavailable' }, { status: 503 });
+    }
+    const body = (await request.json().catch(() => null)) as { keys?: unknown } | null;
+    if (!body || !Array.isArray(body.keys) || body.keys.length < 1 || body.keys.length > 500) {
+      return Response.json({ ok: false, error: 'Expected 1..500 legacy keys' }, { status: 400 });
+    }
+    const validKeys: string[] = [];
+    for (const k of body.keys) {
+      if (typeof k !== 'string' || !isLegacyArchiveKey(k)) {
+        return Response.json(
+          { ok: false, error: `Refusing non-legacy archive key: ${String(k).slice(0, 80)}` },
+          { status: 400 },
+        );
+      }
+      validKeys.push(k);
+    }
+    await env.ARCHIVE_R2.delete(validKeys);
+    return Response.json({ ok: true, deleted: validKeys.length });
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/yehangshe/option-quote-history') {
+    if (!authUsername) {
+      return Response.json(
+        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+      );
+    }
+    const contract = (url.searchParams.get('contract') || '').trim().toUpperCase();
+    const fromDate = (url.searchParams.get('from') || '').trim();
+    const toDate = (url.searchParams.get('to') || '').trim();
+    const limitRaw = url.searchParams.get('limit');
+    const cursor = (url.searchParams.get('cursor') || '').trim();
+    if (
+      !/^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(contract) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(fromDate) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(toDate) ||
+      cursor.length > 512
+    ) {
+      return Response.json({ ok: false, error: 'Invalid query parameters' }, { status: 400 });
+    }
+    let limitStr = '';
+    if (limitRaw !== null && limitRaw !== '') {
+      const limitNum = Number(limitRaw);
+      if (!Number.isInteger(limitNum) || limitNum < 1 || limitNum > 1000) {
+        return Response.json({ ok: false, error: 'Invalid limit parameter (1..1000)' }, { status: 400 });
+      }
+      limitStr = String(limitNum);
+    }
+    const accountRec = await authStore.getAccount(authUsername);
+    const encKey = accountRec?.yehangsheKeyEnc || accountRec?.yehangsheHeatmapKeyEnc || null;
+    const apiKey = masterSecret && encKey ? (await decryptSecret(encKey, masterSecret))?.trim() ?? '' : '';
+    if (!apiKey) {
+      return Response.json({ ok: false, error: '当前账号尚未配置夜航社 API Key' }, { status: 401 });
+    }
+    const upstreamUrl = new URL(
+      `https://api.yehangshe.com/v1/options/contract-quote-history/${encodeURIComponent(contract)}`,
+    );
+    upstreamUrl.searchParams.set('from', fromDate);
+    upstreamUrl.searchParams.set('to', toDate);
+    if (limitStr) upstreamUrl.searchParams.set('limit', limitStr);
+    if (cursor) upstreamUrl.searchParams.set('cursor', cursor);
+    const upstreamRes = await fetch(upstreamUrl.toString(), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(20_000),
+    });
+    const outHeaders = new Headers({
+      'Content-Type': upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+      'X-Dashboard-Runtime': 'worker',
+    });
+    const retryAfter = upstreamRes.headers.get('retry-after');
+    if (retryAfter) {
+      outHeaders.set('Retry-After', retryAfter);
+    }
+    return new Response(await upstreamRes.arrayBuffer(), {
+      status: upstreamRes.status,
+      headers: outHeaders,
     });
   }
 

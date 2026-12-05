@@ -130,4 +130,35 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
     assert.ok(alarm >= 1.8 && Number.isFinite(alarm));
     assert.equal(recvTs - eventTs, 350);
   });
+
+  it('returns null liquidity buckets when historical 1m NBBO quotes have zero bid/ask size', () => {
+    const expiry = '2026-12-04';
+    const eventTs = Date.UTC(2026, 11, 4, 15, 0, 0);
+    const recvTs = eventTs + 65_000;
+    const spot = 7350;
+    const session = createEmptySessionState(expiry, expiry);
+    const contracts = buildSyntheticChain(spot, spot, expiry, eventTs).map((c) => ({
+      ...c,
+      bidVol: 0,
+      askVol: 0,
+    }));
+    const snap: SkewbotSpxSnapshotResponse = {
+      ok: true,
+      provider: 'yehangshe',
+      quotaUsed: 0,
+      timestampMs: eventTs,
+      recvTimestampMs: recvTs,
+      spot,
+      prevClose: 7405.98,
+      frontExpiry: expiry,
+      chains: { [expiry]: contracts },
+    };
+    const frame = computeSkewbotFrame(snap, session, null);
+    assert.equal(frame.latestPoint.liquidity.otmCalls, null);
+    assert.equal(frame.latestPoint.liquidity.otmPuts, null);
+    assert.equal(frame.latestPoint.liquidity.itmCalls, null);
+    assert.equal(frame.latestPoint.liquidity.itmPuts, null);
+    assert.equal(frame.latestPoint.eventTimeMs, eventTs);
+    assert.equal(frame.latestPoint.recvTimeMs, recvTs);
+  });
 });

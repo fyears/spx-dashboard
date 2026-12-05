@@ -726,7 +726,8 @@ function computeLiquidityBuckets(contracts: EnrichedOptionContract[]): {
     if (mid <= 0) continue;
     const relSpreadPct = ((c.askPrice - c.bidPrice) / mid) * 100;
     const avgSize = 0.5 * (Math.max(0, c.bidVol) + Math.max(0, c.askVol));
-    const score = relSpreadPct / (Math.sqrt(avgSize) + 1e-6);
+    if (!(avgSize > 0)) continue;
+    const score = relSpreadPct / Math.sqrt(avgSize);
     if (!Number.isFinite(score)) continue;
     if (c.right === 'CALL') {
       (c.isOtm ? buckets.otmCalls : buckets.itmCalls).push(score);

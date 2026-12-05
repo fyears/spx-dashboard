@@ -36,7 +36,31 @@ export interface R2BucketLike {
     },
   ): Promise<unknown>;
   get(key: string): Promise<R2ObjectBodyLike | null>;
-  list(options?: { prefix?: string; limit?: number; cursor?: string }): Promise<R2ListResultLike>;
+  list(options?: {
+    prefix?: string;
+    limit?: number;
+    cursor?: string;
+    include?: Array<'httpMetadata' | 'customMetadata'>;
+  }): Promise<R2ListResultLike>;
+  delete?(keys: string | string[]): Promise<void>;
+}
+
+const PARTITIONED_ARCHIVE_KEY_RE =
+  /^(nbbo|flow|ticks|heatmap|skewbot)\/([A-Z0-9._-]{1,24})\/(\d{4}-\d{2}-\d{2})\/(\d{2})\/(nbbo|flow|ticks|heatmap|skewbot)-([A-Z0-9._-]{1,24})-\d{8}T\d{6}ET-\d+-[a-f0-9]{4,16}\.ndjson\.gz$/;
+
+const LEGACY_ARCHIVE_KEY_RE =
+  /^(nbbo|flow|ticks|heatmap|skewbot)\/(\d{4}-\d{2}-\d{2})\/(\d{2})\/(nbbo|flow|ticks|heatmap|skewbot)-\d{8}T\d{6}ET-\d+-[a-f0-9]{4,16}\.ndjson\.gz$/;
+
+export function isValidPartitionedArchiveKey(key: string): boolean {
+  const m = PARTITIONED_ARCHIVE_KEY_RE.exec(key);
+  if (!m) return false;
+  return m[1] === m[5] && m[2] === m[6];
+}
+
+export function isLegacyArchiveKey(key: string): boolean {
+  const m = LEGACY_ARCHIVE_KEY_RE.exec(key);
+  if (!m) return false;
+  return m[1] === m[4];
 }
 
 export type ArchiveStreamName = 'nbbo' | 'flow' | 'ticks' | 'heatmap' | 'skewbot';

@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import {
+  isLegacyArchiveKey,
+  isValidPartitionedArchiveKey,
   sanitizeArchiveTicker,
   writePartitionedArchiveBatch,
   type R2BucketLike,
@@ -146,5 +148,44 @@ describe('storage stats unregistered symbols & ticker-partitioned R2 archive', (
     const lines = gunzipSync(nvdaObj.bytes).toString('utf8').trim().split('\n');
     assert.equal(lines.length, 2);
     assert.equal(JSON.parse(lines[0]!).ticker, 'NVDA');
+  });
+
+  it('validates partitioned vs legacy R2 keys strictly and mutually exclusively', () => {
+    const validPartitioned = [
+      'nbbo/SPX/2026-12-04/15/nbbo-SPX-20261204T152516ET-4000-25abbc.ndjson.gz',
+      'flow/NVDA/2026-12-04/15/flow-NVDA-20261204T152516ET-1026-ddee9f.ndjson.gz',
+      'ticks/SNDK/2026-12-04/15/ticks-SNDK-20261204T152516ET-732-a2e4ae.ndjson.gz',
+      'heatmap/BRK.B/2026-12-04/15/heatmap-BRK.B-20261204T152200ET-12-74eb42.ndjson.gz',
+      'skewbot/SPX/2026-12-04/09/skewbot-SPX-20261204T093100ET-30-a1b2c3.ndjson.gz',
+    ];
+    const validLegacy = [
+      'nbbo/2026-12-04/15/nbbo-20261204T152516ET-4000-25abbc.ndjson.gz',
+      'flow/2026-12-04/15/flow-20261204T152516ET-1026-ddee9f.ndjson.gz',
+      'ticks/2026-12-04/15/ticks-20261204T152516ET-732-a2e4ae.ndjson.gz',
+      'heatmap/2026-12-04/15/heatmap-20261204T152200ET-12-74eb42.ndjson.gz',
+      'skewbot/2026-12-04/15/skewbot-20261204T152519ET-1-2a88e0.ndjson.gz',
+    ];
+
+    for (const k of validPartitioned) {
+      assert.equal(isValidPartitionedArchiveKey(k), true, `expected valid partitioned key: ${k}`);
+      assert.equal(isLegacyArchiveKey(k), false, `partitioned key must NOT match legacy: ${k}`);
+    }
+    for (const k of validLegacy) {
+      assert.equal(isLegacyArchiveKey(k), true, `expected valid legacy key: ${k}`);
+      assert.equal(isValidPartitionedArchiveKey(k), false, `legacy key must NOT match partitioned: ${k}`);
+    }
+
+    const invalidBoth = [
+      '',
+      '../secret/2026-12-04/15/nbbo-SPX-20261204T152516ET-1-abcdef.ndjson.gz',
+      'nbbo/SPX/2026-12-04/15/flow-SPX-20261204T152516ET-1-abcdef.ndjson.gz',
+      'nbbo/SPX/2026-12-04/15/nbbo-NVDA-20261204T152516ET-1-abcdef.ndjson.gz',
+      'nbbo/2026-12-04/15/flow-20261204T152516ET-1-abcdef.ndjson.gz',
+      'other/SPX/2026-12-04/15/other-SPX-20261204T152516ET-1-abcdef.ndjson.gz',
+    ];
+    for (const k of invalidBoth) {
+      assert.equal(isValidPartitionedArchiveKey(k), false, `expected invalid partitioned key: ${k}`);
+      assert.equal(isLegacyArchiveKey(k), false, `expected invalid legacy key: ${k}`);
+    }
   });
 });
