@@ -11,7 +11,7 @@ import {
   type SymbolFamily,
   type TrackedSymbol,
 } from '../shared/types.ts';
-import { decryptSecret, hashPassword } from './accountCrypto.ts';
+import { decryptSecret, encryptSecret, hashPassword } from './accountCrypto.ts';
 import { handleApiRequest, normalizeWatchlist, type AccountContext } from './apiCore.ts';
 import { getUsMarketWindowState } from './marketSchedule.ts';
 import { MarketEngine, WS_SYMBOLS, getFamilySpec, parseTrackedSymbol } from './engine.ts';
@@ -80,19 +80,59 @@ function createNodeVisitStore(): VisitStore {
   return new SqliteVisitStore();
 }
 
-class MemoryOnlyTokenPersistence implements OAuthTokenPersistence {
-  private data: StoredOAuthData | null = null;
+class AccountOrMemoryTokenPersistence implements OAuthTokenPersistence {
+  private readonly store: MarketStore;
+  private readonly resolveUsername: () => Promise<string | null>;
+  private readonly masterSecret: string;
+  private memData: StoredOAuthData | null = null;
+
+  constructor(
+    store: MarketStore,
+    resolveUsername: () => Promise<string | null>,
+    masterSecret: string,
+  ) {
+    this.store = store;
+    this.resolveUsername = resolveUsername;
+    this.masterSecret = masterSecret;
+  }
 
   async load(): Promise<StoredOAuthData | null> {
-    return this.data;
+    const username = await this.resolveUsername().catch(() => null);
+    if (username && this.masterSecret) {
+      const acc = await this.store.getAccount(username).catch(() => null);
+      if (acc?.futuOAuthEnc) {
+        const plain = await decryptSecret(acc.futuOAuthEnc, this.masterSecret);
+        if (plain) {
+          try {
+            const parsed = JSON.parse(plain) as Partial<StoredOAuthData>;
+            if (parsed && parsed.accessToken && parsed.refreshToken) {
+              this.memData = parsed as StoredOAuthData;
+              return this.memData;
+            }
+          } catch {
+            // fall through to memory
+          }
+        }
+      }
+    }
+    return this.memData;
   }
 
   async save(data: StoredOAuthData): Promise<void> {
-    this.data = data;
+    this.memData = data;
+    const username = await this.resolveUsername().catch(() => null);
+    if (username && this.masterSecret) {
+      const enc = await encryptSecret(JSON.stringify(data), this.masterSecret);
+      await this.store.updateAccountCredentials(username, { futuOAuthEnc: enc });
+    }
   }
 
   async clear(): Promise<void> {
-    this.data = null;
+    this.memData = null;
+    const username = await this.resolveUsername().catch(() => null);
+    if (username) {
+      await this.store.updateAccountCredentials(username, { futuOAuthEnc: null });
+    }
   }
 }
 
@@ -253,7 +293,14 @@ async function bootstrap(): Promise<void> {
     console.warn('[visits-store] Failed to init (non-fatal):', err instanceof Error ? err.message : err);
     visitStore = null;
   }
-  const oauth = new FutuOAuthManager(new MemoryOnlyTokenPersistence());
+  const resolveDefaultAccountUser = async (): Promise<string | null> => {
+    if (AUTH_BOOTSTRAP_USER) return AUTH_BOOTSTRAP_USER;
+    const users = await store.listAccountUsernames().catch(() => []);
+    return users[0] ?? null;
+  };
+  const oauth = new FutuOAuthManager(
+    new AccountOrMemoryTokenPersistence(store, resolveDefaultAccountUser, ACCOUNT_SECRET),
+  );
   const rest = new FutuCloudRestClient(() => oauth.getValidAccessToken());
   const extensions = await loadServerLevelExtensions();
   if (extensions.length > 0) {
@@ -338,6 +385,8 @@ async function bootstrap(): Promise<void> {
       console.log(`[auth] Bootstrapped local account: ${AUTH_BOOTSTRAP_USER}`);
     }
   }
+
+  await oauth.getValidAccessToken().catch(() => undefined);
 
   const resolveLocalAccountContext = async (
     username: string | null,

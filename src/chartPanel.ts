@@ -565,7 +565,6 @@ export class UnifiedSpxChartPanel {
 
   private activeSymbol: ChartSymbol = 'US..SPX';
   private dataProvider: DataProvider = 'futu';
-  private yehangsheApiKey = '';
   private timeframe: TimeframeKey = '5m';
   private chartMode: ChartMode = 'candlestick';
   private timeZone: TimezoneId = 'America/New_York';
@@ -1134,10 +1133,6 @@ export class UnifiedSpxChartPanel {
     );
   }
 
-  setYehangsheApiKey(apiKey: string): void {
-    this.yehangsheApiKey = apiKey.trim();
-  }
-
   setDataProvider(provider: DataProvider): void {
     if (this.dataProvider === provider) return;
     if (
@@ -1239,9 +1234,6 @@ export class UnifiedSpxChartPanel {
   }
 
   private getProviderHeaders(): Record<string, string> {
-    if (this.dataProvider === 'yehangshe' && this.yehangsheApiKey) {
-      return { 'X-Yehangshe-Api-Key': this.yehangsheApiKey };
-    }
     return {};
   }
 
@@ -1533,7 +1525,6 @@ export class UnifiedSpxChartPanel {
     try {
       const res = await fetch(
         `/api/daily?symbol=${encodeURIComponent(reqSymbol)}&provider=${encodeURIComponent(this.dataProvider)}`,
-        { headers: this.getProviderHeaders() },
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as DailyHistoryResponse;
@@ -3769,7 +3760,6 @@ export class UnifiedSpxChartPanel {
     try {
       const res = await fetch(
         `/api/history?symbol=${encodeURIComponent(reqSymbol)}&before=${earliest1m.time}&num=2880&provider=${encodeURIComponent(this.dataProvider)}`,
-        { headers: this.getProviderHeaders() },
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const page = (await res.json()) as HistoryPageResponse;

@@ -145,6 +145,7 @@ const DAILY_LIMITS = {
 } as const;
 
 const VALID_CHANNELS = new Set(['ticks', 'skewbot', 'flow', 'heatmap', 'status']);
+const FUTU_WS_HTTP = 'https://webapi-quote.futunn.com/ws';
 const FUTU_WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
 const YEHANGSHE_STREAM_HTTP = 'https://stream.yehangshe.com/v1/stream';
 const YEHANGSHE_FLOW_HTTP = 'https://stream.yehangshe.com/v1/flow/stream';
@@ -1450,10 +1451,25 @@ export class MarketCollectorDO {
     }
 
     try {
-      const ws = new WebSocket(FUTU_WS_ENDPOINT);
+      let ws: WebSocket | null = null;
+      let acceptedViaFetch = false;
+      try {
+        const resp = await fetch(FUTU_WS_HTTP, { headers: { Upgrade: 'websocket' } });
+        const respWithWs = resp as unknown as { status: number; webSocket?: CfWebSocket };
+        if (respWithWs.status === 101 && respWithWs.webSocket) {
+          respWithWs.webSocket.accept();
+          ws = respWithWs.webSocket as unknown as WebSocket;
+          acceptedViaFetch = true;
+        }
+      } catch {
+        // Fall back to standard WebSocket constructor if fetch Upgrade is unsupported
+      }
+      if (!ws) {
+        ws = new WebSocket(FUTU_WS_ENDPOINT);
+      }
       this.futuWs = ws;
 
-      ws.addEventListener('open', () => {
+      const sendAuth = () => {
         if (this.futuWs !== ws) return;
         ws.send(
           JSON.stringify({
@@ -1464,7 +1480,7 @@ export class MarketCollectorDO {
             },
           }),
         );
-      });
+      };
 
       ws.addEventListener('message', (ev: Event) => {
         if (this.futuWs !== ws) return;
@@ -1493,6 +1509,12 @@ export class MarketCollectorDO {
           this.futuRetryAfterMs = Date.now() + 5000;
         }
       });
+
+      if (acceptedViaFetch) {
+        sendAuth();
+      } else {
+        ws.addEventListener('open', sendAuth);
+      }
     } catch (err) {
       this.futuWs = null;
       this.futuWsState = 'error';

@@ -68,9 +68,35 @@ function safeCloseCfWs(ws: CfWebSocket, code?: number, reason?: string): void {
   }
 }
 
-async function handleFutuWsProxy(request: Request): Promise<Response> {
+async function handleFutuWsProxy(
+  request: Request,
+  store: MarketStore,
+  masterSecret: string,
+  username: string | null,
+): Promise<Response> {
+  if (!username || !masterSecret) {
+    return Response.json(
+      { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+      { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+    );
+  }
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
     return new Response('Expected Upgrade: websocket', { status: 426 });
+  }
+
+  const oauth = new FutuOAuthManager(
+    new AccountBackedTokenPersistence({
+      store,
+      username,
+      masterSecret,
+    }),
+  );
+  const accessToken = await oauth.getValidAccessToken().catch(() => null);
+  if (!accessToken) {
+    return Response.json(
+      { ok: false, error: '当前账号尚未授权 Futu OAuth' },
+      { status: 401, headers: { 'Cache-Control': 'no-store' } },
+    );
   }
 
   const upstreamRes = await fetch(FUTU_WS_UPSTREAM_HTTP, {
@@ -94,6 +120,17 @@ async function handleFutuWsProxy(request: Request): Promise<Response> {
 
   server.addEventListener('message', (ev) => {
     try {
+      // Browser must never send Futu credentials; server owns authentication.
+      if (typeof ev.data === 'string') {
+        try {
+          const parsed = JSON.parse(ev.data) as { action?: unknown } | null;
+          if (parsed && String(parsed.action ?? '').toLowerCase() === 'auth') {
+            return;
+          }
+        } catch {
+          // forward non-JSON payloads verbatim
+        }
+      }
       backendWs.send(ev.data);
     } catch {
       safeCloseCfWs(backendWs);
@@ -119,6 +156,17 @@ async function handleFutuWsProxy(request: Request): Promise<Response> {
     safeCloseCfWs(server);
   });
 
+  // Perform OAuth2 auth handshake strictly on backend using D1-stored credentials.
+  backendWs.send(
+    JSON.stringify({
+      action: 'auth',
+      data: {
+        auth_type: 'oauth2',
+        authorization: `Bearer ${accessToken}`,
+      },
+    }),
+  );
+
   return new Response(null, {
     status: 101,
     webSocket: client,
@@ -126,9 +174,8 @@ async function handleFutuWsProxy(request: Request): Promise<Response> {
 }
 
 /**
- * Request-scoped OAuth persistence: reads only from the caller's `X-Futu-OAuth` header
- * (browser localStorage). Never reads from or writes to D1 `kv_store`, ensuring
- * unauthorized visitors can never use the site owner's Futu quota or permissions.
+ * Account-backed OAuth persistence: stores/loads encrypted Futu OAuth strictly in
+ * Cloudflare D1 `accounts.futu_oauth_enc` — never accepting or returning raw tokens in browser storage/headers.
  */
 const COLLECTOR_SINGLETON_NAME = 'global-collector-v1';
 
@@ -157,7 +204,6 @@ function notifyCollectorReload(env: WorkerEnv, waitUntil: (p: Promise<unknown>) 
 }
 
 class AccountBackedTokenPersistence implements OAuthTokenPersistence {
-  private readonly headerInitial: StoredOAuthData | null;
   private readonly store: MarketStore;
   private readonly username: string | null;
   private readonly masterSecret: string;
@@ -165,19 +211,16 @@ class AccountBackedTokenPersistence implements OAuthTokenPersistence {
   private loaded = false;
 
   constructor(opts: {
-    headerInitial: StoredOAuthData | null;
     store: MarketStore;
     username: string | null;
     masterSecret: string;
   }) {
-    this.headerInitial = opts.headerInitial;
     this.store = opts.store;
     this.username = opts.username;
     this.masterSecret = opts.masterSecret;
   }
 
   async load(): Promise<StoredOAuthData | null> {
-    if (this.headerInitial) return this.headerInitial;
     if (this.loaded) return this.cached;
     this.loaded = true;
     if (!this.username || !this.masterSecret) return null;
@@ -270,7 +313,7 @@ async function resolveAccountContext(
 
 async function createWorkerEngine(
   env: WorkerEnv,
-  request: Request,
+  _request: Request,
   username: string | null,
   opts?: { skipMarketHydrate?: boolean; skipHeatmapInit?: boolean },
 ): Promise<{ engine: MarketEngine; store: MarketStore; account?: AccountContext }> {
@@ -280,10 +323,8 @@ async function createWorkerEngine(
     env.HEATMAP_DB ? 'spx-heatmap-db' : 'spx-dashboard-db',
   );
   const masterSecret = getMasterSecret(env);
-  const headerToken = FutuOAuthManager.parseHeaderToken(request.headers.get('x-futu-oauth'));
   const oauth = new FutuOAuthManager(
     new AccountBackedTokenPersistence({
-      headerInitial: headerToken,
       store,
       username,
       masterSecret,
@@ -524,16 +565,12 @@ async function handleWorkerRequest(
       'Cache-Control': 'no-cache, no-transform',
       'X-Dashboard-Runtime': 'worker',
     });
-    const refreshed = engine.oauth.consumeRefreshedData();
-    if (refreshed) {
-      headers.set('X-Futu-OAuth-Refreshed', JSON.stringify(refreshed));
-    }
     return new Response(body, { status: 200, headers });
   }
 
-  // Same-origin WebSocket proxy for Futu cloud quote push (strips browser Origin header rejected by webapi-quote.futunn.com)
+  // Same-origin WebSocket proxy for Futu cloud quote push (worker injects D1 OAuth credentials server-side)
   if (url.pathname === '/api/futu/ws') {
-    return handleFutuWsProxy(request);
+    return handleFutuWsProxy(request, authStore, masterSecret, authUsername);
   }
 
   if (url.pathname.startsWith('/api/')) {

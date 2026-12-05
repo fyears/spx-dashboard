@@ -190,7 +190,6 @@ export class HeatmapLivePoller {
   };
   private activeSymbol: ChartSymbol = 'US..SPX';
   private stockLoad = false;
-  private apiKey = '';
   private serverManaged = false;
   private hasServerKey = false;
   private timer: number | null = null;
@@ -229,7 +228,6 @@ export class HeatmapLivePoller {
     activeSymbol?: ChartSymbol;
     /** True once the user turned the heatmap overlay on for a single stock. */
     stockLoad?: boolean;
-    apiKey?: string;
     serverManaged?: boolean;
     hasServerKey?: boolean;
   }): void {
@@ -237,13 +235,11 @@ export class HeatmapLivePoller {
     if (opts.stockLoad !== undefined) this.stockLoad = opts.stockLoad;
     if (opts.activeSymbol) this.activeSymbol = opts.activeSymbol;
     if (opts.serverManaged !== undefined) this.serverManaged = opts.serverManaged;
-    if (opts.hasServerKey !== undefined) this.hasServerKey = opts.hasServerKey;
-    if (opts.apiKey !== undefined) {
-      const trimmed = opts.apiKey.trim();
-      if (trimmed !== this.apiKey) {
-        this.apiKey = trimmed;
+    if (opts.hasServerKey !== undefined) {
+      if (opts.hasServerKey !== this.hasServerKey) {
         this.stoppedWithAuthErr = null;
       }
+      this.hasServerKey = opts.hasServerKey;
     }
     this.restartSchedule();
   }
@@ -257,7 +253,7 @@ export class HeatmapLivePoller {
     const selected = resolveSelectedHeatmapTickers(this.selection, this.activeSymbol, this.stockLoad);
     const anyToggleOn =
       this.selection.followCurrent || this.selection.spx || this.selection.spy || this.selection.qqq;
-    const hasKey = this.apiKey.length > 0 || this.hasServerKey;
+    const hasKey = this.hasServerKey;
     const active = anyToggleOn && selected.length > 0 && hasKey && !this.stoppedWithAuthErr && !this.serverManaged;
 
     let stateLabel = '已关闭（0 消耗）';
@@ -303,7 +299,7 @@ export class HeatmapLivePoller {
     this.clearTimer();
     const status = this.getStatus();
     const infoTickers = Array.from(new Set<string>(['SPX', 'SPY', 'QQQ', ...status.selectedTickers]));
-    const hasKey = this.apiKey.length > 0 || this.hasServerKey;
+    const hasKey = this.hasServerKey;
     for (const t of infoTickers) {
       if (this.infoByTicker[t] === undefined) this.infoByTicker[t] = '未启用';
       if (this.serverManaged) {
@@ -384,7 +380,6 @@ export class HeatmapLivePoller {
 
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (this.apiKey) headers['X-Yehangshe-Api-Key'] = this.apiKey;
       const res = await fetch('/api/heatmap/opening-gex/fetch', {
         method: 'POST',
         headers,
@@ -475,7 +470,6 @@ export class HeatmapLivePoller {
 
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (this.apiKey) headers['X-Yehangshe-Api-Key'] = this.apiKey;
         const res = await fetch('/api/heatmap/poll-snapshot', {
           method: 'POST',
           headers,

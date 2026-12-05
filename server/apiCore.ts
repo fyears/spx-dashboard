@@ -200,19 +200,21 @@ export function buildCalendarSpxwExpirations(nowMs = Date.now(), count = 12): Sk
   return out;
 }
 
-function getYehangsheApiKey(
+export function getYehangsheApiKey(
   request: Request,
   hooks: ApiHooks,
   kind: 'market' | 'heatmap' = 'market',
 ): string | undefined {
-  const headerKey = request.headers.get('x-yehangshe-api-key')?.trim();
-  if (headerKey && headerKey.length > 0) return headerKey;
-  if (kind === 'heatmap') {
-    const hm = hooks.account?.yehangsheHeatmapApiKey?.trim();
-    if (hm) return hm;
+  if (hooks.account) {
+    if (kind === 'heatmap') {
+      const hm = hooks.account.yehangsheHeatmapApiKey?.trim();
+      if (hm) return hm;
+    }
+    const mkt = hooks.account.yehangsheApiKey?.trim();
+    return mkt && mkt.length > 0 ? mkt : undefined;
   }
-  const mkt = hooks.account?.yehangsheApiKey?.trim();
-  return mkt && mkt.length > 0 ? mkt : undefined;
+  const headerKey = request.headers.get('x-yehangshe-api-key')?.trim();
+  return headerKey && headerKey.length > 0 ? headerKey : undefined;
 }
 
 export interface ApiHooks {
@@ -263,12 +265,7 @@ export async function handleApiRequest(
     return null;
   }
 
-  const res = await routeApiRequest(request, url, pathname, method, engine, hooks);
-  const refreshed = engine.oauth.consumeRefreshedData();
-  if (refreshed) {
-    res.headers.set('X-Futu-OAuth-Refreshed', JSON.stringify(refreshed));
-  }
-  return res;
+  return routeApiRequest(request, url, pathname, method, engine, hooks);
 }
 
 async function routeApiRequest(
@@ -572,8 +569,12 @@ async function routeApiRequest(
   if (method === 'POST' && pathname === '/api/oauth/start') {
     try {
       const { authUrl, pending } = await engine.oauth.startReadOnlyFlow(url.origin);
+      await engine.store.setKv(
+        `futu_oauth_pending:${pending.state}`,
+        JSON.stringify(pending),
+      );
       hooks.recordVisit?.(request, 'futu_auth_start', hooks.account?.username);
-      return jsonResponse({ ok: true, authUrl, pending });
+      return jsonResponse({ ok: true, authUrl });
     } catch (err) {
       return jsonResponse(
         { ok: false, error: err instanceof Error ? err.message : String(err) },
@@ -592,10 +593,27 @@ async function routeApiRequest(
       if (!body?.code || !body?.state) {
         return jsonResponse({ ok: false, error: 'Missing code or state' }, 400);
       }
-      const oauthData = await engine.oauth.exchangeCode(body.code, body.state, body.pending ?? null);
+      const pendingKey = `futu_oauth_pending:${body.state}`;
+      let pending: PendingOAuthFlow | null = null;
+      const rawPending = await engine.store.getKv(pendingKey);
+      if (rawPending) {
+        await engine.store.deleteKv(pendingKey).catch(() => undefined);
+        try {
+          pending = JSON.parse(rawPending) as PendingOAuthFlow;
+        } catch {
+          pending = null;
+        }
+      } else if (body.pending) {
+        pending = body.pending;
+      }
+      const oauthData = await engine.oauth.exchangeCode(body.code, body.state, pending);
       hooks.onOAuthAuthorized?.();
       hooks.recordVisit?.(request, 'futu_auth_success', hooks.account?.username);
-      return jsonResponse({ ok: true, oauthData });
+      return jsonResponse({
+        ok: true,
+        scope: oauthData.scope,
+        expiresAtMs: oauthData.expiresAtMs,
+      });
     } catch (err) {
       return jsonResponse(
         { ok: false, error: err instanceof Error ? err.message : String(err) },
@@ -618,32 +636,31 @@ async function routeApiRequest(
     return htmlResponse(
       `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:32px;color:#131722">
         <h2 id="st" style="color:#089981">正在完成富途只读授权...</h2>
-        <p>Token 将加密保存至您的账号（多端自动同步）并同步到当前浏览器。</p>
+        <p>Token 将仅加密保存至服务端账号，浏览器不存储任何凭证。</p>
         <p><a href="/" style="color:#2962ff">返回行情看板</a></p>
         <script>
           (async function(){
             var msg = ${payloadJson};
             try {
-              var rawPending = localStorage.getItem('spx-dashboard.futuOAuthPending.v1');
-              var pending = rawPending ? JSON.parse(rawPending) : null;
+              try {
+                localStorage.removeItem('spx-dashboard.futuOAuth.v1');
+                localStorage.removeItem('spx-dashboard.futuOAuthPending.v1');
+              } catch (_) {}
               var res = await fetch('/api/oauth/exchange', {
                 method: 'POST',
+                credentials: 'same-origin',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ code: msg.code, state: msg.state, pending: pending })
+                body: JSON.stringify({ code: msg.code, state: msg.state })
               });
               var data = await res.json();
-              if (!res.ok || !data.ok || !data.oauthData) {
+              if (!res.ok || !data.ok) {
                 throw new Error(data.error || ('Exchange failed (HTTP ' + res.status + ')'));
               }
-              localStorage.setItem('spx-dashboard.futuOAuth.v1', JSON.stringify(data.oauthData));
-              localStorage.removeItem('spx-dashboard.futuOAuthPending.v1');
-              document.getElementById('st').textContent = '✅ 富途只读授权成功 (scope: quote:read)';
+              document.getElementById('st').textContent = '✅ 富途只读授权成功 (已加密保存至云端账号)';
               if (window.opener && !window.opener.closed) {
                 try {
-                  window.opener.postMessage({ type: 'futu-oauth-done', oauthData: data.oauthData }, window.location.origin);
-                } catch (postErr) {
-                  // storage event in opener will still pick up localStorage change
-                }
+                  window.opener.postMessage({ type: 'futu-oauth-done', scope: data.scope, expiresAtMs: data.expiresAtMs }, window.location.origin);
+                } catch (postErr) {}
                 setTimeout(function(){ window.close(); }, 600);
                 return;
               }

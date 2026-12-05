@@ -1,7 +1,6 @@
 import type { ChartSymbol, MarketPhase, TrackedSymbol, WsConnectionState } from '../shared/types.ts';
 import { isStockSymbol } from '../shared/types.ts';
 import { isUsRegularTradingHour } from '../shared/wsBarAggregator.ts';
-import { getStoredFutuOAuthData } from './apiAuth.ts';
 
 function getFutuWsEndpoint(): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -146,9 +145,8 @@ function pickBestLivePrice(
 }
 
 /**
- * Browser-direct WebSocket push client for `wss://webapi-quote.futunn.com/ws`.
- * Used on stateless backends (Cloudflare Workers) where server-side WS cannot persist across requests.
- * Authenticates via JSON OAuth2 Bearer message using the browser's own `localStorage` token.
+ * Browser WebSocket client connecting exclusively to the same-origin backend proxy (`/api/futu/ws`).
+ * All OAuth token storage, refresh, and upstream `auth` handshakes happen strictly on the backend.
  */
 export class FutuBrowserWsClient {
   private readonly callbacks: FutuBrowserWsCallbacks;
@@ -306,39 +304,20 @@ export class FutuBrowserWsClient {
     }, delayMs);
   }
 
-  private async resolveAccessToken(forceRefresh = false): Promise<string | null> {
-    let data = getStoredFutuOAuthData();
-    if (!data) return null;
-    const nearExpiry = data.expiresAtMs > 0 && Date.now() >= data.expiresAtMs - 60_000;
-    if (forceRefresh || nearExpiry) {
-      try {
-        await fetch('/api/oauth/status');
-        data = getStoredFutuOAuthData();
-      } catch {
-        // fall back to existing token if network blip
-      }
-    }
-    return data?.accessToken ?? null;
-  }
-
   private async connectOnce(forceRefresh = false): Promise<void> {
     if (!this.active) return;
     const seq = ++this.connectSeq;
     this.connecting = true;
-    let token: string | null = null;
     try {
-      token = await this.resolveAccessToken(forceRefresh);
+      if (forceRefresh) {
+        await fetch('/api/oauth/status').catch(() => undefined);
+      }
     } finally {
       if (seq === this.connectSeq) {
         this.connecting = false;
       }
     }
     if (seq !== this.connectSeq || !this.active) return;
-    if (!token) {
-      this.active = false;
-      this.setState('disconnected', '未授权 Futu OAuth');
-      return;
-    }
 
     if (this.ws) {
       try {
@@ -353,7 +332,7 @@ export class FutuBrowserWsClient {
       this.ws = null;
     }
 
-    this.setState('connecting', '连接富途云端 WS...');
+    this.setState('connecting', '连接后端富途 WS 代理...');
 
     try {
       const ws = new WebSocket(getFutuWsEndpoint());
@@ -361,20 +340,8 @@ export class FutuBrowserWsClient {
 
       ws.onopen = () => {
         if (this.ws !== ws || !this.active) return;
-        this.setState('authenticating', '富途 WS 鉴权中...');
-        try {
-          ws.send(
-            JSON.stringify({
-              action: 'auth',
-              data: {
-                auth_type: 'oauth2',
-                authorization: `Bearer ${token}`,
-              },
-            }),
-          );
-        } catch {
-          // onclose will handle reconnect
-        }
+        // Backend `/api/futu/ws` proxy performs OAuth2 authentication upstream; wait for auth ack.
+        this.setState('authenticating', '等待服务端富途 WS 鉴权...');
       };
 
       ws.onmessage = (ev) => {

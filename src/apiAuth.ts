@@ -1,98 +1,47 @@
-export const STORAGE_KEY_FUTU_OAUTH = 'spx-dashboard.futuOAuth.v1';
-const STORAGE_KEY_FUTU_OAUTH_PENDING = 'spx-dashboard.futuOAuthPending.v1';
+const LEGACY_CREDENTIAL_STORAGE_KEYS = [
+  'spx-dashboard.futuOAuth.v1',
+  'spx-dashboard.futuOAuthPending.v1',
+  'spx-dashboard.yehangsheApiKey.v1',
+  'spx-dashboard.yehangsheHeatmapKey.v1',
+  'spx-dashboard.yhsWsPendingBars.v1',
+] as const;
 
-export interface BrowserFutuOAuthData {
-  clientId: string;
-  redirectUri: string;
-  scope: string;
-  accessToken: string;
-  refreshToken: string;
-  expiresAtMs: number;
-  updatedAtMs: number;
+interface StorageLike {
+  removeItem(key: string): void;
 }
 
-export function getStoredFutuOAuth(): string | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_FUTU_OAUTH);
-    return raw && raw.trim().length > 0 ? raw : null;
-  } catch {
-    return null;
-  }
-}
-
-export function getStoredFutuOAuthData(): BrowserFutuOAuthData | null {
-  const raw = getStoredFutuOAuth();
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<BrowserFutuOAuthData>;
-    if (parsed && typeof parsed.accessToken === 'string' && parsed.accessToken.length > 0) {
-      return {
-        clientId: typeof parsed.clientId === 'string' ? parsed.clientId : '',
-        redirectUri: typeof parsed.redirectUri === 'string' ? parsed.redirectUri : '',
-        scope: typeof parsed.scope === 'string' ? parsed.scope : 'quote:read',
-        accessToken: parsed.accessToken,
-        refreshToken: typeof parsed.refreshToken === 'string' ? parsed.refreshToken : '',
-        expiresAtMs: typeof parsed.expiresAtMs === 'number' ? parsed.expiresAtMs : 0,
-        updatedAtMs: typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : 0,
-      };
+/**
+ * Removes any legacy third-party OAuth/API key entries left in `localStorage`
+ * from earlier client-side versions so credentials stay exclusively server-side.
+ */
+export function purgeLegacyBrowserSecrets(storage?: StorageLike | null): void {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof localStorage !== 'undefined'
+        ? localStorage
+        : null;
+  if (!target) return;
+  for (const key of LEGACY_CREDENTIAL_STORAGE_KEYS) {
+    try {
+      target.removeItem(key);
+    } catch {
+      // ignore storage access errors
     }
-  } catch {
-    // ignore malformed storage value
-  }
-  return null;
-}
-
-export function setStoredFutuOAuth(data: unknown): void {
-  try {
-    localStorage.setItem(STORAGE_KEY_FUTU_OAUTH, JSON.stringify(data));
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-export function clearStoredFutuOAuth(): void {
-  try {
-    localStorage.removeItem(STORAGE_KEY_FUTU_OAUTH);
-    localStorage.removeItem(STORAGE_KEY_FUTU_OAUTH_PENDING);
-  } catch {
-    // ignore
-  }
-}
-
-export function savePendingFutuOAuth(pending: unknown): void {
-  try {
-    localStorage.setItem(STORAGE_KEY_FUTU_OAUTH_PENDING, JSON.stringify(pending));
-  } catch {
-    // ignore
-  }
-}
-
-export function loadPendingFutuOAuth(): unknown {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_FUTU_OAUTH_PENDING);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function clearPendingFutuOAuth(): void {
-  try {
-    localStorage.removeItem(STORAGE_KEY_FUTU_OAUTH_PENDING);
-  } catch {
-    // ignore
   }
 }
 
 let interceptorInstalled = false;
 
 /**
- * Wraps `window.fetch` for same-origin `/api/*` requests so Futu OAuth tokens
- * are read solely from browser `localStorage` (`X-Futu-OAuth` header) and any
- * refreshed tokens returned via `X-Futu-OAuth-Refreshed` are saved back locally.
+ * Wraps same-origin `/api/*` fetches to enforce `X-Client-UA` reporting and
+ * automatic reload when the server responds with `401` (`X-Site-Auth-Required: 1`).
+ * Never attaches or persists third-party API keys or OAuth tokens in browser storage.
  */
 export function installApiAuthFetchInterceptor(): void {
-  if (interceptorInstalled || typeof window === 'undefined') return;
+  if (typeof window === 'undefined') return;
+  purgeLegacyBrowserSecrets();
+  if (interceptorInstalled) return;
   interceptorInstalled = true;
   const origFetch = window.fetch.bind(window);
 
@@ -115,10 +64,6 @@ export function installApiAuthFetchInterceptor(): void {
     const headers = new Headers(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    const futuToken = getStoredFutuOAuth();
-    if (futuToken && !headers.has('X-Futu-OAuth')) {
-      headers.set('X-Futu-OAuth', futuToken);
-    }
     if (
       !headers.has('X-Client-UA') &&
       typeof navigator !== 'undefined' &&
@@ -132,14 +77,6 @@ export function installApiAuthFetchInterceptor(): void {
     if (res.status === 401 && res.headers.get('X-Site-Auth-Required') === '1') {
       window.location.reload();
       return res;
-    }
-    const refreshed = res.headers.get('X-Futu-OAuth-Refreshed');
-    if (refreshed) {
-      try {
-        setStoredFutuOAuth(JSON.parse(refreshed));
-      } catch {
-        // ignore invalid refreshed header
-      }
     }
     return res;
   };
