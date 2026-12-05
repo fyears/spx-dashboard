@@ -52,6 +52,7 @@ import type {
   WsIngestResponse,
   YehangsheQuotaInfo,
 } from '../shared/types.ts';
+import { sanitize1mBarSpikes } from '../shared/barSanitizer.ts';
 import { isStockSymbol } from '../shared/types.ts';
 import {
   parseGenericKeyLevels,
@@ -437,7 +438,9 @@ export class MarketEngine {
           this.store.getLatestBars(sym, 2, 5000),
         ]);
         if (bars1m.length > 0) {
-          this.tracks[sym].bars1m = mergeBarsIntoMemory(this.tracks[sym].bars1m, bars1m);
+          const clean1m =
+            sym === 'US.SPY' || sym === 'US.QQQ' ? sanitize1mBarSpikes(bars1m).bars : bars1m;
+          this.tracks[sym].bars1m = mergeBarsIntoMemory(this.tracks[sym].bars1m, clean1m);
         }
         if (barsDaily.length > 0) {
           this.tracks[sym].barsDaily = barsDaily;

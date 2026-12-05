@@ -34,7 +34,9 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 # database_name = "spx-visits-db"
 # database_id = "REPLACE_WITH_YOUR_VISITS_D1_DATABASE_ID"
 
-# Optional permanent R2 bucket for bi-temporal market archive (`npx wrangler r2 bucket create spx-market-archive`):
+# Optional permanent R2 bucket for Medallion Ground-Truth archive v2 (`npx wrangler r2 bucket create spx-market-archive`):
+# Node VPS deployments can access the same R2 bucket via S3 SigV4 env vars:
+#   R2_ACCOUNT_ID (or CF_ACCOUNT_ID), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME
 # [[r2_buckets]]
 # binding = "ARCHIVE_R2"
 # bucket_name = "spx-market-archive"

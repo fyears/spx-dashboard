@@ -1,6 +1,10 @@
+import { decodeHeatmapPayload } from '../shared/heatmapCodec.ts';
+import { getEtClockSnapshot, type EtClockSnapshot } from './marketSchedule.ts';
 import {
   D1_ARCHIVE_STREAMS,
   buildD1ArchiveKey,
+  isDailyD1ArchiveStream,
+  isSnapshotD1ArchiveStream,
   sanitizeArchiveTicker,
   writeDeterministicArchiveBatch,
   type BiTemporalArchiveEntry,
@@ -13,13 +17,21 @@ import { etDateToMidnightEpochSec } from './yehangsheRest.ts';
 export const D1_ARCHIVE_STATE_KV_KEY = 'r2_d1_archive_state_v1';
 
 const DEFAULT_MAX_PARTITIONS = 80;
+const BACKLOG_MAX_PARTITIONS = 120;
 const MIN_MAX_PARTITIONS = 1;
 const MAX_ALLOWED_PARTITIONS = 150;
 const CLOCK_SKEW_SAFETY_MS = 10_000;
 const EXPORT_CONCURRENCY = 4;
+const HEATMAP_EXPORT_CONCURRENCY = 2;
+const EOD_FINALIZE_MINS = 20 * 60 + 30;
 
 export interface D1ArchiveResumeCursor {
   maxU: number;
+  rawSym: string;
+  part: string;
+}
+
+export interface D1ArchivePartitionRef {
   rawSym: string;
   part: string;
 }
@@ -30,14 +42,17 @@ export interface D1ArchiveStreamState {
   lastExportAtMs: number | null;
   lastPartitionsWritten: number;
   lastRowsWritten: number;
+  deferredPartitions?: D1ArchivePartitionRef[];
   partitionDigests?: Record<string, string>;
 }
 
 export interface D1ArchiveGlobalState {
-  version: 1;
+  version: 2;
   lastHourlyCronSlot: string | null;
   lastRunAtMs: number | null;
   fullRunActive: boolean;
+  lastEodFinalizedDate: string | null;
+  eodSweepQueuedDate?: string | null;
   streams: Record<D1ArchiveStreamName, D1ArchiveStreamState>;
 }
 
@@ -88,6 +103,7 @@ export interface HourlyD1ArchiveCronResult {
   skipped: boolean;
   hourSlot: string;
   utcMin: number;
+  eodSweepTriggered?: boolean;
   result?: D1ArchiveExportResult;
 }
 
@@ -165,11 +181,50 @@ interface OpeningGexDbRow {
   updated_at: number;
 }
 
-interface KeyLevelDigestRow {
+interface HeatmapBucketDbRow {
+  ticker: string;
+  interval_sec: number;
+  time_sec: number;
+  session_date: string;
+  expiration: string;
+  dte_td: number;
+  spot_usd: number | null;
+  cell_count: number;
+  codec: number;
+  payload: string;
+  source: string;
+  published_ts_ms: number | null;
+  recv_ts_ms: number | null;
+  updated_at: number;
+}
+
+interface SkewbotPointDbRow {
+  session_date: string;
+  front_expiry: string;
+  time_sec: number;
+  spot: number;
+  payload_json: string;
+  updated_at: number;
+  event_ts_ms: number | null;
+  recv_ts_ms: number | null;
+}
+
+interface InstrumentDbRow {
+  symbol: string;
+  name: string;
+  asset_class: string;
+  underlying: string | null;
+  extended_time: number;
+  tick_size: number;
+  created_at: number;
+}
+
+interface DigestRow {
   raw_sym: string;
   part: string;
   cnt: number;
   max_u: number;
+  extra?: string | null;
 }
 
 interface KeyLevelDbRow {
@@ -190,16 +245,19 @@ function createEmptyStreamState(includeDigests = false): D1ArchiveStreamState {
     lastExportAtMs: null,
     lastPartitionsWritten: 0,
     lastRowsWritten: 0,
+    deferredPartitions: [],
     ...(includeDigests ? { partitionDigests: {} } : {}),
   };
 }
 
-function createDefaultGlobalState(): D1ArchiveGlobalState {
+function createDefaultGlobalState(fullRunActive = false): D1ArchiveGlobalState {
   return {
-    version: 1,
+    version: 2,
     lastHourlyCronSlot: null,
     lastRunAtMs: null,
-    fullRunActive: false,
+    fullRunActive,
+    lastEodFinalizedDate: null,
+    eodSweepQueuedDate: null,
     streams: {
       bars_1m: createEmptyStreamState(),
       bars_1d: createEmptyStreamState(),
@@ -207,6 +265,9 @@ function createDefaultGlobalState(): D1ArchiveGlobalState {
       atm_straddle_1m: createEmptyStreamState(),
       opening_dealer_gex: createEmptyStreamState(),
       key_levels: createEmptyStreamState(true),
+      heatmap_buckets: createEmptyStreamState(),
+      skewbot_points: createEmptyStreamState(),
+      instruments: createEmptyStreamState(true),
     },
   };
 }
@@ -225,6 +286,10 @@ function createEmptyStreamResult(stream: D1ArchiveStreamName, done = true): D1Ar
   };
 }
 
+function isDigestStream(stream: D1ArchiveStreamName): boolean {
+  return stream === 'key_levels' || stream === 'instruments';
+}
+
 function normalizeResumeCursor(raw: unknown): D1ArchiveResumeCursor | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<D1ArchiveResumeCursor>;
@@ -241,15 +306,51 @@ function normalizeResumeCursor(raw: unknown): D1ArchiveResumeCursor | null {
   return null;
 }
 
+function normalizeDeferredPartitions(raw: unknown): D1ArchivePartitionRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: D1ArchivePartitionRef[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<D1ArchivePartitionRef>;
+    if (
+      typeof obj.rawSym !== 'string' ||
+      obj.rawSym.length === 0 ||
+      typeof obj.part !== 'string' ||
+      obj.part.length === 0
+    ) {
+      continue;
+    }
+    const k = `${obj.rawSym}|${obj.part}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({ rawSym: obj.rawSym, part: obj.part });
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+function addDeferredPartition(
+  list: D1ArchivePartitionRef[],
+  rawSym: string,
+  part: string,
+): void {
+  if (!rawSym || !part) return;
+  if (list.some((p) => p.rawSym === rawSym && p.part === part)) return;
+  if (list.length < 500) {
+    list.push({ rawSym, part });
+  }
+}
+
 function normalizeStreamState(
   raw: unknown,
-  isKeyLevels: boolean,
+  hasDigests: boolean,
 ): D1ArchiveStreamState {
-  const base = createEmptyStreamState(isKeyLevels);
+  const base = createEmptyStreamState(hasDigests);
   if (!raw || typeof raw !== 'object') return base;
   const obj = raw as Partial<D1ArchiveStreamState>;
-  const digests: Record<string, string> | undefined = isKeyLevels ? {} : undefined;
-  if (isKeyLevels && obj.partitionDigests && typeof obj.partitionDigests === 'object') {
+  const digests: Record<string, string> | undefined = hasDigests ? {} : undefined;
+  if (hasDigests && obj.partitionDigests && typeof obj.partitionDigests === 'object') {
     for (const [k, v] of Object.entries(obj.partitionDigests)) {
       if (typeof v === 'string') digests![k] = v;
     }
@@ -272,7 +373,8 @@ function normalizeStreamState(
       typeof obj.lastRowsWritten === 'number' && Number.isFinite(obj.lastRowsWritten)
         ? obj.lastRowsWritten
         : 0,
-    ...(isKeyLevels ? { partitionDigests: digests } : {}),
+    deferredPartitions: normalizeDeferredPartitions(obj.deferredPartitions),
+    ...(hasDigests ? { partitionDigests: digests } : {}),
   };
 }
 
@@ -293,14 +395,18 @@ export async function loadD1ArchiveState(db: D1DatabaseLike): Promise<D1ArchiveG
     [D1_ARCHIVE_STATE_KV_KEY],
   );
   const rawJson = rows[0]?.value;
-  if (!rawJson) return createDefaultGlobalState();
+  if (!rawJson) return createDefaultGlobalState(false);
 
   try {
-    const parsed = JSON.parse(rawJson) as Partial<D1ArchiveGlobalState>;
-    const def = createDefaultGlobalState();
+    const parsed = JSON.parse(rawJson) as Partial<D1ArchiveGlobalState> & { version?: number };
+    // Auto-upgrade legacy v1 archive state to v2 so production cleanly emits SHA-256 + 9 streams
+    if (parsed.version !== 2) {
+      return createDefaultGlobalState(true);
+    }
+    const def = createDefaultGlobalState(false);
     const rawStreams = (parsed.streams ?? {}) as Record<string, unknown>;
     for (const stream of D1_ARCHIVE_STREAMS) {
-      def.streams[stream] = normalizeStreamState(rawStreams[stream], stream === 'key_levels');
+      def.streams[stream] = normalizeStreamState(rawStreams[stream], isDigestStream(stream));
     }
     def.lastHourlyCronSlot =
       typeof parsed.lastHourlyCronSlot === 'string' && parsed.lastHourlyCronSlot.length > 0
@@ -311,13 +417,21 @@ export async function loadD1ArchiveState(db: D1DatabaseLike): Promise<D1ArchiveG
         ? parsed.lastRunAtMs
         : null;
     def.fullRunActive = Boolean(parsed.fullRunActive);
+    def.lastEodFinalizedDate =
+      typeof parsed.lastEodFinalizedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastEodFinalizedDate)
+        ? parsed.lastEodFinalizedDate
+        : null;
+    def.eodSweepQueuedDate =
+      typeof parsed.eodSweepQueuedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.eodSweepQueuedDate)
+        ? parsed.eodSweepQueuedDate
+        : null;
     return def;
   } catch {
-    return createDefaultGlobalState();
+    return createDefaultGlobalState(false);
   }
 }
 
-async function saveD1ArchiveState(
+export async function saveD1ArchiveState(
   db: D1DatabaseLike,
   state: D1ArchiveGlobalState,
   nowMs: number,
@@ -340,6 +454,25 @@ function compareDirtyPartition(
 
 function toNumOrNull(val: number | null | undefined): number | null {
   return val !== null && val !== undefined && Number.isFinite(Number(val)) ? Number(val) : null;
+}
+
+export function isPartitionFinalized(
+  stream: D1ArchiveStreamName,
+  part: string,
+  etClock: EtClockSnapshot,
+): boolean {
+  if (isSnapshotD1ArchiveStream(stream)) {
+    return true;
+  }
+  if (isDailyD1ArchiveStream(stream)) {
+    return (
+      part < etClock.dateStr ||
+      (part === etClock.dateStr && etClock.mins >= EOD_FINALIZE_MINS)
+    );
+  }
+  const partYear = Number(part);
+  const curYear = Number(etClock.dateStr.slice(0, 4));
+  return Number.isFinite(partYear) && Number.isFinite(curYear) && partYear < curYear;
 }
 
 function mapBarRowsToEntries(rows: readonly BarDbRow[], ktype: 1 | 2): BiTemporalArchiveEntry[] {
@@ -369,16 +502,33 @@ function mapBarRowsToEntries(rows: readonly BarDbRow[], ktype: 1 | 2): BiTempora
   });
 }
 
+function safeParseJsonOrString(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+interface WatermarkFetchOutput {
+  entries: BiTemporalArchiveEntry[];
+  skippedCount: number;
+}
+
+type WatermarkStreamName = Exclude<D1ArchiveStreamName, 'key_levels' | 'instruments'>;
+
 interface WatermarkStreamSpec {
-  stream: Exclude<D1ArchiveStreamName, 'key_levels'>;
+  stream: WatermarkStreamName;
+  concurrency?: number;
   getDb: (deps: D1ArchiveExporterDeps) => D1DatabaseLike;
   dirtySql: string;
+  eodRecentPartitionsSql?: string;
   fetchEntries: (
     db: D1DatabaseLike,
     rawSym: string,
     part: string,
     openMinuteCutoffSec: number,
-  ) => Promise<BiTemporalArchiveEntry[]>;
+  ) => Promise<WatermarkFetchOutput>;
 }
 
 const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
@@ -392,16 +542,32 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
       GROUP BY symbol, trade_date
       ORDER BY max_u ASC, symbol ASC, trade_date ASC
     `,
+    eodRecentPartitionsSql: `
+      SELECT DISTINCT symbol AS raw_sym, trade_date AS part
+      FROM bars
+      WHERE ktype = 1 AND trade_date >= ? AND trade_date <= ?
+      ORDER BY symbol ASC, trade_date ASC
+    `,
     async fetchEntries(db, rawSym, part, openMinuteCutoffSec) {
-      const rows = await queryAll<BarDbRow>(
-        db,
-        `SELECT symbol, ktype, time_sec, trade_date, open, high, low, close, volume, source, updated_at, recv_ts_ms
-         FROM bars
-         WHERE symbol = ? AND ktype = 1 AND trade_date = ? AND source NOT LIKE '%-partial' AND time_sec < ?
-         ORDER BY time_sec ASC`,
-        [rawSym, part, openMinuteCutoffSec],
-      );
-      return mapBarRowsToEntries(rows, 1);
+      const [rows, skipRows] = await Promise.all([
+        queryAll<BarDbRow>(
+          db,
+          `SELECT symbol, ktype, time_sec, trade_date, open, high, low, close, volume, source, updated_at, recv_ts_ms
+           FROM bars
+           WHERE symbol = ? AND ktype = 1 AND trade_date = ? AND source NOT LIKE '%-partial' AND time_sec < ?
+           ORDER BY time_sec ASC`,
+          [rawSym, part, openMinuteCutoffSec],
+        ),
+        queryAll<{ cnt: number }>(
+          db,
+          `SELECT COUNT(*) AS cnt
+           FROM bars
+           WHERE symbol = ? AND ktype = 1 AND trade_date = ? AND (source LIKE '%-partial' OR time_sec >= ?)`,
+          [rawSym, part, openMinuteCutoffSec],
+        ),
+      ]);
+      const skippedCount = Number(skipRows[0]?.cnt ?? 0);
+      return { entries: mapBarRowsToEntries(rows, 1), skippedCount };
     },
   },
   {
@@ -423,7 +589,7 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
          ORDER BY time_sec ASC`,
         [rawSym, `${part}-01-01`, `${part}-12-31`],
       );
-      return mapBarRowsToEntries(rows, 2);
+      return { entries: mapBarRowsToEntries(rows, 2), skippedCount: 0 };
     },
   },
   {
@@ -445,7 +611,7 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
          ORDER BY trade_date ASC`,
         [rawSym, `${part}-01-01`, `${part}-12-31`],
       );
-      return rows.map((r) => {
+      const entries = rows.map((r) => {
         const ticker = sanitizeArchiveTicker(r.index_symbol);
         const updatedAt = Number(r.updated_at);
         const eventTsMs = etDateToMidnightEpochSec(r.trade_date) * 1000;
@@ -466,6 +632,7 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
         };
         return { line: JSON.stringify(payload), eventTsMs, recvTsMs, ticker };
       });
+      return { entries, skippedCount: 0 };
     },
   },
   {
@@ -478,6 +645,12 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
       GROUP BY ticker, session_date
       ORDER BY max_u ASC, ticker ASC, session_date ASC
     `,
+    eodRecentPartitionsSql: `
+      SELECT DISTINCT ticker AS raw_sym, session_date AS part
+      FROM atm_straddle_1m
+      WHERE session_date >= ? AND session_date <= ?
+      ORDER BY ticker ASC, session_date ASC
+    `,
     async fetchEntries(db, rawSym, part) {
       const rows = await queryAll<StraddleDbRow>(
         db,
@@ -487,7 +660,7 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
          ORDER BY time_sec ASC`,
         [rawSym, part],
       );
-      return rows.map((r) => {
+      const entries = rows.map((r) => {
         const ticker = sanitizeArchiveTicker(r.ticker);
         const timeSec = Number(r.time_sec);
         const updatedAt = Number(r.updated_at);
@@ -511,6 +684,7 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
         };
         return { line: JSON.stringify(payload), eventTsMs, recvTsMs, ticker };
       });
+      return { entries, skippedCount: 0 };
     },
   },
   {
@@ -535,7 +709,7 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
          ORDER BY session_date ASC`,
         [rawSym, `${part}-01-01`, `${part}-12-31`],
       );
-      return rows.map((r) => {
+      const entries = rows.map((r) => {
         const ticker = sanitizeArchiveTicker(r.ticker);
         const updatedAt = Number(r.updated_at);
         const parsedSnap = r.snapshot_at ? Date.parse(r.snapshot_at) : NaN;
@@ -570,11 +744,116 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
         };
         return { line: JSON.stringify(payload), eventTsMs, recvTsMs, ticker };
       });
+      return { entries, skippedCount: 0 };
+    },
+  },
+  {
+    stream: 'heatmap_buckets',
+    concurrency: HEATMAP_EXPORT_CONCURRENCY,
+    getDb: (deps) => deps.heatmapDb ?? deps.db,
+    dirtySql: `
+      SELECT ticker AS raw_sym, session_date AS part, MAX(updated_at) AS max_u
+      FROM heatmap_buckets
+      WHERE updated_at > ? AND updated_at <= ?
+      GROUP BY ticker, session_date
+      ORDER BY max_u ASC, ticker ASC, session_date ASC
+    `,
+    eodRecentPartitionsSql: `
+      SELECT DISTINCT ticker AS raw_sym, session_date AS part
+      FROM heatmap_buckets
+      WHERE session_date >= ? AND session_date <= ?
+      ORDER BY ticker ASC, session_date ASC
+    `,
+    async fetchEntries(db, rawSym, part) {
+      const rows = await queryAll<HeatmapBucketDbRow>(
+        db,
+        `SELECT ticker, interval_sec, time_sec, session_date, expiration, dte_td,
+                spot_usd, cell_count, codec, payload, source, published_ts_ms, recv_ts_ms, updated_at
+         FROM heatmap_buckets
+         WHERE ticker = ? AND session_date = ?
+         ORDER BY interval_sec ASC, time_sec ASC, expiration ASC`,
+        [rawSym, part],
+      );
+      const entries: BiTemporalArchiveEntry[] = [];
+      for (const r of rows) {
+        const ticker = sanitizeArchiveTicker(r.ticker);
+        const timeSec = Number(r.time_sec);
+        const updatedAt = Number(r.updated_at);
+        const publishedTsMs = toNumOrNull(r.published_ts_ms);
+        const eventTsMs = publishedTsMs ?? timeSec * 1000;
+        const recvTsMs = toNumOrNull(r.recv_ts_ms) ?? updatedAt;
+        const cells = r.payload ? await decodeHeatmapPayload(Number(r.codec), r.payload) : [];
+        const payload = {
+          ticker,
+          interval_sec: Number(r.interval_sec),
+          time_sec: timeSec,
+          session_date: r.session_date,
+          expiration: r.expiration,
+          dte_td: Number(r.dte_td),
+          spot_usd: toNumOrNull(r.spot_usd),
+          cell_count: Number(r.cell_count || cells.length),
+          source: r.source,
+          published_ts_ms: publishedTsMs,
+          updated_at: updatedAt,
+          event_ts_ms: eventTsMs,
+          recv_ts_ms: recvTsMs,
+          cells,
+        };
+        entries.push({ line: JSON.stringify(payload), eventTsMs, recvTsMs, ticker });
+      }
+      return { entries, skippedCount: 0 };
+    },
+  },
+  {
+    stream: 'skewbot_points',
+    getDb: (deps) => deps.db,
+    dirtySql: `
+      SELECT 'SPX' AS raw_sym, session_date AS part, MAX(updated_at) AS max_u
+      FROM skewbot_points
+      WHERE updated_at > ? AND updated_at <= ?
+      GROUP BY session_date
+      ORDER BY max_u ASC, session_date ASC
+    `,
+    eodRecentPartitionsSql: `
+      SELECT DISTINCT 'SPX' AS raw_sym, session_date AS part
+      FROM skewbot_points
+      WHERE session_date >= ? AND session_date <= ?
+      ORDER BY session_date ASC
+    `,
+    async fetchEntries(db, _rawSym, part) {
+      const rows = await queryAll<SkewbotPointDbRow>(
+        db,
+        `SELECT session_date, front_expiry, time_sec, spot, payload_json, updated_at, event_ts_ms, recv_ts_ms
+         FROM skewbot_points
+         WHERE session_date = ?
+         ORDER BY front_expiry ASC, time_sec ASC`,
+        [part],
+      );
+      const entries = rows.map((r) => {
+        const ticker = 'SPX';
+        const timeSec = Number(r.time_sec);
+        const updatedAt = Number(r.updated_at);
+        const eventTsMs = toNumOrNull(r.event_ts_ms) ?? timeSec * 1000;
+        const recvTsMs = toNumOrNull(r.recv_ts_ms) ?? updatedAt;
+        const payload = {
+          ticker,
+          session_date: r.session_date,
+          front_expiry: r.front_expiry,
+          time_sec: timeSec,
+          spot: Number(r.spot),
+          payload: safeParseJsonOrString(r.payload_json),
+          updated_at: updatedAt,
+          event_ts_ms: eventTsMs,
+          recv_ts_ms: recvTsMs,
+        };
+        return { line: JSON.stringify(payload), eventTsMs, recvTsMs, ticker };
+      });
+      return { entries, skippedCount: 0 };
     },
   },
 ];
 
-const WATERMARK_SPEC_MAP = new Map<D1ArchiveStreamName, WatermarkStreamSpec>(
+const WATERMARK_SPEC_MAP = new Map<WatermarkStreamName, WatermarkStreamSpec>(
   WATERMARK_STREAM_SPECS.map((s) => [s.stream, s]),
 );
 
@@ -587,10 +866,12 @@ async function runWatermarkStream(
     cutoffMs: number;
     openMinuteCutoffSec: number;
     nowMs: number;
+    etClock: EtClockSnapshot;
     source: string;
   },
 ): Promise<D1ArchiveStreamResult> {
   const db = spec.getDb(deps);
+  const deferredQueue = normalizeDeferredPartitions(streamState.deferredPartitions);
   const rawDirty = await queryAll<DirtyPartitionRow>(db, spec.dirtySql, [
     streamState.watermarkMs,
     opts.cutoffMs,
@@ -601,72 +882,113 @@ async function runWatermarkStream(
     part: r.part,
     maxU: Number(r.max_u),
   }));
-  const pending = cursor
+  const pendingWatermark = cursor
     ? normalized.filter((d) => compareDirtyPartition(d, cursor) > 0)
     : normalized;
 
   const result = createEmptyStreamResult(spec.stream, true);
-  result.dirtyPartitions = pending.length;
+  const uniquePendingKeys = new Set<string>();
+  for (const d of deferredQueue) uniquePendingKeys.add(`${d.rawSym}|${d.part}`);
+  for (const p of pendingWatermark) uniquePendingKeys.add(`${p.rawSym}|${p.part}`);
+  result.dirtyPartitions = uniquePendingKeys.size;
 
-  if (pending.length === 0) {
+  if (deferredQueue.length === 0 && pendingWatermark.length === 0) {
+    streamState.deferredPartitions = [];
     streamState.resumeCursor = null;
     streamState.watermarkMs = Math.max(streamState.watermarkMs, opts.cutoffMs);
     return result;
   }
 
-  const slice = pending.slice(0, opts.budget);
-  const truncated = slice.length < pending.length;
+  // Phase 1: Drain deferred partitions first (keeps watermark resumeCursor independent)
+  let remainingBudget = opts.budget;
+  const deferredSlice = deferredQueue.slice(0, remainingBudget);
+  const remainingDeferred = deferredQueue.slice(deferredSlice.length);
+  const nextDeferred: D1ArchivePartitionRef[] = [...remainingDeferred];
+  remainingBudget = Math.max(0, remainingBudget - deferredSlice.length);
 
-  for (let i = 0; i < slice.length; i += EXPORT_CONCURRENCY) {
-    const chunk = slice.slice(i, i + EXPORT_CONCURRENCY);
-    const written = await Promise.all(
+  // Skip re-exporting watermark items we are already draining via deferredSlice in this pass
+  const drainedInDeferred = new Set(deferredSlice.map((d) => `${d.rawSym}|${d.part}`));
+  const pendingFiltered = pendingWatermark.filter(
+    (p) => !drainedInDeferred.has(`${p.rawSym}|${p.part}`),
+  );
+  const watermarkSlice = remainingBudget > 0 ? pendingFiltered.slice(0, remainingBudget) : [];
+  const truncatedWatermark = watermarkSlice.length < pendingFiltered.length;
+
+  const toProcess: Array<{ rawSym: string; part: string }> = [
+    ...deferredSlice,
+    ...watermarkSlice,
+  ];
+  const concurrency = spec.concurrency ?? EXPORT_CONCURRENCY;
+
+  for (let i = 0; i < toProcess.length; i += concurrency) {
+    const chunk = toProcess.slice(i, i + concurrency);
+    const chunkOut = await Promise.all(
       chunk.map(async (item) => {
-        const entries = await spec.fetchEntries(
+        const fetched = await spec.fetchEntries(
           db,
           item.rawSym,
           item.part,
           opts.openMinuteCutoffSec,
         );
-        if (entries.length === 0) {
+        if (fetched.skippedCount > 0) {
+          addDeferredPartition(nextDeferred, item.rawSym, item.part);
+        }
+        if (fetched.entries.length === 0) {
+          if (fetched.skippedCount === 0 && typeof deps.bucket.delete === 'function') {
+            const staleKey = buildD1ArchiveKey(spec.stream, item.rawSym, item.part);
+            await deps.bucket.delete(staleKey).catch(() => undefined);
+            return { kind: 'deleted' as const, key: staleKey };
+          }
           return null;
         }
-        return writeDeterministicArchiveBatch(
+        const finalized = isPartitionFinalized(spec.stream, item.part, opts.etClock);
+        const w = await writeDeterministicArchiveBatch(
           deps.bucket,
           spec.stream,
           item.rawSym,
           item.part,
-          entries,
-          { nowMs: opts.nowMs, source: opts.source },
+          fetched.entries,
+          { nowMs: opts.nowMs, source: opts.source, finalized },
         );
+        return { kind: 'written' as const, w };
       }),
     );
-    for (const w of written) {
-      if (w && w.count > 0) {
+
+    for (const entry of chunkOut) {
+      if (!entry) continue;
+      if (entry.kind === 'deleted') {
+        result.partitionsDeleted += 1;
+        result.keys.push(entry.key);
+      } else if (entry.w.count > 0) {
         result.partitionsWritten += 1;
-        result.rowsWritten += w.count;
-        result.rawBytes += w.rawBytes;
-        result.gzBytes += w.gzBytes;
-        result.keys.push(w.key);
+        result.rowsWritten += entry.w.count;
+        result.rawBytes += entry.w.rawBytes;
+        result.gzBytes += entry.w.gzBytes;
+        result.keys.push(entry.w.key);
       }
     }
   }
 
+  streamState.deferredPartitions = nextDeferred;
   streamState.lastExportAtMs = opts.nowMs;
   streamState.lastPartitionsWritten = result.partitionsWritten;
   streamState.lastRowsWritten = result.rowsWritten;
 
-  if (truncated) {
-    const last = slice[slice.length - 1]!;
-    streamState.resumeCursor = {
-      maxU: last.maxU,
-      rawSym: last.rawSym,
-      part: last.part,
-    };
+  if (truncatedWatermark) {
+    const lastWm = watermarkSlice[watermarkSlice.length - 1];
+    if (lastWm) {
+      streamState.resumeCursor = {
+        maxU: lastWm.maxU,
+        rawSym: lastWm.rawSym,
+        part: lastWm.part,
+      };
+    }
     result.done = false;
   } else {
     streamState.resumeCursor = null;
     streamState.watermarkMs = Math.max(streamState.watermarkMs, opts.cutoffMs);
-    result.done = true;
+    // If deferred items were left un-processed due to budget exhaustion, caller must continue
+    result.done = remainingDeferred.length === 0;
   }
 
   return result;
@@ -675,9 +997,9 @@ async function runWatermarkStream(
 async function runKeyLevelsStream(
   deps: D1ArchiveExporterDeps,
   streamState: D1ArchiveStreamState,
-  opts: { budget: number; cutoffMs: number; nowMs: number; source: string },
+  opts: { budget: number; cutoffMs: number; nowMs: number; etClock: EtClockSnapshot; source: string },
 ): Promise<D1ArchiveStreamResult> {
-  const digestRows = await queryAll<KeyLevelDigestRow>(
+  const digestRows = await queryAll<DigestRow>(
     deps.db,
     `SELECT symbol AS raw_sym, substr(trade_date, 1, 4) AS part, COUNT(*) AS cnt, MAX(updated_at) AS max_u
      FROM key_levels
@@ -796,7 +1118,11 @@ async function runKeyLevelsStream(
             op.rawSym,
             op.part,
             entries,
-            { nowMs: opts.nowMs, source: opts.source },
+            {
+              nowMs: opts.nowMs,
+              source: opts.source,
+              finalized: isPartitionFinalized('key_levels', op.part, opts.etClock),
+            },
           );
           if (w.count > 0) {
             result.partitionsWritten += 1;
@@ -830,9 +1156,134 @@ async function runKeyLevelsStream(
   return result;
 }
 
+async function runInstrumentsStream(
+  deps: D1ArchiveExporterDeps,
+  streamState: D1ArchiveStreamState,
+  opts: { budget: number; cutoffMs: number; nowMs: number; source: string },
+): Promise<D1ArchiveStreamResult> {
+  const rows = await queryAll<InstrumentDbRow>(
+    deps.db,
+    `SELECT symbol, name, asset_class, underlying, extended_time, tick_size, created_at
+     FROM instruments
+     ORDER BY symbol ASC`,
+  );
+
+  const result = createEmptyStreamResult('instruments', true);
+  const digestKey = 'ALL|snapshot';
+  const prevDigest = streamState.partitionDigests?.[digestKey] ?? null;
+
+  if (rows.length === 0) {
+    if (prevDigest && typeof deps.bucket.delete === 'function') {
+      const key = buildD1ArchiveKey('instruments', 'ALL', 'snapshot');
+      await deps.bucket.delete(key).catch(() => undefined);
+      result.partitionsDeleted = 1;
+      result.keys.push(key);
+    }
+    streamState.partitionDigests = {};
+    streamState.resumeCursor = null;
+    streamState.watermarkMs = Math.max(streamState.watermarkMs, opts.cutoffMs);
+    return result;
+  }
+
+  const digest = rows
+    .map((r) => `${r.symbol}:${r.extended_time}:${r.tick_size}:${r.created_at}`)
+    .join(',');
+
+  if (prevDigest === digest) {
+    streamState.resumeCursor = null;
+    streamState.watermarkMs = Math.max(streamState.watermarkMs, opts.cutoffMs);
+    return result;
+  }
+
+  result.dirtyPartitions = 1;
+  if (opts.budget <= 0) {
+    result.done = false;
+    return result;
+  }
+
+  const entries: BiTemporalArchiveEntry[] = rows.map((r) => {
+    const createdAt = Number(r.created_at);
+    const payload = {
+      symbol: r.symbol,
+      name: r.name,
+      asset_class: r.asset_class,
+      underlying: r.underlying,
+      extended_time: Number(r.extended_time),
+      tick_size: Number(r.tick_size),
+      created_at: createdAt,
+      event_ts_ms: createdAt,
+      recv_ts_ms: createdAt,
+    };
+    return { line: JSON.stringify(payload), eventTsMs: createdAt, recvTsMs: createdAt, ticker: 'ALL' };
+  });
+
+  const w = await writeDeterministicArchiveBatch(
+    deps.bucket,
+    'instruments',
+    'ALL',
+    'snapshot',
+    entries,
+    { nowMs: opts.nowMs, source: opts.source, finalized: true },
+  );
+  if (w.count > 0) {
+    result.partitionsWritten = 1;
+    result.rowsWritten = w.count;
+    result.rawBytes = w.rawBytes;
+    result.gzBytes = w.gzBytes;
+    result.keys.push(w.key);
+  }
+
+  streamState.partitionDigests = { [digestKey]: digest };
+  streamState.lastExportAtMs = opts.nowMs;
+  streamState.lastPartitionsWritten = result.partitionsWritten;
+  streamState.lastRowsWritten = result.rowsWritten;
+  streamState.resumeCursor = null;
+  streamState.watermarkMs = Math.max(streamState.watermarkMs, opts.cutoffMs);
+  return result;
+}
+
+function subtractCalendarDays(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y!, m! - 1, d!));
+  dt.setUTCDate(dt.getUTCDate() - days);
+  return dt.toISOString().slice(0, 10);
+}
+
+async function queueEodFinalizationPartitions(
+  deps: D1ArchiveExporterDeps,
+  state: D1ArchiveGlobalState,
+  todayEt: string,
+): Promise<void> {
+  const fromDate = subtractCalendarDays(todayEt, 3);
+  const dailyStreams: WatermarkStreamName[] = [
+    'bars_1m',
+    'atm_straddle_1m',
+    'heatmap_buckets',
+    'skewbot_points',
+  ];
+  await Promise.all(
+    dailyStreams.map(async (stream) => {
+      const spec = WATERMARK_SPEC_MAP.get(stream);
+      if (!spec?.eodRecentPartitionsSql) return;
+      const db = spec.getDb(deps);
+      const rows = await queryAll<{ raw_sym: string; part: string }>(
+        db,
+        spec.eodRecentPartitionsSql,
+        [fromDate, todayEt],
+      );
+      const list = normalizeDeferredPartitions(state.streams[stream].deferredPartitions);
+      for (const r of rows) {
+        addDeferredPartition(list, r.raw_sym, r.part);
+      }
+      state.streams[stream].deferredPartitions = list;
+    }),
+  );
+  state.eodSweepQueuedDate = todayEt;
+}
+
 /**
  * Exports changed D1 partitions (or full history when `mode='full'`) into deterministic
- * gzipped NDJSON files in R2, updating `r2_d1_archive_state_v1` in `kv_store`.
+ * gzipped NDJSON files in R2 with SHA-256 & finalization metadata, updating `r2_d1_archive_state_v1`.
  */
 export async function exportD1ArchiveToR2(
   deps: D1ArchiveExporterDeps,
@@ -840,6 +1291,7 @@ export async function exportD1ArchiveToR2(
 ): Promise<D1ArchiveExportResult> {
   const mode: 'incremental' | 'full' = opts?.mode === 'full' ? 'full' : 'incremental';
   const nowMs = typeof opts?.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const etClock = getEtClockSnapshot(nowMs);
   const maxPartitionsRaw = opts?.maxPartitions ?? DEFAULT_MAX_PARTITIONS;
   const maxPartitions = Math.max(
     MIN_MAX_PARTITIONS,
@@ -863,7 +1315,8 @@ export async function exportD1ArchiveToR2(
     for (const s of targetStreams) {
       state.streams[s].watermarkMs = 0;
       state.streams[s].resumeCursor = null;
-      if (s === 'key_levels') {
+      state.streams[s].deferredPartitions = [];
+      if (isDigestStream(s)) {
         state.streams[s].partitionDigests = {};
       }
     }
@@ -896,21 +1349,37 @@ export async function exportD1ArchiveToR2(
     }
 
     const streamState = state.streams[stream];
-    const res =
-      stream === 'key_levels'
-        ? await runKeyLevelsStream(deps, streamState, {
-            budget: remainingBudget,
-            cutoffMs,
-            nowMs,
-            source,
-          })
-        : await runWatermarkStream(WATERMARK_SPEC_MAP.get(stream)!, deps, streamState, {
-            budget: remainingBudget,
-            cutoffMs,
-            openMinuteCutoffSec,
-            nowMs,
-            source,
-          });
+    let res: D1ArchiveStreamResult;
+    if (stream === 'key_levels') {
+      res = await runKeyLevelsStream(deps, streamState, {
+        budget: remainingBudget,
+        cutoffMs,
+        nowMs,
+        etClock,
+        source,
+      });
+    } else if (stream === 'instruments') {
+      res = await runInstrumentsStream(deps, streamState, {
+        budget: remainingBudget,
+        cutoffMs,
+        nowMs,
+        source,
+      });
+    } else {
+      res = await runWatermarkStream(
+        WATERMARK_SPEC_MAP.get(stream)!,
+        deps,
+        streamState,
+        {
+          budget: remainingBudget,
+          cutoffMs,
+          openMinuteCutoffSec,
+          nowMs,
+          etClock,
+          source,
+        },
+      );
+    }
 
     streamResults[stream] = res;
     const opsUsed = res.partitionsWritten + res.partitionsDeleted;
@@ -954,8 +1423,9 @@ export async function exportD1ArchiveToR2(
 }
 
 /**
- * Hourly Cron entrypoint (`:15` past every hour under the 15-minute cron trigger).
- * Skips idle ticks outside the hourly window unless a previous capped batch left a backlog.
+ * Hourly Cron entrypoint (`:15` past every hour under the 15-minute cron trigger) plus
+ * automatic daily EOD convergence sweep at/after `20:30 ET` so closed days get `finalized=true`.
+ * Skips idle ticks outside scheduled windows unless a previous capped batch left a backlog.
  */
 export async function runHourlyD1ArchiveIfDue(
   deps: D1ArchiveExporterDeps,
@@ -964,27 +1434,47 @@ export async function runHourlyD1ArchiveIfDue(
   const dt = new Date(scheduledMs);
   const utcMin = dt.getUTCMinutes();
   const hourSlot = dt.toISOString().slice(0, 13);
+  const etClock = getEtClockSnapshot(scheduledMs);
 
   const state = await loadD1ArchiveState(deps.db);
+  const eodDue =
+    etClock.mins >= EOD_FINALIZE_MINS && state.lastEodFinalizedDate !== etClock.dateStr;
+  let eodSweepTriggered = false;
+
+  if (eodDue && state.eodSweepQueuedDate !== etClock.dateStr) {
+    await queueEodFinalizationPartitions(deps, state, etClock.dateStr);
+    await saveD1ArchiveState(deps.db, state, scheduledMs);
+    eodSweepTriggered = true;
+  }
+
   const hasPendingBacklog =
     state.fullRunActive ||
+    eodDue ||
     Object.values(state.streams).some((s) => s.resumeCursor !== null);
 
   if (!hasPendingBacklog && (utcMin < 15 || state.lastHourlyCronSlot === hourSlot)) {
     return { skipped: true, hourSlot, utcMin };
   }
 
+  const maxPartitions = hasPendingBacklog ? BACKLOG_MAX_PARTITIONS : DEFAULT_MAX_PARTITIONS;
   const result = await exportD1ArchiveToR2(deps, {
     mode: 'incremental',
-    maxPartitions: DEFAULT_MAX_PARTITIONS,
-    source: 'd1-hourly-archive',
+    maxPartitions,
+    source: eodDue ? 'd1-eod-finalizer' : 'd1-hourly-archive',
     nowMs: scheduledMs,
   });
 
   if (result.done && utcMin >= 15) {
     result.state.lastHourlyCronSlot = hourSlot;
+  }
+  if (result.done && eodDue) {
+    result.state.lastEodFinalizedDate = etClock.dateStr;
+    result.state.eodSweepQueuedDate = null;
+    eodSweepTriggered = true;
+  }
+  if (result.done && (utcMin >= 15 || eodDue)) {
     await saveD1ArchiveState(deps.db, result.state, scheduledMs);
   }
 
-  return { skipped: false, hourSlot, utcMin, result };
+  return { skipped: false, hourSlot, utcMin, eodSweepTriggered, result };
 }

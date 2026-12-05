@@ -166,5 +166,7 @@ sequenceDiagram
 | `CF_ACCOUNT_ID` / `CF_API_TOKEN` / `CF_D1_DATABASE_ID` | Node VPS / CLI | 令 Node 服务或 `backfill-range.ts` 切换为远程 Cloudflare D1 HTTP API | 未全设则使用本地 `data/market.db` | **机密 (Env)** |
 | `CF_HEATMAP_D1_DATABASE_ID` / `CF_VISITS_D1_DATABASE_ID` | Node VPS | 远程 Heatmap / Visits 独立 D1 库 ID（Heatmap 未设时回退 `CF_D1_DATABASE_ID`） | 本地 `data/heatmap.db` / `data/visits.db` | 配置 / ID |
 | `DISABLE_FUTU_AUTO_SYNC` | Node VPS | 设为 `'1'` 时禁止 Node 启动时自动连 Futu WS 与 30s Straddle/MarketState 定时同步 | 未启用 | 运维开关 |
+| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_ACCOUNT_ID` | Node VPS / CLI | 通过 S3 SigV4 API 读写 `ARCHIVE_R2`（`R2_ACCOUNT_ID` 可回退 `CF_ACCOUNT_ID`，也可用 `R2_ENDPOINT` 与 `R2_BUCKET_NAME`） | 未全配则 Node R2 归档禁用 | **最高机密 (Env)** |
+| `DISABLE_R2_AUTO_SYNC` | Node VPS | 设为 `'1'` 时禁止 Node 启动 15 分钟自动 R2 收敛定时任务（仍保留手动 `/api/archive/*` 与 CLI） | 未启用 | 运维开关 |
 | `YEHANGSHE_API_KEY` / `NIGHTWATCH_API_KEY` | CLI 脚本 | 仅供 `scripts/*.py` 与 `scripts/yehangshe-heatmap.ts` 离线下载脚本读取 | 空 | **机密 (Env)** |
 | `.futu-dashboard-auth.json` | CLI 回填脚本 | `scripts/backfill-range.ts` 本地 OAuth Token 文件（`mode: 0o600`） | 不存在则未授权 | **机密文件 (Gitignored)** |

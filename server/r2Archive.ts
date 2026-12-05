@@ -1,16 +1,19 @@
 /**
- * Pure Web-Standards Bi-Temporal R2 Archive Writer.
- * Compresses NDJSON batches via Web Standard `CompressionStream('gzip')` and stores them
- * partitioned by stream/ticker/ET-date/ET-hour with `event_ts_ms` & `recv_ts_ms` bounds
- * for zero-lookahead backtesting.
+ * Pure Web-Standards Bi-Temporal R2 Archive Writer & Ground-Truth Codec.
+ * Compresses canonical NDJSON batches via Web Standard `CompressionStream('gzip')`, computes
+ * SHA-256 integrity digests, and stores objects in `raw` streaming or `curated` deterministic
+ * converged partitions with `event_ts_ms` & `recv_ts_ms` bounds for zero-lookahead backtesting.
  */
 
-export interface R2ObjectBodyLike {
+export interface R2ObjectHeadLike {
   key: string;
   size: number;
   uploaded?: Date;
   httpMetadata?: { contentType?: string; contentEncoding?: string };
   customMetadata?: Record<string, string>;
+}
+
+export interface R2ObjectBodyLike extends R2ObjectHeadLike {
   body?: ReadableStream<Uint8Array> | null;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
@@ -36,6 +39,7 @@ export interface R2BucketLike {
     },
   ): Promise<unknown>;
   get(key: string): Promise<R2ObjectBodyLike | null>;
+  head?(key: string): Promise<R2ObjectHeadLike | null>;
   list(options?: {
     prefix?: string;
     limit?: number;
@@ -65,13 +69,20 @@ export function isLegacyArchiveKey(key: string): boolean {
 
 export type ArchiveStreamName = 'nbbo' | 'flow' | 'ticks' | 'heatmap' | 'skewbot';
 
+export type CuratedRawStreamName = 'nbbo' | 'flow' | 'ticks';
+
+export const CURATED_RAW_STREAMS: readonly CuratedRawStreamName[] = ['nbbo', 'flow', 'ticks'];
+
 export type D1ArchiveStreamName =
   | 'bars_1m'
   | 'bars_1d'
   | 'daily_mappings'
   | 'atm_straddle_1m'
   | 'opening_dealer_gex'
-  | 'key_levels';
+  | 'key_levels'
+  | 'heatmap_buckets'
+  | 'skewbot_points'
+  | 'instruments';
 
 export const D1_ARCHIVE_STREAMS: readonly D1ArchiveStreamName[] = [
   'bars_1m',
@@ -80,18 +91,40 @@ export const D1_ARCHIVE_STREAMS: readonly D1ArchiveStreamName[] = [
   'atm_straddle_1m',
   'opening_dealer_gex',
   'key_levels',
+  'heatmap_buckets',
+  'skewbot_points',
+  'instruments',
 ];
 
 export type AnyArchiveStreamName = ArchiveStreamName | D1ArchiveStreamName;
 
+export const GROUND_TRUTH_MANIFEST_KEY = '_manifests/ground-truth-latest.json';
+
 const DAILY_D1_ARCHIVE_KEY_RE =
-  /^(bars_1m|atm_straddle_1m)\/([A-Z0-9._-]{1,24})\/(\d{4}-\d{2}-\d{2})\/(bars_1m|atm_straddle_1m)-([A-Z0-9._-]{1,24})-(\d{8})\.ndjson\.gz$/;
+  /^(bars_1m|atm_straddle_1m|heatmap_buckets|skewbot_points)\/([A-Z0-9._-]{1,24})\/(\d{4}-\d{2}-\d{2})\/(bars_1m|atm_straddle_1m|heatmap_buckets|skewbot_points)-([A-Z0-9._-]{1,24})-(\d{8})\.ndjson\.gz$/;
 
 const YEARLY_D1_ARCHIVE_KEY_RE =
   /^(bars_1d|daily_mappings|opening_dealer_gex|key_levels)\/([A-Z0-9._-]{1,24})\/(\d{4})\/(bars_1d|daily_mappings|opening_dealer_gex|key_levels)-([A-Z0-9._-]{1,24})-(\d{4})\.ndjson\.gz$/;
 
+const SNAPSHOT_D1_ARCHIVE_KEY_RE =
+  /^instruments\/([A-Z0-9._-]{1,24})\/snapshot\/instruments-([A-Z0-9._-]{1,24})-snapshot\.ndjson\.gz$/;
+
+const CURATED_RAW_KEY_RE =
+  /^curated\/(nbbo|flow|ticks)\/([A-Z0-9._-]{1,24})\/(\d{4}-\d{2}-\d{2})\/(nbbo|flow|ticks)-([A-Z0-9._-]{1,24})-(\d{8})\.ndjson\.gz$/;
+
+const MANIFEST_DAILY_KEY_RE = /^_manifests\/daily\/\d{4}-\d{2}-\d{2}\.json$/;
+
 export function isDailyD1ArchiveStream(stream: D1ArchiveStreamName): boolean {
-  return stream === 'bars_1m' || stream === 'atm_straddle_1m';
+  return (
+    stream === 'bars_1m' ||
+    stream === 'atm_straddle_1m' ||
+    stream === 'heatmap_buckets' ||
+    stream === 'skewbot_points'
+  );
+}
+
+export function isSnapshotD1ArchiveStream(stream: D1ArchiveStreamName): boolean {
+  return stream === 'instruments';
 }
 
 export function buildD1ArchiveKey(
@@ -100,6 +133,12 @@ export function buildD1ArchiveKey(
   partition: string,
 ): string {
   const cleanTicker = sanitizeArchiveTicker(ticker);
+  if (isSnapshotD1ArchiveStream(stream)) {
+    if (partition !== 'snapshot') {
+      throw new Error(`Invalid snapshot D1 archive partition for ${stream}: ${partition}`);
+    }
+    return `instruments/${cleanTicker}/snapshot/instruments-${cleanTicker}-snapshot.ndjson.gz`;
+  }
   if (isDailyD1ArchiveStream(stream)) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(partition)) {
       throw new Error(`Invalid daily D1 archive partition for ${stream}: ${partition}`);
@@ -126,7 +165,38 @@ export function isValidD1ArchiveKey(key: string): boolean {
   if (yearly) {
     return yearly[1] === yearly[4] && yearly[2] === yearly[5] && yearly[3] === yearly[6];
   }
+  const snap = SNAPSHOT_D1_ARCHIVE_KEY_RE.exec(key);
+  if (snap) {
+    return snap[1] === snap[2];
+  }
   return false;
+}
+
+export function buildCuratedRawKey(
+  stream: CuratedRawStreamName,
+  ticker: string,
+  dateStr: string,
+): string {
+  const cleanTicker = sanitizeArchiveTicker(ticker);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    throw new Error(`Invalid curated raw archive date for ${stream}: ${dateStr}`);
+  }
+  const compactDate = dateStr.replaceAll('-', '');
+  return `curated/${stream}/${cleanTicker}/${dateStr}/${stream}-${cleanTicker}-${compactDate}.ndjson.gz`;
+}
+
+export function isValidCuratedRawKey(key: string): boolean {
+  const m = CURATED_RAW_KEY_RE.exec(key);
+  if (!m) return false;
+  return (
+    m[1] === m[4] &&
+    m[2] === m[5] &&
+    m[3]!.replaceAll('-', '') === m[6]
+  );
+}
+
+export function isValidGroundTruthManifestKey(key: string): boolean {
+  return key === GROUND_TRUTH_MANIFEST_KEY || MANIFEST_DAILY_KEY_RE.test(key);
 }
 
 export interface BiTemporalArchiveEntry {
@@ -175,19 +245,10 @@ function formatEtPartition(ms: number): { dateStr: string; hourStr: string; comp
 }
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
-export async function gzipUtf8(text: string): Promise<{ bytes: Uint8Array; rawBytes: number }> {
-  const raw = textEncoder.encode(text);
-  if (typeof CompressionStream === 'undefined') {
-    return { bytes: raw, rawBytes: raw.byteLength };
-  }
-  const stream = new CompressionStream('gzip');
-  const writer = stream.writable.getWriter();
-  const copy = new Uint8Array(raw.byteLength);
-  copy.set(raw);
-  void writer.write(copy).then(() => writer.close());
-
-  const reader = stream.readable.getReader();
+async function readStreamChunks(readable: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const reader = readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   while (true) {
@@ -204,7 +265,53 @@ export async function gzipUtf8(text: string): Promise<{ bytes: Uint8Array; rawBy
     out.set(c, offset);
     offset += c.byteLength;
   }
-  return { bytes: out, rawBytes: raw.byteLength };
+  return out;
+}
+
+/** Computes lowercase hex SHA-256 digest of a byte slice using Web Crypto API. */
+export async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+  const view = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < view.byteLength; i++) {
+    hex += view[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export async function gzipUtf8(
+  text: string,
+): Promise<{ bytes: Uint8Array; rawBytes: number; rawBuf: Uint8Array }> {
+  const raw = textEncoder.encode(text);
+  if (typeof CompressionStream === 'undefined') {
+    return { bytes: raw, rawBytes: raw.byteLength, rawBuf: raw };
+  }
+  const stream = new CompressionStream('gzip');
+  const writer = stream.writable.getWriter();
+  const copy = new Uint8Array(raw.byteLength);
+  copy.set(raw);
+  void writer.write(copy).then(() => writer.close());
+  const out = await readStreamChunks(stream.readable);
+  return { bytes: out, rawBytes: raw.byteLength, rawBuf: raw };
+}
+
+/** Decompresses gzipped (or plain UTF-8 fallback) bytes into a UTF-8 string. */
+export async function gunzipUtf8(bytes: Uint8Array): Promise<string> {
+  if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('DecompressionStream is unavailable in this runtime to read gzipped R2 objects');
+    }
+    const stream = new DecompressionStream('gzip');
+    const writer = stream.writable.getWriter();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    void writer.write(copy).then(() => writer.close());
+    const plain = await readStreamChunks(stream.readable);
+    return textDecoder.decode(plain);
+  }
+  return textDecoder.decode(bytes);
 }
 
 async function encodeBiTemporalEntries(
@@ -213,6 +320,7 @@ async function encodeBiTemporalEntries(
 ): Promise<{
   gz: Uint8Array;
   rawBytes: number;
+  sha256: string;
   minEventTs: number;
   maxEventTs: number;
   minRecvTs: number;
@@ -234,14 +342,101 @@ async function encodeBiTemporalEntries(
   }
 
   const ndjson = `${lines.join('\n')}\n`;
-  const { bytes: gz, rawBytes } = await gzipUtf8(ndjson);
+  const [{ bytes: gz, rawBytes, rawBuf }] = await Promise.all([gzipUtf8(ndjson)]);
+  const sha256 = await sha256Hex(rawBuf);
   return {
     gz,
     rawBytes,
+    sha256,
     minEventTs: Number.isFinite(minEventTs) ? Math.floor(minEventTs) : Math.floor(nowMs),
     maxEventTs: Number.isFinite(maxEventTs) ? Math.floor(maxEventTs) : Math.floor(nowMs),
     minRecvTs: Number.isFinite(minRecvTs) ? Math.floor(minRecvTs) : Math.floor(nowMs),
     maxRecvTs: Number.isFinite(maxRecvTs) ? Math.floor(maxRecvTs) : Math.floor(nowMs),
+  };
+}
+
+export interface DeterministicArchiveWriteResult {
+  key: string;
+  count: number;
+  rawBytes: number;
+  gzBytes: number;
+  sha256: string;
+  minEventTs: number;
+  maxEventTs: number;
+  minRecvTs: number;
+  maxRecvTs: number;
+}
+
+async function writeCanonicalDeterministicObject(
+  bucket: R2BucketLike,
+  key: string,
+  stream: string,
+  ticker: string,
+  partition: string,
+  entries: readonly BiTemporalArchiveEntry[],
+  opts: {
+    nowMs: number;
+    source: string;
+    finalized: boolean;
+    sourceObjects?: number;
+    timestampMetaKey: 'exported_at_ms' | 'compacted_at_ms';
+  },
+): Promise<DeterministicArchiveWriteResult> {
+  if (entries.length === 0) {
+    return {
+      key,
+      count: 0,
+      rawBytes: 0,
+      gzBytes: 0,
+      sha256: '',
+      minEventTs: 0,
+      maxEventTs: 0,
+      minRecvTs: 0,
+      maxRecvTs: 0,
+    };
+  }
+  const cleanTicker = sanitizeArchiveTicker(ticker);
+  const encoded = await encodeBiTemporalEntries(entries, opts.nowMs);
+  const customMetadata: Record<string, string> = {
+    schema_version: '2',
+    layer: 'curated',
+    stream,
+    ticker: cleanTicker,
+    partition,
+    count: String(entries.length),
+    raw_bytes: String(encoded.rawBytes),
+    gz_bytes: String(encoded.gz.byteLength),
+    sha256: encoded.sha256,
+    finalized: opts.finalized ? 'true' : 'false',
+    min_event_ts_ms: String(encoded.minEventTs),
+    max_event_ts_ms: String(encoded.maxEventTs),
+    min_recv_ts_ms: String(encoded.minRecvTs),
+    max_recv_ts_ms: String(encoded.maxRecvTs),
+    source: opts.source,
+    [opts.timestampMetaKey]: String(Math.floor(opts.nowMs)),
+  };
+  if (typeof opts.sourceObjects === 'number' && Number.isFinite(opts.sourceObjects)) {
+    customMetadata.source_objects = String(Math.max(0, Math.floor(opts.sourceObjects)));
+  }
+
+  await bucket.put(key, encoded.gz, {
+    httpMetadata: {
+      contentType: 'application/x-ndjson',
+      contentEncoding: typeof CompressionStream !== 'undefined' ? 'gzip' : 'identity',
+    },
+    customMetadata,
+  });
+
+  return {
+    key,
+    count: entries.length,
+    rawBytes: encoded.rawBytes,
+    gzBytes: encoded.gz.byteLength,
+    sha256: encoded.sha256,
+    minEventTs: encoded.minEventTs,
+    maxEventTs: encoded.maxEventTs,
+    minRecvTs: encoded.minRecvTs,
+    maxRecvTs: encoded.maxRecvTs,
   };
 }
 
@@ -273,11 +468,14 @@ export async function writeArchiveBatch(
       contentEncoding: typeof CompressionStream !== 'undefined' ? 'gzip' : 'identity',
     },
     customMetadata: {
+      schema_version: '2',
+      layer: 'raw',
       stream,
       ticker: cleanTicker,
       count: String(entries.length),
       raw_bytes: String(encoded.rawBytes),
       gz_bytes: String(encoded.gz.byteLength),
+      sha256: encoded.sha256,
       min_event_ts_ms: String(encoded.minEventTs),
       max_event_ts_ms: String(encoded.maxEventTs),
       min_recv_ts_ms: String(encoded.minRecvTs),
@@ -293,51 +491,41 @@ export async function writeArchiveBatch(
   };
 }
 
-/** Writes a deterministic D1 table partition as a gzipped NDJSON object in R2 with bi-temporal metadata. */
+/** Writes a deterministic D1 table partition as a gzipped NDJSON object in R2 with SHA-256 & bi-temporal metadata. */
 export async function writeDeterministicArchiveBatch(
   bucket: R2BucketLike,
   stream: D1ArchiveStreamName,
   ticker: string,
   partition: string,
   entries: readonly BiTemporalArchiveEntry[],
-  opts?: { nowMs?: number; source?: string },
-): Promise<{ key: string; count: number; rawBytes: number; gzBytes: number }> {
+  opts?: { nowMs?: number; source?: string; finalized?: boolean },
+): Promise<DeterministicArchiveWriteResult> {
   const key = buildD1ArchiveKey(stream, ticker, partition);
-  if (entries.length === 0) {
-    return { key, count: 0, rawBytes: 0, gzBytes: 0 };
-  }
-
-  const nowMs = opts?.nowMs ?? Date.now();
-  const cleanTicker = sanitizeArchiveTicker(ticker);
-  const encoded = await encodeBiTemporalEntries(entries, nowMs);
-
-  await bucket.put(key, encoded.gz, {
-    httpMetadata: {
-      contentType: 'application/x-ndjson',
-      contentEncoding: typeof CompressionStream !== 'undefined' ? 'gzip' : 'identity',
-    },
-    customMetadata: {
-      stream,
-      ticker: cleanTicker,
-      partition,
-      count: String(entries.length),
-      raw_bytes: String(encoded.rawBytes),
-      gz_bytes: String(encoded.gz.byteLength),
-      min_event_ts_ms: String(encoded.minEventTs),
-      max_event_ts_ms: String(encoded.maxEventTs),
-      min_recv_ts_ms: String(encoded.minRecvTs),
-      max_recv_ts_ms: String(encoded.maxRecvTs),
-      source: opts?.source ?? 'd1-hourly-archive',
-      exported_at_ms: String(Math.floor(nowMs)),
-    },
+  return writeCanonicalDeterministicObject(bucket, key, stream, ticker, partition, entries, {
+    nowMs: opts?.nowMs ?? Date.now(),
+    source: opts?.source ?? 'd1-hourly-archive',
+    finalized: opts?.finalized ?? false,
+    timestampMetaKey: 'exported_at_ms',
   });
+}
 
-  return {
-    key,
-    count: entries.length,
-    rawBytes: encoded.rawBytes,
-    gzBytes: encoded.gz.byteLength,
-  };
+/** Writes a deduplicated, sorted daily converged curated object for a raw streaming stream (`nbbo`/`flow`/`ticks`). */
+export async function writeCuratedRawBatch(
+  bucket: R2BucketLike,
+  stream: CuratedRawStreamName,
+  ticker: string,
+  dateStr: string,
+  entries: readonly BiTemporalArchiveEntry[],
+  opts?: { nowMs?: number; source?: string; finalized?: boolean; sourceObjects?: number },
+): Promise<DeterministicArchiveWriteResult> {
+  const key = buildCuratedRawKey(stream, ticker, dateStr);
+  return writeCanonicalDeterministicObject(bucket, key, stream, ticker, dateStr, entries, {
+    nowMs: opts?.nowMs ?? Date.now(),
+    source: opts?.source ?? 'r2-raw-compactor',
+    finalized: opts?.finalized ?? false,
+    sourceObjects: opts?.sourceObjects,
+    timestampMetaKey: 'compacted_at_ms',
+  });
 }
 
 export async function writePartitionedArchiveBatch(

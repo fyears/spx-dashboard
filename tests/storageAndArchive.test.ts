@@ -5,11 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import {
+  GROUND_TRUTH_MANIFEST_KEY,
+  buildCuratedRawKey,
   buildD1ArchiveKey,
   isLegacyArchiveKey,
+  isValidCuratedRawKey,
   isValidD1ArchiveKey,
+  isValidGroundTruthManifestKey,
   isValidPartitionedArchiveKey,
   sanitizeArchiveTicker,
+  sha256Hex,
   writeDeterministicArchiveBatch,
   writePartitionedArchiveBatch,
   type R2BucketLike,
@@ -214,19 +219,39 @@ describe('storage stats unregistered symbols & ticker-partitioned R2 archive', (
     const validD1Keys = [
       buildD1ArchiveKey('bars_1m', 'US..SPX', '2026-12-04'),
       buildD1ArchiveKey('atm_straddle_1m', 'SPX', '2026-12-04'),
+      buildD1ArchiveKey('heatmap_buckets', 'SPX', '2026-12-04'),
+      buildD1ArchiveKey('skewbot_points', 'SPX', '2026-12-04'),
       buildD1ArchiveKey('bars_1d', 'US.ESmain', '2026'),
       buildD1ArchiveKey('daily_mappings', 'US..NDX', '2026'),
       buildD1ArchiveKey('opening_dealer_gex', 'QQQ', '2026'),
       buildD1ArchiveKey('key_levels', 'US..SPX', '2026'),
+      buildD1ArchiveKey('instruments', 'ALL', 'snapshot'),
     ];
     assert.deepEqual(validD1Keys, [
       'bars_1m/SPX/2026-12-04/bars_1m-SPX-20261204.ndjson.gz',
       'atm_straddle_1m/SPX/2026-12-04/atm_straddle_1m-SPX-20261204.ndjson.gz',
+      'heatmap_buckets/SPX/2026-12-04/heatmap_buckets-SPX-20261204.ndjson.gz',
+      'skewbot_points/SPX/2026-12-04/skewbot_points-SPX-20261204.ndjson.gz',
       'bars_1d/ESMAIN/2026/bars_1d-ESMAIN-2026.ndjson.gz',
       'daily_mappings/NDX/2026/daily_mappings-NDX-2026.ndjson.gz',
       'opening_dealer_gex/QQQ/2026/opening_dealer_gex-QQQ-2026.ndjson.gz',
       'key_levels/SPX/2026/key_levels-SPX-2026.ndjson.gz',
+      'instruments/ALL/snapshot/instruments-ALL-snapshot.ndjson.gz',
     ]);
+
+    const curatedKeys = [
+      buildCuratedRawKey('nbbo', 'US..SPX', '2026-12-04'),
+      buildCuratedRawKey('flow', 'NVDA', '2026-12-04'),
+      buildCuratedRawKey('ticks', 'SPX', '2026-12-04'),
+    ];
+    for (const k of curatedKeys) {
+      assert.equal(isValidCuratedRawKey(k), true);
+      assert.equal(isValidD1ArchiveKey(k), false);
+      assert.equal(isValidPartitionedArchiveKey(k), false);
+    }
+    assert.equal(isValidGroundTruthManifestKey(GROUND_TRUTH_MANIFEST_KEY), true);
+    assert.equal(isValidGroundTruthManifestKey('_manifests/daily/2026-12-04.json'), true);
+    assert.equal(isValidGroundTruthManifestKey('../evil.json'), false);
 
     for (const k of validD1Keys) {
       assert.equal(isValidD1ArchiveKey(k), true, `expected valid D1 archive key: ${k}`);
@@ -286,6 +311,9 @@ describe('storage stats unregistered symbols & ticker-partitioned R2 archive', (
       contentType: 'application/x-ndjson',
       contentEncoding: 'gzip',
     });
+    assert.equal(obj.customMetadata.schema_version, '2');
+    assert.equal(obj.customMetadata.layer, 'curated');
+    assert.equal(obj.customMetadata.finalized, 'false');
     assert.equal(obj.customMetadata.stream, 'bars_1m');
     assert.equal(obj.customMetadata.ticker, 'SPX');
     assert.equal(obj.customMetadata.partition, '2026-12-04');
@@ -297,7 +325,9 @@ describe('storage stats unregistered symbols & ticker-partitioned R2 archive', (
     assert.equal(obj.customMetadata.source, 'd1-hourly-archive');
     assert.equal(obj.customMetadata.exported_at_ms, '1764860000000');
 
-    const lines = gunzipSync(obj.bytes).toString('utf8').trim().split('\n');
+    const plainBuf = gunzipSync(obj.bytes);
+    assert.equal(obj.customMetadata.sha256, await sha256Hex(new Uint8Array(plainBuf)));
+    const lines = plainBuf.toString('utf8').trim().split('\n');
     assert.equal(lines.length, 2);
     assert.equal(JSON.parse(lines[1]!).close, 6051.5);
   });

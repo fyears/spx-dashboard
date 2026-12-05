@@ -12,6 +12,8 @@ import type {
   OpeningDealerGexRecord,
 } from '../../shared/types.ts';
 import type { HeatmapRangeQuery, HeatmapStore } from './heatmapTypes.ts';
+import type { D1DatabaseLike } from './d1Store.ts';
+import { createSqliteD1Adapter } from './sqliteD1Adapter.ts';
 
 const TRACKED_HEATMAP_TICKERS: readonly HeatmapTicker[] = ['SPX', 'SPY', 'QQQ'];
 
@@ -79,6 +81,9 @@ export class SqliteHeatmapStore implements HeatmapStore {
 
       CREATE INDEX IF NOT EXISTS idx_hm_buckets_dte
         ON heatmap_buckets(ticker, interval_sec, dte_td, time_sec);
+
+      CREATE INDEX IF NOT EXISTS idx_hm_buckets_updated_at
+        ON heatmap_buckets(updated_at, ticker, session_date);
 
       CREATE TABLE IF NOT EXISTS opening_dealer_gex (
         ticker TEXT NOT NULL,
@@ -586,5 +591,9 @@ export class SqliteHeatmapStore implements HeatmapStore {
       close_recv_ts_ms: number | null;
     }>;
     return rows.map((r) => this.mapOpeningGexRow(r));
+  }
+
+  getD1Adapter(): D1DatabaseLike {
+    return createSqliteD1Adapter(this.db);
   }
 }

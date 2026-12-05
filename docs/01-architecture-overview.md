@@ -89,13 +89,14 @@ flowchart TB
   * `DB`（示例名 `spx-dashboard-db`）：行情主表、日映射、点位、Straddle、Skewbot 点、KV 状态、账号与加密凭证。
   * `HEATMAP_DB`（示例名 `spx-heatmap-db`，未配置时回退 `DB`）：压缩后的 1m/5m Dealer Heatmap 分桶与开收盘 Dealer GEX。
   * `VISITS_DB`（示例名 `spx-visits-db`）：访客行为小时聚合表与登录防爆破限流表（读写隔离，不干扰行情库）。
-  * `ARCHIVE_R2`（示例名 `spx-market-archive`）：Gzip NDJSON 双时态永久数仓（DO 实时流式 5 流 + Cron 每小时 D1 确定性镜像 6 流）。
-* **Cron Trigger**：`crons = ["*/15 * * * *"]`，驱动 DO watchdog 巡检与每小时 `:15` 的 D1 → R2 增量归档。
+  * `ARCHIVE_R2`（示例名 `spx-market-archive`）：Medallion 双层 Gzip NDJSON 双时态永久数仓（DO 流式 `5` 前缀 + `curated/{nbbo,flow,ticks}` 日终去重融合 `3` 流 + D1 确定性收敛 `9` 流 + `_manifests/ground-truth-latest.json`，均带 `sha256` 与 `finalized` 标记）。
+* **Cron Trigger**：`crons = ["*/15 * * * *"]`，驱动 DO watchdog 巡检与 [`runGroundTruthCronCycle`](../server/archiveApi.ts)（每小时 `:15` D1→R2 `9` 流导出 + `20:30 ET` EOD 终态化扫描 + `curated/` 融合 + D1↔R2 对账 + Manifest 发布）。
 
 ### 2.2 Node.js VPS / 本地开发模式
 * **入口**：[`server/index.ts`](../server/index.ts)，要求 Node.js `>= 23.6.0`（环境运行实测为 `v26.14.0`，原生 strip-types + 内置 `node:sqlite`）。
 * **存储后端自动切换**：配置 `CF_ACCOUNT_ID` + `CF_API_TOKEN` + `CF_D1_DATABASE_ID`（及可选 `CF_HEATMAP_D1_DATABASE_ID` / `CF_VISITS_D1_DATABASE_ID`）时走 Cloudflare D1 HTTP API；否则默认落本地 WAL 模式 SQLite（`data/market.db`、`data/heatmap.db`、`data/visits.db`）。
-* **进程内推流**：无 `MarketCollectorDO` 与 `ARCHIVE_R2`；服务端进程常驻运行 [`FutuQuoteWsClient`](../server/futuWs.ts) + 定时 REST 同步 + `30s` RTH live straddle 录制，并通过 SSE（`/api/stream`）推送至浏览器。`/api/collector/status` 返回 `runtime: "node-local"`。
+* **R2 Ground Truth 兼容**：通过 [`server/r2S3Client.ts`](../server/r2S3Client.ts) 配置 `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_ACCOUNT_ID`（或 `R2_ENDPOINT`）后，Node VPS 可利用本地 SQLite（[`createSqliteD1Adapter`](../server/store/sqliteD1Adapter.ts)）或远程 D1 HTTP 原生支持全套 `/api/archive/*` 导出、融合、对账、SHA-256 重建恢复及 15 分钟自动后台收敛调度（可通过 `DISABLE_R2_AUTO_SYNC=1` 关闭）。
+* **进程内推流**：无 `MarketCollectorDO`；服务端进程常驻运行 [`FutuQuoteWsClient`](../server/futuWs.ts) + 定时 REST 同步 + `30s` RTH live straddle 录制，并通过 SSE（`/api/stream`）推送至浏览器。`/api/collector/status` 返回 `runtime: "node-local"`。
 
 ---
 
@@ -114,7 +115,7 @@ flowchart TB
 | [`server/yehangsheRest.ts`](../server/yehangsheRest.ts) | 夜航社纯云端 REST 客户端（`api.yehangshe.com`）：额度查询、WS Token、OHLC/Bars、Heatmap、Dealer GEX、202 物化重试 | 运行时无关 |
 | [`server/accountCrypto.ts`](../server/accountCrypto.ts), [`server/siteAuth.ts`](../server/siteAuth.ts), [`server/oauth.ts`](../server/oauth.ts) | PBKDF2-SHA256、AES-256-GCM、Cookie HMAC-SHA256 鉴权与防爆破限流、Futu OAuth 2.1 + PKCE 管理 | 运行时无关 |
 | [`server/marketSchedule.ts`](../server/marketSchedule.ts) | 美东交易窗口状态机（RTH / EXTENDED / OVERNIGHT / CLOSED / CME / Futu EOD / Heatmap）、SPXW 0DTE 26 合约构造与 OCC 解析 | 运行时无关 |
-| [`server/r2Archive.ts`](../server/r2Archive.ts), [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts) | R2 Gzip NDJSON 双时态写入与键校验；每小时 `:15` D1→R2 增量/全量断点续传导出器 | 运行时无关 |
+| [`server/r2Archive.ts`](../server/r2Archive.ts), [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts), [`server/r2Compactor.ts`](../server/r2Compactor.ts), [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts), [`server/r2S3Client.ts`](../server/r2S3Client.ts), [`server/archiveApi.ts`](../server/archiveApi.ts) | R2 v2 Ground Truth 写入与 SHA-256 校验、`9` 流 D1→R2 导出、`curated/{nbbo,flow,ticks}` 融合与 Manifest、R2→D1 无损重灌与对账、Node S3 SigV4 客户端及共享 `/api/archive/*` 路由 | 运行时无关 |
 | [`server/futuCollectorSync.ts`](../server/futuCollectorSync.ts) | DO 专用 Futu 增量 1m（CME 期货 + 现金指数）与 EOD（零量修复 + 6 日线 + `daily_mappings`）同步逻辑 | 运行时无关 |
 | [`server/visitsApi.ts`](../server/visitsApi.ts) | 访客统计非阻塞写入与 `/api/visits/stats` 聚合响应 | 运行时无关 |
 | [`server/store/`](../server/store/types.ts) | `MarketStore` / `HeatmapStore` / `VisitStore` 接口与 SQLite / D1 Binding / D1 HTTP 三栖实现及 DDL | SQLite / D1 |
@@ -122,7 +123,7 @@ flowchart TB
 | [`src/`](../src/main.ts) | 前端应用：`main.ts`, `chartPanel.ts`, `skewbot.ts`, `skewbotCharts.ts`, `visits.ts`, `collectorWs.ts`, `futuBrowserWs.ts`, `heatmapPoller.ts`, `flowPulse/`, `smc/`, `vrvp/`, 图表 Primitives | 浏览器 |
 | [`scripts/`](../scripts/backfill-range.ts) | 历史回填与离线研究工具：Futu 区间回填、YHS Heatmap/Dealer GEX/SPXW NBBO Parquet 下载与导入脚本 | CLI (Node / Python) |
 | [`extensions/`](../extensions/.gitkeep) | Open-Core 私有 Key Levels 扩展插槽（被 `.gitignore` 忽略），通过 [`shared/levelExtension.ts`](../shared/levelExtension.ts) 对接 | 构建时/Node 启动时 |
-| [`tests/`](../tests/accountCrypto.test.ts) | 基于 `node --test` 的 8 个测试文件（13 个套件、32 个用例） | Node `>= 23.6` |
+| [`tests/`](../tests/accountCrypto.test.ts) | 基于 `node --test` 的单元测试集（覆盖鉴权、WS 门控、D1→R2 导出、R2 融合/重灌/对账、S3 客户端、DO 重试、Skewbot、Flow Pulse、Visits 等） | Node `>= 23.6` |
 
 ---
 
@@ -141,12 +142,15 @@ flowchart TB
 | `/api/collector/status` | `GET` | Worker 返回 `MarketCollectorDO` 实时运行状态与今日安全配额统计；Node 返回 `runtime: "node-local"` 状态对象 |
 | `/api/collector/control` | `POST` | 控制 DO 动作：`wake` / `sleep` / `flush` / `reload` / `force_wake_30m` / `restart`（Node 下返回 `noop-node-local`） |
 | `/api/skewbot/spx/live` | `GET` | Worker 从 DO 拉取内存最新 `SkewbotComputedFrame`（含 `nbboCount` 与 DO 状态）；Node 返回 `frame: null` |
-| `/api/archive/list` | `GET` | **Worker 专属**：列出 `ARCHIVE_R2` 对象（`prefix`, `limit<=1000`, `cursor`），附带 `customMetadata` |
-| `/api/archive/download` | `GET` | **Worker 专属**：按 `key` 下载 R2 `.ndjson.gz` 归档对象（校验防路径穿越） |
-| `/api/archive/object` | `PUT` | **Worker 专属（需登录）**：校验分区格式或确定性 D1 归档 key（`isValidPartitionedArchiveKey \|\| isValidD1ArchiveKey`）、gzip 魔数及不超过 `32 MB` 后写入 R2 |
-| `/api/archive/d1-status` | `GET` | **Worker 专属（需登录）**：读取 `kv_store` 中的 `r2_d1_archive_state_v1` 导出水位与断点游标状态 |
-| `/api/archive/export-d1` | `POST` | **Worker 专属（需登录）**：手动触发 D1 → R2 导出（`mode: 'incremental' \| 'full'`, `streams`, `maxPartitions` 1..150, `reset`） |
-| `/api/archive/delete-legacy` | `POST` | **Worker 专属（需登录）**：严格校验 `isLegacyArchiveKey` 后批量删除旧版非 ticker 分区 R2 对象（每次 1..500 个 key） |
+| `/api/archive/list` | `GET` | **Worker 与 Node VPS 通用（[`server/archiveApi.ts`](../server/archiveApi.ts)）**：列出 `ARCHIVE_R2` 对象（`prefix`, `limit<=1000`, `cursor`）；Node 未配 R2 时返回空列表 |
+| `/api/archive/download` | `GET` | **Worker 与 Node VPS 通用**：按 `key` 下载 R2 `.ndjson.gz`/`.json` 归档对象（校验防路径穿越） |
+| `/api/archive/object` | `PUT` | **Worker 与 Node VPS 通用（需登录）**：校验分区/D1/`curated/` key、gzip 魔数及不超过 `32 MB` 后写入 R2 |
+| `/api/archive/d1-status` | `GET` | **Worker 与 Node VPS 通用（需登录）**：返回 `r2Configured` 与 `kv_store` 中的 `r2_d1_archive_state_v1`、`r2_raw_compaction_state_v1` 及最近一次 `reconcile` 报告 |
+| `/api/archive/export-d1` | `POST` | **Worker 与 Node VPS 通用（需登录）**：手动触发 `9` 流 D1 → R2 确定性导出（`mode: 'incremental' \| 'full'`, `streams`, `maxPartitions` 1..150, `reset`）并刷新 Manifest |
+| `/api/archive/compact-raw` | `POST` | **Worker 与 Node VPS 通用（需登录）**：触发 DO 原始流 `nbbo` / `flow` / `ticks` → `curated/` 日终去重排序融合并更新 Manifest |
+| `/api/archive/reconcile` | `POST` | **Worker 与 Node VPS 通用（需登录）**：全量核对 D1/SQLite 与 R2 9 流分区行数、`sha256` 存在性与历史 `finalized` 状态 |
+| `/api/archive/rehydrate` | `POST` | **Worker 与 Node VPS 通用（需登录）**：校验 `sha256` 后从 R2 无损回灌重建 D1/SQLite 业务表（支持 `streams`, `tickers`, `fromDate`, `toDate`, `dryRun`） |
+| `/api/archive/delete-legacy` | `POST` | **Worker 与 Node VPS 通用（需登录）**：严格校验 `isLegacyArchiveKey` 后批量删除旧版非 ticker 分区 R2 对象（每次 1..500 个 key） |
 | `/api/yehangshe/option-quote-history` | `GET` | **Worker 专属（需登录）**：服务端解密账号绑定的夜航社 Key 并代理 `GET /v1/options/contract-quote-history/{contract}`（校验 OCC 合约格式与日期、`limit` 1..1000、`cursor <= 512`） |
 
 ### 4.2 共享核心 API（[`server/apiCore.ts`](../server/apiCore.ts)，Worker 与 Node 通用）
@@ -199,11 +203,11 @@ flowchart TB
 在后续演进或排查问题时，需特别注意以下已在源码中确认的事实与边界：
 
 1. **~~[`README.md`](../README.md) 严重滞后~~（已解决）**：根目录 `README.md` 已同步更新为当前三入口终端、全服务端 PBKDF2/AES-GCM 鉴权、`MarketCollectorDO` 24×5、3×D1 + R2 双时态归档、Skewbot / Flow Pulse 与美股个股架构，并已纳入 [`AGENTS.md`](../AGENTS.md) 强制回填矩阵。仍需注意深层数仓参数、公式阈值与不变量以 `AGENTS.md` 与 `docs/` 为权威基准。
-2. **Schema SQL 文件与运行时自动迁移存在 4 列差异**：[`server/store/heatmapSchema.sql`](../server/store/heatmapSchema.sql) 的建表语句尚未包含 `heatmap_buckets` 的 `published_ts_ms` / `recv_ts_ms` 以及 `opening_dealer_gex` 的 `recv_ts_ms` / `close_recv_ts_ms` 这 4 个双时态列；目前依赖 [`server/store/heatmapD1Store.ts`](../server/store/heatmapD1Store.ts) 与 [`server/store/heatmapSqliteStore.ts`](../server/store/heatmapSqliteStore.ts) 启动时通过 `PRAGMA table_info` + `ALTER TABLE` 自动补齐。
+2. **~~Schema SQL 文件与运行时自动迁移存在 4 列差异~~（已解决）**：[`server/store/heatmapSchema.sql`](../server/store/heatmapSchema.sql) 已同步补齐 `heatmap_buckets` 的 `published_ts_ms` / `recv_ts_ms` 与 `opening_dealer_gex` 的 `recv_ts_ms` / `close_recv_ts_ms` 列及 `idx_hm_buckets_updated_at` 索引（[`server/store/schema.sql`](../server/store/schema.sql) 同步补充 `idx_skewbot_points_updated_at`），[`server/store/heatmapD1Store.ts`](../server/store/heatmapD1Store.ts) 与 [`server/store/heatmapSqliteStore.ts`](../server/store/heatmapSqliteStore.ts) 仍保留 `PRAGMA table_info` 兼容旧库迁移。
 3. **Key Levels 扩展机制的前后端运行时不对称**：
    * 前端 [`src/keyLevels.ts`](../src/keyLevels.ts) 使用 `import.meta.glob('../extensions/*/client.ts', { eager: true })`，在 `npm run build` 时静态打包进 `dist/`，Worker 与 Node 均可使用前端展示与解析扩展。
    * 服务端 [`server/index.ts`](../server/index.ts) 动态扫描 `extensions/*/server.ts`，而 [`server/worker.ts`](../server/worker.ts) **不会**自动加载 `extensions/*/server.ts`（因为 Worker 打包入口未扫描忽略目录）。
 4. **DO 单例对多账号的选择逻辑**：[`server/collectorDo.ts`](../server/collectorDo.ts) 是全局单例（`global-collector-v1`），其 `reloadAccountConfig()` 通过 `selectCollectorAccount()` 决定采纳哪个账号：若配置了可选环境变量 `COLLECTOR_ACCOUNT` 且存在于 `accounts` 表则优先选用；否则自动按凭证完备度加权（`yehangshe_key_enc` + `futu_oauth_enc` > 仅 `yehangshe_key_enc` > 仅 `futu_oauth_enc` > 按 `username ASC` 兜底）。虽 `accounts` 表支持多用户登录隔离，但后台 24×5 DO 采集器仍作为全局单实例服务单一主账号凭证。
 5. **美股节假日列表存在双份维护**：后端/共享模块使用 [`shared/usHolidays.ts`](../shared/usHolidays.ts)（涵盖 2026–2027），前端 [`src/heatmapPoller.ts`](../src/heatmapPoller.ts) 内部独立硬编码了一份 `US_HOLIDAYS` 常量；更新假期日历时必须两处同步。
 6. **无账号开发模式保留 Header 透传兜底**：[`server/apiCore.ts`](../server/apiCore.ts) 中的 `getYehangsheApiKey()` 在 `hooks.account` 存在时严格忽略 `X-Yehangshe-Api-Key`；但在未配置账号的纯本地开发模式下仍允许通过该 Header（以及 Skewbot 的 `x-futu-oauth` Header）透传调试。
-7. **Node 本地模式不含 DO 与 R2**：在 `server/index.ts` 下运行时，`/api/ws/live`、`/api/futu/ws` 与 `/api/archive/*` 均不可用，Skewbot `/api/skewbot/spx/live` 固定返回 `frame: null`，前端自动走 Futu 轮询 / SSE 模式。
+7. **Node 本地模式不含 DO（但已兼容 R2）**：在 `server/index.ts` 下运行时，`/api/ws/live` 与 `/api/futu/ws` 仍不可用，Skewbot `/api/skewbot/spx/live` 固定返回 `frame: null`（前端走 Futu 轮询 / SSE 模式）；但配置 `R2_*` S3 凭证后，`/api/archive/*` 全部接口与本地 SQLite / 远程 D1 HTTP 的定时收敛流水线均可完整运行。

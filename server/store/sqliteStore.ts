@@ -18,6 +18,8 @@ import {
   computeTradeDate,
   mergeStorageSymbolStats,
 } from './types.ts';
+import { createSqliteD1Adapter } from './sqliteD1Adapter.ts';
+import type { D1DatabaseLike } from './d1Store.ts';
 import type {
   AccountCredentialsPatch,
   Aligned1mSample,
@@ -159,6 +161,9 @@ export class SqliteMarketStore implements MarketStore {
 
       CREATE INDEX IF NOT EXISTS idx_skewbot_points_date
         ON skewbot_points(session_date, time_sec);
+
+      CREATE INDEX IF NOT EXISTS idx_skewbot_points_updated_at
+        ON skewbot_points(updated_at, session_date);
 
       CREATE TABLE IF NOT EXISTS accounts (
         username TEXT PRIMARY KEY,
@@ -1066,5 +1071,9 @@ export class SqliteMarketStore implements MarketStore {
     params.push(Date.now());
     params.push(username);
     this.db.prepare(`UPDATE accounts SET ${sets.join(', ')} WHERE username = ?`).run(...params);
+  }
+
+  getD1Adapter(): D1DatabaseLike {
+    return createSqliteD1Adapter(this.db);
   }
 }

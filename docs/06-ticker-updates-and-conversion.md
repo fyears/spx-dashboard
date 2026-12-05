@@ -1,6 +1,6 @@
 # 06. Ticker 更新模式与 `SPX/ES/SPY`、`NDX/NQ/QQQ` 双向换算规范
 
-> **核心代码定位**：[server/synth.ts](../server/synth.ts) · [server/stockFeed.ts](../server/stockFeed.ts) · [shared/wsBarAggregator.ts](../shared/wsBarAggregator.ts) · [shared/resample.ts](../shared/resample.ts) · [src/chartPanel.ts](../src/chartPanel.ts) · [src/keyLevels.ts](../src/keyLevels.ts) · [src/main.ts](../src/main.ts)
+> **核心代码定位**：[server/synth.ts](../server/synth.ts) · [server/stockFeed.ts](../server/stockFeed.ts) · [shared/wsBarAggregator.ts](../shared/wsBarAggregator.ts) · [shared/barSanitizer.ts](../shared/barSanitizer.ts) · [shared/resample.ts](../shared/resample.ts) · [src/chartPanel.ts](../src/chartPanel.ts) · [src/keyLevels.ts](../src/keyLevels.ts) · [src/main.ts](../src/main.ts)
 
 本系统覆盖两条跨品种联动家族——**标普家族（`US..SPX` / `US.ESmain` / `US.SPY`）** 与 **纳指家族（`US..NDX` / `US.NQmain` / `US.QQQ`）**——以及任意美股个股（`US.<TICKER>`）。由于现货指数（RTH Only）、股指期货（近 24h）与 ETF（盘前盘后扩展时段）交易时间和计价单位各不相同，系统构建了一套 **4 模行情更新管线 + 严格仅内存 24h 分层合成 + 历史按日动态基差/比值换算**体系。
 
@@ -13,7 +13,7 @@
 | **1. DO + Yehangshe 流式模式** | `SPX` / `SPY` / `QQQ`（`provider = yehangshe`，Deployed Worker + DO） | 初次挂载请求 `loadYehangsheSnapshot` -> 连接 DO WebSocket `/api/ws/live`（[src/collectorWs.ts](../src/collectorWs.ts)）**250ms** 级别下发实时 bar -> 分钟切换后延迟 **`+4s`** 自动触发 `scope=minute` 精确收线回填（`scheduleMinuteCloseBackfill`） | 延迟最低、0 额外快照积分消耗；非美东盘中切回静态快照 |
 | **2. Worker + Futu 混合模式** | `NDX` / `ESmain` / `NQmain` 及多只 Futu 个股（Worker 环境） | `/api/snapshot?since=` 定时轮询（常规指数 **30s** / 个股 **15s**）+ `/api/futu/ws` 浏览器直连透传代理（`FutuBrowserWsClient`，[src/futuBrowserWs.ts](../src/futuBrowserWs.ts)），辅以 DO 降级 Tick | 自动通过 DO 串行刷新 Futu OAuth Token，私钥不落地浏览器 |
 | **3. Node + Futu 自托管模式** | VPS 运行 [server/index.ts](../server/index.ts)（全标的支持） | 后端 `FutuQuoteWsClient` 直连订阅 + `15s/30s` 同步 + `3s/9s` WS 缓冲刷盘 + **SSE `/api/stream`** 推送至浏览器 | 本地 SQLite 存储，适合私有 VPS 部署 |
-| **4. 单只美股个股模式（`StockFeed`）** | `US.<TICKER>` 任意美股（[server/stockFeed.ts](../server/stockFeed.ts)） | Futu 端固定 **`8s`（`STOCK_POLL_MS`）** 轮询 + `futuBrowserWsClient.setExtraSymbol`；Yehangshe 端强制 **`30s` `yhs/ohlc` 冷却限流** 拉取 | `enforceStockExtrasPolicy` 自动禁用 ATM Straddle 并默认休眠 Heatmap（除非列入账户 `heatmapWatchlist`） |
+| **4. 单只美股个股模式（`StockFeed`）** | `US.<TICKER>` 任意美股（[server/stockFeed.ts](../server/stockFeed.ts)） | Futu 端固定 **`8s`（`STOCK_POLL_MS`）** 轮询（记录 `ext=1/2` 各自起始覆盖时间戳，合并 D1 历史时剔除落入 Futu 已覆盖时段内的零散 DO 残留柱）+ `futuBrowserWsClient.setExtraSymbol`；Yehangshe 端强制 **`30s` `yhs/ohlc` 冷却限流** 拉取；两路输出前均经 `sanitize1mBarSpikes` 清洗 | `enforceStockExtrasPolicy` 自动禁用 ATM Straddle 并默认休眠 Heatmap（除非列入账户 `heatmapWatchlist`） |
 
 ### 1.1 搜索别名与数据源自动切换（[src/main.ts](../src/main.ts)）
 - **标准别名映射（`FAMILY_ALIASES`）**：输入框提交 `SPX` -> `US..SPX`、`NDX` -> `US..NDX`、`ES` / `ESMAIN` -> `US.ESmain`、`NQ` / `NQMAIN` -> `US.NQmain`、`SPY` -> `US.SPY`、`QQQ` -> `US.QQQ`。
@@ -21,12 +21,13 @@
   - 在搜索框输入 Yehangshe 不支持的标的（如期货 `ES`/`NQ`、`NDX` 或需 Futu 拉取的个股，由 `!isYehangsheChartSymbol(canonical)` 判断）时，`submitStock` 会自动调用 `applyProvider('futu', false)` 切到 Futu 通道后再切换标的。
   - 若用户在全局按钮主动切回 `yehangshe`（`applyProvider('yehangshe')` 或 `applySymbol` 保护分支），当前若停留在 `US..NDX` 或 `US.NQmain` 将自动平滑映射至 **`US.QQQ`**，其余不支持标的则回退至 **`US..SPX`**。
 
-### 1.2 实时 Tick 聚合与乱序/半柱防护（[shared/wsBarAggregator.ts](../shared/wsBarAggregator.ts)）
-前端从 WS 收到裸逐笔 Tick 后交由 `WsBarAggregator` 聚合成 1 分钟 K 线，并执行四道安全门控：
+### 1.2 实时 Tick 聚合与乱序/半柱/异常坏点防护（[shared/wsBarAggregator.ts](../shared/wsBarAggregator.ts) · [shared/barSanitizer.ts](../shared/barSanitizer.ts)）
+前端及 DO 从 WS 收到裸逐笔 Tick 后交由 `WsBarAggregator` 聚合成 1 分钟 K 线，并执行五道安全门控；历史/读出阶段辅以 `sanitize1mBarSpikes` 兜底清洗：
 1. **时间漂移裁剪**：丢弃早于 `connectedSinceMs - 120_000`（连接前 2 分钟外历史残留）或晚于 `nowMs + 60_000`（时钟超前 >1 分钟）的 Tick。
 2. **指数 RTH 门控**：指数标的（`SPX`/`NDX`）校验 `isUsRegularTradingHour`（周一至周五美东 `[09:30, 16:00)`），盘前盘后异常心跳直接跳过。
 3. **跨分钟宽限期**：`graceMs = 3000`（3 秒收线延迟等待）与 `lateTickWindowMs = 10_000`（10 秒迟到 Tick 容忍修正）。
 4. **`-partial` 半柱隔离**：通过 `startedClean`（`connectedSinceMs <= minuteSec * 1000` 或存在开盘种子 `seedOpenBar`）判断当前分钟是否自开盘首秒起完整采集；非完整分钟标记 `-partial`，绝不覆盖完整收线柱或误导换算比率采样。
+5. **严格因果待确认异常值门控（`ingestTickWithStatus`）**：相对当前权威锚价偏离超过 `maxSingleTickPct`（默认 `1.2%`）的打印进入待确认缓冲（`pending`，跨断线清理且绝不写入 `flushExpired`/`flushAllOnDisconnect` 或 WS 广播）；仅当同一 `1.0%` 价带内在 `30s` 窗内出现 `>= 2` 笔且跨度 `>= 1500ms`（防同毫秒拆单暗盘），或 `>= 5` 笔且含 `>= 3` 个不同价位（允许真实财报/新闻跳空脉冲）时方确认回放，否则一旦下一笔回归正常价格即作废丢弃。读盘阶段另由 [`shared/barSanitizer.ts`](../shared/barSanitizer.ts) 的 `sanitize1mBarSpikes`（盘前盘后/夜盘 `1.2%`、RTH `1.5%`、邻柱漂移上限 `0.8%`）在 `StockFeed` 与 `MarketEngine`（`SPY`/`QQQ`）内存装载时修复孤立历史毛刺并严格保留持续性跳空走势。
 
 ---
 

@@ -19,7 +19,9 @@ import { FutuApiError, FutuCloudRestClient } from './futuRest.ts';
 import { FutuQuoteWsClient } from './futuWs.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
-import { createD1HttpStore } from './store/d1Store.ts';
+import { handleArchiveApiRequest, runGroundTruthCronCycle } from './archiveApi.ts';
+import { createNodeR2BucketFromEnv } from './r2S3Client.ts';
+import { createD1HttpDatabaseLike, createD1HttpStore, type D1DatabaseLike } from './store/d1Store.ts';
 import { createD1HttpHeatmapStore } from './store/heatmapD1Store.ts';
 import { SqliteHeatmapStore } from './store/heatmapSqliteStore.ts';
 import type { HeatmapStore } from './store/heatmapTypes.ts';
@@ -68,6 +70,36 @@ function createNodeHeatmapStore(): HeatmapStore {
     return createD1HttpHeatmapStore({ accountId, apiToken, databaseId });
   }
   return new SqliteHeatmapStore();
+}
+
+function createArchiveDbAdapters(
+  store: MarketStore,
+  heatmapStore: HeatmapStore,
+): { db: D1DatabaseLike; heatmapDb: D1DatabaseLike } {
+  const accountId = process.env.CF_ACCOUNT_ID?.trim();
+  const apiToken = process.env.CF_API_TOKEN?.trim();
+  const mainDbId = process.env.CF_D1_DATABASE_ID?.trim();
+  const hmDbId = process.env.CF_HEATMAP_D1_DATABASE_ID?.trim() || mainDbId;
+
+  const db =
+    store instanceof SqliteMarketStore
+      ? store.getD1Adapter()
+      : createD1HttpDatabaseLike({
+          accountId: accountId!,
+          apiToken: apiToken!,
+          databaseId: mainDbId!,
+        });
+
+  const heatmapDb =
+    heatmapStore instanceof SqliteHeatmapStore
+      ? heatmapStore.getD1Adapter()
+      : createD1HttpDatabaseLike({
+          accountId: accountId!,
+          apiToken: apiToken!,
+          databaseId: hmDbId!,
+        });
+
+  return { db, heatmapDb };
 }
 
 function createNodeVisitStore(): VisitStore {
@@ -284,6 +316,16 @@ function broadcastSymbolAware(
 async function bootstrap(): Promise<void> {
   const store = createNodeMarketStore();
   const heatmapStore = createNodeHeatmapStore();
+  const { db: archiveDb, heatmapDb: archiveHeatmapDb } = createArchiveDbAdapters(
+    store,
+    heatmapStore,
+  );
+  const r2Bucket = createNodeR2BucketFromEnv();
+  if (r2Bucket) {
+    console.log('[archive-r2] R2 S3 ground-truth bucket ENABLED on Node runtime.');
+  } else {
+    console.log('[archive-r2] R2 S3 credentials not set; R2 archive/rehydrate disabled.');
+  }
   let visitStore: VisitStore | null = null;
   try {
     visitStore = createNodeVisitStore();
@@ -572,6 +614,7 @@ async function bootstrap(): Promise<void> {
           tickRowsArchived: 0,
           futuBarsWritten: 0,
           heatmapCreditsUsed: 0,
+          r2DroppedEntries: 0,
           capTrippedReason: null,
         },
         forceWakeUntilMs: null,
@@ -608,12 +651,20 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/archive/list') {
-      await writeWebResponse(
-        Response.json({ ok: true, prefix: '', truncated: false, cursor: null, objects: [] }),
-        res,
-      );
-      return;
+    if (url.pathname.startsWith('/api/archive/')) {
+      const webReq = await toWebRequest(req);
+      const archiveRes = await handleArchiveApiRequest(webReq, url, {
+        db: archiveDb,
+        heatmapDb: archiveHeatmapDb,
+        bucket: r2Bucket,
+        authUsername,
+        runtimeLabel: 'node',
+        emptyListWhenUnconfigured: true,
+      });
+      if (archiveRes) {
+        await writeWebResponse(archiveRes, res);
+        return;
+      }
     }
 
     if (req.method === 'GET' && url.pathname === '/api/visits/stats') {
@@ -766,6 +817,28 @@ async function bootstrap(): Promise<void> {
     broadcastSse('heartbeat', { serverTimeMs: Date.now() });
   }, 15_000);
 
+  let r2ArchiveTimer: ReturnType<typeof setInterval> | null = null;
+  let r2SyncInFlight = false;
+  if (r2Bucket && process.env.DISABLE_R2_AUTO_SYNC !== '1') {
+    const runNodeR2Convergence = async () => {
+      if (r2SyncInFlight) return;
+      r2SyncInFlight = true;
+      try {
+        await runGroundTruthCronCycle(
+          { db: archiveDb, heatmapDb: archiveHeatmapDb, bucket: r2Bucket },
+          Date.now(),
+        );
+      } catch (err) {
+        console.warn('[archive-r2:cron]', err instanceof Error ? err.message : err);
+      } finally {
+        r2SyncInFlight = false;
+      }
+    };
+    r2ArchiveTimer = setInterval(() => {
+      void runNodeR2Convergence();
+    }, 15 * 60_000);
+  }
+
   let shuttingDown = false;
   const handleShutdown = async (signal: string) => {
     if (shuttingDown) return;
@@ -773,6 +846,7 @@ async function bootstrap(): Promise<void> {
     console.log(`[spx-dashboard] Received ${signal}, flushing WS bars before exit...`);
     clearInterval(wsFlushTimer);
     if (straddleRecordTimer) clearInterval(straddleRecordTimer);
+    if (r2ArchiveTimer) clearInterval(r2ArchiveTimer);
     if (syncTimer) clearTimeout(syncTimer);
     wsClient.stop();
     try {

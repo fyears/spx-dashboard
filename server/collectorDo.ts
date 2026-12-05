@@ -160,6 +160,7 @@ interface DailyCollectorStats {
   tickRowsArchived: number;
   futuBarsWritten: number;
   heatmapCreditsUsed: number;
+  r2DroppedEntries: number;
   capTrippedReason: string | null;
 }
 
@@ -177,6 +178,49 @@ const YEHANGSHE_STREAM_HTTP = 'https://stream.yehangshe.com/v1/stream';
 const YEHANGSHE_FLOW_HTTP = 'https://stream.yehangshe.com/v1/flow/stream';
 const R2_FLUSH_INTERVAL_MS = 5 * 60_000;
 const FUTU_REST_SYNC_INTERVAL_MS = 5 * 60_000;
+const R2_RETRY_BACKOFF_MS = 15_000;
+const MAX_R2_RETRY_ENTRIES = 100_000;
+const MAX_R2_RETRY_BYTES = 16 * 1024 * 1024;
+const NON_OHLC_SIP_CONDITIONS = new Set([
+  'W',
+  'P',
+  'Z',
+  'U',
+  '4',
+  '7',
+  'V',
+  'B',
+  'G',
+  'H',
+  'C',
+  'N',
+  'R',
+  'M',
+  'Q',
+  '6',
+  '9',
+]);
+
+/**
+ * Filters canceled prints and SIP non-OHLC-eligible string sale conditions from Yehangshe
+ * `stock-trades` rows (numeric codes like `1` or `115` are normal extended/odd-lot prints).
+ */
+export function isNonOhlcStockTradeRow(row: Record<string, unknown>): boolean {
+  if (row.canceled === true || row.cancelled === true) return true;
+  for (const field of [row.conditions, row.sale_conditions, row.trade_conditions]) {
+    if (Array.isArray(field)) {
+      for (const c of field) {
+        if (typeof c === 'string' && NON_OHLC_SIP_CONDITIONS.has(c.trim().toUpperCase())) {
+          return true;
+        }
+      }
+    }
+  }
+  if (typeof row.condition === 'string' && NON_OHLC_SIP_CONDITIONS.has(row.condition.trim().toUpperCase())) {
+    return true;
+  }
+  return false;
+}
 
 function emptyDailyStats(date: string): DailyCollectorStats {
   return {
@@ -191,6 +235,7 @@ function emptyDailyStats(date: string): DailyCollectorStats {
     tickRowsArchived: 0,
     futuBarsWritten: 0,
     heatmapCreditsUsed: 0,
+    r2DroppedEntries: 0,
     capTrippedReason: null,
   };
 }
@@ -402,6 +447,13 @@ export class MarketCollectorDO {
   private lastArchiveFlushAtMs = 0;
   private flushInFlight: Promise<void> | null = null;
   private readonly streamFlushInFlight = new Set<ArchiveStreamName>();
+  private readonly streamFlushRetryAfterMs: Record<ArchiveStreamName, number> = {
+    nbbo: 0,
+    flow: 0,
+    ticks: 0,
+    heatmap: 0,
+    skewbot: 0,
+  };
   private readonly registeredInstruments = new Set<string>([
     'US..SPX',
     'US.ESmain',
@@ -447,7 +499,11 @@ export class MarketCollectorDO {
       const savedStats = await this.ctx.storage.get<DailyCollectorStats>('dailyStats');
       const todayEt = formatEtDate(Date.now());
       if (savedStats && savedStats.date === todayEt) {
-        this.dailyStats = { ...emptyDailyStats(todayEt), ...savedStats };
+        this.dailyStats = {
+          ...emptyDailyStats(todayEt),
+          ...savedStats,
+          r2DroppedEntries: Number(savedStats.r2DroppedEntries) || 0,
+        };
       } else {
         this.dailyStats = emptyDailyStats(todayEt);
       }
@@ -717,6 +773,7 @@ export class MarketCollectorDO {
         tickRowsArchived: this.dailyStats.tickRowsArchived,
         futuBarsWritten: this.dailyStats.futuBarsWritten,
         heatmapCreditsUsed: this.dailyStats.heatmapCreditsUsed,
+        r2DroppedEntries: this.dailyStats.r2DroppedEntries,
         capTrippedReason: this.dailyStats.capTrippedReason,
       },
       forceWakeUntilMs: this.forceWakeUntilMs > now ? this.forceWakeUntilMs : null,
@@ -1185,6 +1242,7 @@ export class MarketCollectorDO {
           'yehangshe-ws-1m',
         );
       } else if (channel === 'stock-trades') {
+        if (isNonOhlcStockTradeRow(row)) continue;
         const ticker = String(row.ticker ?? row.symbol ?? '').toUpperCase();
         const sym = toChartSymbolFromTicker(ticker);
         const price = Number(row.price_usd ?? row.price);
@@ -1263,7 +1321,7 @@ export class MarketCollectorDO {
     this.lastEventTsMs = eventTsMs;
     this.lastRecvTsMs = recvTsMs;
 
-    const closed = this.barAggregator.ingestTick({
+    const { closed, accepted } = this.barAggregator.ingestTickWithStatus({
       symbol,
       price,
       volumeDelta,
@@ -1283,12 +1341,15 @@ export class MarketCollectorDO {
         symbol,
         price,
         size: volumeDelta,
+        ...(accepted ? {} : { outlier_filtered: true }),
         event_ts_ms: eventTsMs,
         recv_ts_ms: recvTsMs,
       },
       eventTsMs,
       recvTsMs,
     );
+
+    if (!accepted) return;
 
     const lastSent = this.lastTickBroadcastAt.get(symbol) ?? 0;
     if (recvTsMs - lastSent >= 250) {
@@ -2077,9 +2138,10 @@ export class MarketCollectorDO {
     this.lastFlushAtMs = Date.now();
   }
 
-  private async flushArchiveStream(stream: ArchiveStreamName): Promise<void> {
+  private async flushArchiveStream(stream: ArchiveStreamName, force = false): Promise<void> {
     const bucket = this.env.ARCHIVE_R2;
     if (!bucket || this.streamFlushInFlight.has(stream)) return;
+    if (!force && Date.now() < this.streamFlushRetryAfterMs[stream]) return;
     const entries = this.archiveBuffers[stream];
     if (entries.length === 0) return;
 
@@ -2088,27 +2150,50 @@ export class MarketCollectorDO {
     this.archiveBufferBytes[stream] = 0;
     try {
       const res = await writePartitionedArchiveBatch(bucket, stream, batch, Date.now());
+      this.streamFlushRetryAfterMs[stream] = 0;
       if (res.count > 0) {
         this.dailyStats.r2Puts += res.puts;
         this.dailyStats.r2BytesWritten += res.gzBytes;
       }
       this.lastFlushAtMs = Date.now();
     } catch (err) {
+      this.streamFlushRetryAfterMs[stream] = Date.now() + R2_RETRY_BACKOFF_MS;
       console.warn(`[collector:r2:${stream}]`, err instanceof Error ? err.message : err);
-      const restored = batch.slice(-1000);
-      const restoredBytes = restored.reduce((s, e) => s + e.line.length + 1, 0);
-      this.archiveBuffers[stream].unshift(...restored);
-      this.archiveBufferBytes[stream] += restoredBytes;
+      const combined = [...batch, ...this.archiveBuffers[stream]];
+      let retainedCount = 0;
+      let retainedBytes = 0;
+      for (let i = combined.length - 1; i >= 0; i--) {
+        const entryBytes = combined[i]!.line.length + 1;
+        if (
+          retainedCount + 1 > MAX_R2_RETRY_ENTRIES ||
+          retainedBytes + entryBytes > MAX_R2_RETRY_BYTES
+        ) {
+          break;
+        }
+        retainedCount += 1;
+        retainedBytes += entryBytes;
+      }
+      const startIdx = combined.length - retainedCount;
+      const dropped = startIdx;
+      if (dropped > 0) {
+        this.dailyStats.r2DroppedEntries += dropped;
+      }
+      this.archiveBuffers[stream].splice(
+        0,
+        this.archiveBuffers[stream].length,
+        ...combined.slice(startIdx),
+      );
+      this.archiveBufferBytes[stream] = retainedBytes;
     } finally {
       this.streamFlushInFlight.delete(stream);
     }
   }
 
-  private async flushArchiveBuffers(): Promise<void> {
+  private async flushArchiveBuffers(force = false): Promise<void> {
     if (!this.env.ARCHIVE_R2) return;
     const streams: ArchiveStreamName[] = ['nbbo', 'flow', 'ticks', 'heatmap', 'skewbot'];
     for (const stream of streams) {
-      await this.flushArchiveStream(stream);
+      await this.flushArchiveStream(stream, force);
     }
     const nowMs = Date.now();
     this.lastArchiveFlushAtMs = nowMs;
@@ -2131,7 +2216,7 @@ export class MarketCollectorDO {
         }
       }
       await this.flushD1Batches();
-      await this.flushArchiveBuffers();
+      await this.flushArchiveBuffers(forceDisconnect);
       await this.ctx.storage.put('dailyStats', this.dailyStats);
     })();
     try {

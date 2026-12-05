@@ -219,6 +219,7 @@ class BaseD1MarketStore implements MarketStore {
         PRIMARY KEY (session_date, front_expiry, time_sec)
       )`,
       `CREATE INDEX IF NOT EXISTS idx_skewbot_points_date ON skewbot_points(session_date, time_sec)`,
+      `CREATE INDEX IF NOT EXISTS idx_skewbot_points_updated_at ON skewbot_points(updated_at, session_date)`,
       `CREATE TABLE IF NOT EXISTS accounts (
         username TEXT PRIMARY KEY,
         password_hash TEXT NOT NULL,
@@ -1120,4 +1121,62 @@ export function createD1HttpStore(cfg: D1HttpConfig): MarketStore {
     `D1 HTTP (${cfg.databaseId.slice(0, 8)}...)`,
     new D1HttpExecutor(cfg),
   );
+}
+
+/** Exposes a Cloudflare D1 HTTP API target behind the `D1DatabaseLike` interface for Node archive jobs. */
+export function createD1HttpDatabaseLike(cfg: D1HttpConfig): D1DatabaseLike {
+  const exec = new D1HttpExecutor(cfg);
+  interface BoundHttpStmt extends D1PreparedStatementLike {
+    readonly sqlText: string;
+    getParams(): unknown[];
+  }
+  const isBoundHttpStmt = (s: D1PreparedStatementLike): s is BoundHttpStmt =>
+    'sqlText' in s && 'getParams' in s;
+
+  return {
+    prepare(sql: string): D1PreparedStatementLike {
+      let bound: unknown[] = [];
+      const stmt: BoundHttpStmt = {
+        sqlText: sql,
+        getParams: () => bound,
+        bind(...values: unknown[]) {
+          bound = values.map((v) => (v === undefined ? null : v));
+          return stmt;
+        },
+        async all<T = Record<string, unknown>>() {
+          const results = await exec.queryAll<T>(sql, bound);
+          return { results };
+        },
+        async first<T = Record<string, unknown>>() {
+          const rows = await exec.queryAll<T>(sql, bound);
+          return rows[0] ?? null;
+        },
+        async run() {
+          await exec.run(sql, bound);
+          return {};
+        },
+      };
+      return stmt;
+    },
+    async batch(statements: D1PreparedStatementLike[]) {
+      const items = statements.map((s) =>
+        isBoundHttpStmt(s)
+          ? { sql: s.sqlText, params: s.getParams() }
+          : null,
+      );
+      if (items.some((x) => x === null)) {
+        const out: unknown[] = [];
+        for (const s of statements) {
+          out.push(await s.run());
+        }
+        return out;
+      }
+      await exec.batch(items as Array<{ sql: string; params: unknown[] }>);
+      return items.map(() => ({}));
+    },
+    async exec(sql: string) {
+      await exec.run(sql);
+      return {};
+    },
+  };
 }

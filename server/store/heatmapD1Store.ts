@@ -132,6 +132,7 @@ class BaseD1HeatmapStore implements HeatmapStore {
       )`,
       `CREATE INDEX IF NOT EXISTS idx_hm_buckets_lookup ON heatmap_buckets(ticker, interval_sec, session_date, time_sec)`,
       `CREATE INDEX IF NOT EXISTS idx_hm_buckets_dte ON heatmap_buckets(ticker, interval_sec, dte_td, time_sec)`,
+      `CREATE INDEX IF NOT EXISTS idx_hm_buckets_updated_at ON heatmap_buckets(updated_at, ticker, session_date)`,
       `CREATE TABLE IF NOT EXISTS opening_dealer_gex (
         ticker TEXT NOT NULL,
         session_date TEXT NOT NULL,

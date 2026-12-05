@@ -115,6 +115,9 @@ CREATE TABLE IF NOT EXISTS skewbot_points (
 CREATE INDEX IF NOT EXISTS idx_skewbot_points_date
   ON skewbot_points(session_date, time_sec);
 
+CREATE INDEX IF NOT EXISTS idx_skewbot_points_updated_at
+  ON skewbot_points(updated_at, session_date);
+
 -- Authenticated user accounts and AES-GCM encrypted API credentials
 CREATE TABLE IF NOT EXISTS accounts (
   username TEXT PRIMARY KEY,

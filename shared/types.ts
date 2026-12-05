@@ -905,6 +905,7 @@ export interface CollectorStatusResponse {
     tickRowsArchived: number;
     futuBarsWritten: number;
     heatmapCreditsUsed: number;
+    r2DroppedEntries?: number;
     capTrippedReason: string | null;
   };
   forceWakeUntilMs: number | null;

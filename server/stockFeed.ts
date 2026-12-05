@@ -1,3 +1,4 @@
+import { sanitize1mBarSpikes } from '../shared/barSanitizer.ts';
 import type {
   CandleBar,
   DailyHistoryResponse,
@@ -12,6 +13,7 @@ import type {
   TransportStatus,
 } from '../shared/types.ts';
 import { stockSymbolToTicker } from '../shared/types.ts';
+import { isUsExtended1Session } from '../shared/wsBarAggregator.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
 import type { MarketStore } from './store/types.ts';
 import {
@@ -36,9 +38,16 @@ const MAX_CACHED_TICKERS = 24;
 /** Futu `extended_time`: 1 = pre + regular + after-hours, 2 = overnight + regular. Union is the full 24h session. */
 const EXT_MODES = [1, 2] as const;
 
+interface StockBarsCacheEntry {
+  at: number;
+  bars: CandleBar[];
+  ext1StartSec: number | null;
+  ext2StartSec: number | null;
+}
+
 interface StockCache {
   quote?: { at: number; quote: QuoteData; state: string };
-  bars?: { at: number; bars: CandleBar[] };
+  bars?: StockBarsCacheEntry;
   daily?: { at: number; bars: CandleBar[] };
   yhsCatchupAt?: number;
   yhsDailyAt?: number;
@@ -153,13 +162,24 @@ export class StockFeed {
     });
   }
 
-  private async loadRecentBars(code: string, force: boolean): Promise<CandleBar[]> {
+  private async loadRecentBars(
+    code: string,
+    force: boolean,
+  ): Promise<{ bars: CandleBar[]; ext1StartSec: number | null; ext2StartSec: number | null }> {
     const c = this.slot(code);
-    if (!force && c.bars && Date.now() - c.bars.at < BARS_TTL_MS) return c.bars.bars;
+    if (!force && c.bars && Date.now() - c.bars.at < BARS_TTL_MS) {
+      return {
+        bars: c.bars.bars,
+        ext1StartSec: c.bars.ext1StartSec,
+        ext2StartSec: c.bars.ext2StartSec,
+      };
+    }
     return this.dedupe(`bars:${code}`, async () => {
       const merged = new Map<number, CandleBar>();
       for (const b of c.bars?.bars ?? []) merged.set(b.time, b);
       const fresh = c.bars === undefined;
+      let ext1StartSec = c.bars?.ext1StartSec ?? null;
+      let ext2StartSec = c.bars?.ext2StartSec ?? null;
       let anyOk = false;
       let lastErr: unknown = null;
       for (const ext of EXT_MODES) {
@@ -172,7 +192,18 @@ export class StockFeed {
             bars = await this.rest.fetchIntradayKlines(code, 360, ext);
           }
           anyOk = true;
-          for (const b of bars) merged.set(b.time, b);
+          if (bars.length > 0) {
+            let earliest = bars[0]!.time;
+            for (const b of bars) {
+              if (b.time < earliest) earliest = b.time;
+              merged.set(b.time, b);
+            }
+            if (ext === 1) {
+              ext1StartSec = ext1StartSec === null ? earliest : Math.min(ext1StartSec, earliest);
+            } else if (ext === 2) {
+              ext2StartSec = ext2StartSec === null ? earliest : Math.min(ext2StartSec, earliest);
+            }
+          }
         } catch (err) {
           lastErr = err;
         }
@@ -182,8 +213,8 @@ export class StockFeed {
       }
       const sorted = Array.from(merged.values()).sort((a, b) => a.time - b.time);
       const capped = sorted.length > 7500 ? sorted.slice(sorted.length - 7500) : sorted;
-      c.bars = { at: Date.now(), bars: capped };
-      return capped;
+      c.bars = { at: Date.now(), bars: capped, ext1StartSec, ext2StartSec };
+      return { bars: capped, ext1StartSec, ext2StartSec };
     });
   }
 
@@ -400,7 +431,8 @@ export class StockFeed {
         opts?.yehangsheApiKey,
         force,
       );
-      const marked = markReal(bars1m);
+      const sanitized1m = sanitize1mBarSpikes(bars1m).bars;
+      const marked = markReal(sanitized1m);
       const live = this.buildLiveFromBars(code, marked, dailyBars);
       return {
         activeSymbol: code,
@@ -415,14 +447,28 @@ export class StockFeed {
       };
     }
 
-    const [{ quote, state }, futuBars, stored1m] = await Promise.all([
-      this.loadQuote(code, force),
-      this.loadRecentBars(code, force),
-      this.store.getLatestBars(code, 1, 2000).catch(() => [] as CandleBar[]),
-    ]);
-    const mergedBars = stored1m.length > 0 ? mergeBarLists(stored1m, futuBars) : futuBars;
-    const marked = markReal(mergedBars);
-    const live = this.buildLive(code, quote, state, mergedBars);
+    const [{ quote, state }, { bars: futuBars, ext1StartSec, ext2StartSec }, stored1m] =
+      await Promise.all([
+        this.loadQuote(code, force),
+        this.loadRecentBars(code, force),
+        this.store.getLatestBars(code, 1, 2000).catch(() => [] as CandleBar[]),
+      ]);
+    const filteredStored =
+      stored1m.length > 0
+        ? stored1m.filter((b) => {
+            if (ext1StartSec !== null && b.time >= ext1StartSec && isUsExtended1Session(b.time)) {
+              return false;
+            }
+            if (ext2StartSec !== null && b.time >= ext2StartSec && !isUsExtended1Session(b.time)) {
+              return false;
+            }
+            return true;
+          })
+        : [];
+    const mergedBars = filteredStored.length > 0 ? mergeBarLists(filteredStored, futuBars) : futuBars;
+    const sanitizedBars = sanitize1mBarSpikes(mergedBars).bars;
+    const marked = markReal(sanitizedBars);
+    const live = this.buildLive(code, quote, state, sanitizedBars);
     if (live.marketPhase !== 'CLOSED' && live.spyPrice !== null && live.spyPrice > 0) {
       const liveMinSec = Math.floor((live.spxDataTimeMs || Date.now()) / 60_000) * 60;
       if (marked.length > 0) {
@@ -483,7 +529,7 @@ export class StockFeed {
           // Return stored bars if any
         }
       }
-      const marked = markReal(bars);
+      const marked = markReal(sanitize1mBarSpikes(bars).bars);
       return {
         symbol: code,
         dataSource: bars.length > 0 && !opts?.yehangsheApiKey ? 'sqlite' : 'yehangshe-api',
@@ -515,7 +561,9 @@ export class StockFeed {
         }
       }
     }
-    const bars = markReal(Array.from(merged.values()).sort((a, b) => a.time - b.time));
+    const bars = markReal(
+      sanitize1mBarSpikes(Array.from(merged.values()).sort((a, b) => a.time - b.time)).bars,
+    );
     return {
       symbol: code,
       dataSource: 'futu-api',

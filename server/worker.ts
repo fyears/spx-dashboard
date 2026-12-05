@@ -10,19 +10,8 @@ import { MarketEngine, getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { FutuOAuthRefreshBrokerResult, OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
-import {
-  D1_ARCHIVE_STREAMS,
-  isLegacyArchiveKey,
-  isValidD1ArchiveKey,
-  isValidPartitionedArchiveKey,
-  type D1ArchiveStreamName,
-  type R2BucketLike,
-} from './r2Archive.ts';
-import {
-  exportD1ArchiveToR2,
-  loadD1ArchiveState,
-  runHourlyD1ArchiveIfDue,
-} from './d1ArchiveExporter.ts';
+import { handleArchiveApiRequest, runGroundTruthCronCycle } from './archiveApi.ts';
+import { type R2BucketLike } from './r2Archive.ts';
 import { createD1BindingStore } from './store/d1Store.ts';
 import type { D1DatabaseLike } from './store/d1Store.ts';
 import { createD1BindingHeatmapStore } from './store/heatmapD1Store.ts';
@@ -544,202 +533,15 @@ async function handleWorkerRequest(
     return out;
   }
 
-  if (request.method === 'GET' && url.pathname === '/api/archive/list') {
-    if (!env.ARCHIVE_R2) {
-      return Response.json({ ok: false, prefix: '', truncated: false, cursor: null, objects: [], error: 'ARCHIVE_R2 unavailable' }, { status: 503 });
-    }
-    const prefix = (url.searchParams.get('prefix') || '').replace(/^\/+/, '');
-    const limitRaw = Number(url.searchParams.get('limit') || 50);
-    const limit = Math.max(1, Math.min(1000, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 50));
-    const cursor = url.searchParams.get('cursor') || undefined;
-    const listed = await env.ARCHIVE_R2.list({
-      prefix: prefix || undefined,
-      limit,
-      cursor,
-      include: ['customMetadata'],
+  if (url.pathname.startsWith('/api/archive/')) {
+    const archiveRes = await handleArchiveApiRequest(request, url, {
+      db: env.DB,
+      heatmapDb: env.HEATMAP_DB,
+      bucket: env.ARCHIVE_R2 ?? null,
+      authUsername,
+      runtimeLabel: 'worker',
     });
-    return Response.json({
-      ok: true,
-      prefix,
-      truncated: listed.truncated,
-      cursor: listed.cursor ?? null,
-      objects: listed.objects.map((o) => ({
-        key: o.key,
-        size: o.size,
-        uploadedAt: o.uploaded instanceof Date ? o.uploaded.toISOString() : null,
-        customMetadata: o.customMetadata,
-      })),
-    });
-  }
-
-  if (request.method === 'PUT' && url.pathname === '/api/archive/object') {
-    if (!authUsername) {
-      return Response.json(
-        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
-        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
-      );
-    }
-    if (!env.ARCHIVE_R2) {
-      return Response.json({ ok: false, error: 'ARCHIVE_R2 unavailable' }, { status: 503 });
-    }
-    const key = (url.searchParams.get('key') || '').trim();
-    if (!isValidPartitionedArchiveKey(key) && !isValidD1ArchiveKey(key)) {
-      return Response.json({ ok: false, error: 'Invalid partitioned archive key' }, { status: 400 });
-    }
-    const buf = new Uint8Array(await request.arrayBuffer());
-    if (
-      buf.byteLength < 20 ||
-      buf.byteLength > 32 * 1024 * 1024 ||
-      buf[0] !== 0x1f ||
-      buf[1] !== 0x8b
-    ) {
-      return Response.json({ ok: false, error: 'Invalid gzipped NDJSON body' }, { status: 400 });
-    }
-    const segments = key.split('/');
-    const keyStream = segments[0]!;
-    const keyTicker = segments[1]!;
-    const hdr = (name: string): string => (request.headers.get(name) || '').trim();
-    const metaStream = hdr('x-archive-stream') || keyStream;
-    const metaTicker = hdr('x-archive-ticker') || keyTicker;
-    if (metaStream !== keyStream || metaTicker !== keyTicker) {
-      return Response.json(
-        { ok: false, error: 'Archive metadata headers do not match key partition' },
-        { status: 400 },
-      );
-    }
-    const customMetadata: Record<string, string> = {
-      stream: metaStream,
-      ticker: metaTicker,
-      count: hdr('x-archive-count') || '0',
-      raw_bytes: hdr('x-archive-raw-bytes') || '0',
-      gz_bytes: hdr('x-archive-gz-bytes') || String(buf.byteLength),
-      min_event_ts_ms: hdr('x-archive-min-event-ts-ms') || '0',
-      max_event_ts_ms: hdr('x-archive-max-event-ts-ms') || '0',
-      min_recv_ts_ms: hdr('x-archive-min-recv-ts-ms') || '0',
-      max_recv_ts_ms: hdr('x-archive-max-recv-ts-ms') || '0',
-    };
-    const partitionHdr = hdr('x-archive-partition');
-    if (partitionHdr) {
-      customMetadata.partition = partitionHdr.slice(0, 32);
-    }
-    const sourceHdr = hdr('x-archive-source');
-    if (sourceHdr) {
-      customMetadata.source = sourceHdr.slice(0, 64);
-    }
-    const backfilledAtHdr = hdr('x-archive-backfilled-at-ms');
-    if (backfilledAtHdr) {
-      customMetadata.backfilled_at_ms = backfilledAtHdr.slice(0, 32);
-    }
-    const exportedAtHdr = hdr('x-archive-exported-at-ms');
-    if (exportedAtHdr) {
-      customMetadata.exported_at_ms = exportedAtHdr.slice(0, 32);
-    }
-    await env.ARCHIVE_R2.put(key, buf, {
-      httpMetadata: {
-        contentType: 'application/x-ndjson',
-        contentEncoding: 'gzip',
-      },
-      customMetadata,
-    });
-    return Response.json({
-      ok: true,
-      key,
-      gzBytes: buf.byteLength,
-    });
-  }
-
-  if (request.method === 'GET' && url.pathname === '/api/archive/d1-status') {
-    if (!authUsername) {
-      return Response.json(
-        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
-        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
-      );
-    }
-    return Response.json({
-      ok: true,
-      state: await loadD1ArchiveState(env.DB),
-    });
-  }
-
-  if (request.method === 'POST' && url.pathname === '/api/archive/export-d1') {
-    if (!authUsername) {
-      return Response.json(
-        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
-        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
-      );
-    }
-    if (!env.ARCHIVE_R2) {
-      return Response.json({ ok: false, error: 'ARCHIVE_R2 unavailable' }, { status: 503 });
-    }
-    const body = (await request.json().catch(() => ({}))) as {
-      mode?: unknown;
-      streams?: unknown;
-      maxPartitions?: unknown;
-      reset?: unknown;
-    } | null;
-    const mode: 'incremental' | 'full' = body?.mode === 'full' ? 'full' : 'incremental';
-    let streams: D1ArchiveStreamName[] | undefined;
-    if (Array.isArray(body?.streams) && body.streams.length > 0) {
-      streams = body.streams.filter(
-        (s): s is D1ArchiveStreamName =>
-          typeof s === 'string' && (D1_ARCHIVE_STREAMS as readonly string[]).includes(s),
-      );
-      if (streams.length === 0) {
-        return Response.json({ ok: false, error: 'Invalid D1 archive streams' }, { status: 400 });
-      }
-    }
-    const rawMax =
-      typeof body?.maxPartitions === 'number' && Number.isFinite(body.maxPartitions)
-        ? body.maxPartitions
-        : 80;
-    const maxPartitions = Math.max(1, Math.min(150, Math.floor(rawMax)));
-    const reset = body?.reset === true;
-    try {
-      const result = await exportD1ArchiveToR2(
-        { db: env.DB, heatmapDb: env.HEATMAP_DB, bucket: env.ARCHIVE_R2 },
-        {
-          mode,
-          streams,
-          maxPartitions,
-          reset,
-          source: mode === 'full' ? 'd1-backfill-archive' : 'd1-manual-archive',
-        },
-      );
-      return Response.json(result);
-    } catch (err) {
-      return Response.json(
-        { ok: false, error: err instanceof Error ? err.message : String(err) },
-        { status: 500 },
-      );
-    }
-  }
-
-  if (request.method === 'POST' && url.pathname === '/api/archive/delete-legacy') {
-    if (!authUsername) {
-      return Response.json(
-        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
-        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
-      );
-    }
-    if (!env.ARCHIVE_R2 || typeof env.ARCHIVE_R2.delete !== 'function') {
-      return Response.json({ ok: false, error: 'ARCHIVE_R2 delete unavailable' }, { status: 503 });
-    }
-    const body = (await request.json().catch(() => null)) as { keys?: unknown } | null;
-    if (!body || !Array.isArray(body.keys) || body.keys.length < 1 || body.keys.length > 500) {
-      return Response.json({ ok: false, error: 'Expected 1..500 legacy keys' }, { status: 400 });
-    }
-    const validKeys: string[] = [];
-    for (const k of body.keys) {
-      if (typeof k !== 'string' || !isLegacyArchiveKey(k)) {
-        return Response.json(
-          { ok: false, error: `Refusing non-legacy archive key: ${String(k).slice(0, 80)}` },
-          { status: 400 },
-        );
-      }
-      validKeys.push(k);
-    }
-    await env.ARCHIVE_R2.delete(validKeys);
-    return Response.json({ ok: true, deleted: validKeys.length });
+    if (archiveRes) return archiveRes;
   }
 
   if (request.method === 'GET' && url.pathname === '/api/yehangshe/option-quote-history') {
@@ -964,11 +766,11 @@ export default {
     }
     if (env.ARCHIVE_R2) {
       ctx.waitUntil(
-        runHourlyD1ArchiveIfDue(
+        runGroundTruthCronCycle(
           { db: env.DB, heatmapDb: env.HEATMAP_DB, bucket: env.ARCHIVE_R2 },
           event?.scheduledTime,
         ).catch((err) => {
-          console.warn('[cron:d1-archive]', err instanceof Error ? err.message : err);
+          console.warn('[cron:ground-truth]', err instanceof Error ? err.message : err);
         }),
       );
     }

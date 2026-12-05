@@ -82,10 +82,11 @@
 │   ├── oauth.ts                        # Web Crypto OAuth 2.1 + PKCE 只读授权与 Refresh Broker
 │   ├── futuRest.ts / futuWs.ts         # 富途纯云端 REST / WS 客户端
 │   ├── yehangsheRest.ts                # 夜航社纯云端 REST 客户端与配额解析
-│   ├── r2Archive.ts                    # ARCHIVE_R2 流式 Gzip NDJSON 分区写入器
-│   ├── d1ArchiveExporter.ts            # 每小时 :15 触发的 D1 -> R2 增量镜像导出器
-│   ├── visitsApi.ts                    # /visits 接口与非阻塞审计记录
-│   └── store/                          # schema.sql / heatmapSchema.sql / visitsSchema.sql 及 D1/SQLite 实现
+│   ├── r2Archive.ts / d1ArchiveExporter.ts # ARCHIVE_R2 v2 SHA-256 写入与 9 流 D1/SQLite 确定性导出
+│   ├── r2Compactor.ts / r2Rehydrator.ts    # curated/{nbbo,flow,ticks} 融合、Manifest 与无损重灌/对账
+│   ├── r2S3Client.ts / archiveApi.ts       # Node S3 SigV4 客户端及 Worker/VPS 共享 /api/archive/* 路由
+│   ├── visitsApi.ts                        # /visits 接口与非阻塞审计记录
+│   └── store/                              # schema.sql / heatmapSchema.sql / visitsSchema.sql 及三栖适配器
 │
 ├── src/
 │   ├── main.ts                         # 主看板状态管理、Provider/标的切换与模块编排
@@ -101,7 +102,7 @@
 │   ├── smc/                            # Smart Money Concepts 市场结构与流动性识别
 │   └── vrvp/                           # 成交量分布图 (Visible Range Volume Profile)
 │
-├── scripts/                            # CLI 历史回填与离线期权/Heatmap 下载导入工具
+├── scripts/                            # CLI 历史回填、R2 Ground Truth 运维与离线期权/Heatmap 脚本
 └── tests/                              # 鉴权、PKCE、DO、合成、Skewbot、Flow Pulse、R2 导出等测试集
 ```
 
@@ -116,7 +117,7 @@
 | **`DB` 主库**（本地 `data/market.db`） | [`server/store/schema.sql`](./server/store/schema.sql) | `instruments`, `bars`（仅官方真实 1m/日线）, `daily_mappings`, `kv_store`（含 R2 导出游标 `r2_d1_archive_state_v1`）, `key_levels`, `atm_straddle_1m`, `skewbot_points`, `accounts` |
 | **`HEATMAP_DB` 热力图库**（本地 `data/heatmap.db`） | [`server/store/heatmapSchema.sql`](./server/store/heatmapSchema.sql) | `heatmap_buckets`（[`shared/heatmapCodec.ts`](./shared/heatmapCodec.ts) Base64/Deflate 压缩分桶）, `opening_dealer_gex`（每日开收盘 GEX 汇总） |
 | **`VISITS_DB` 审计与限流库**（本地 `data/visits.db`） | [`server/store/visitsSchema.sql`](./server/store/visitsSchema.sql) | `visit_hourly`（按 UTC 小时聚合的 `WITHOUT ROWID` 行为审计计数，不暴露原始 IP）, `auth_rate_limit`（登录防爆破锁定状态） |
-| **`ARCHIVE_R2` 归档桶** | [`server/r2Archive.ts`](./server/r2Archive.ts)<br>[`server/d1ArchiveExporter.ts`](./server/d1ArchiveExporter.ts) | 均采用 **Gzip NDJSON** + 双时态字段（`event_ts_ms` + `recv_ts_ms`）：<br>• **5 个 DO 实时流（只增）**：`nbbo`、`flow`、`ticks`、`heatmap`、`skewbot`<br>• **6 个小时级 Cron `:15` D1 镜像流（幂等覆盖）**：`bars_1m`（过滤 `-partial` 与未收盘柱）、`bars_1d`、`daily_mappings`、`atm_straddle_1m`、`opening_dealer_gex`、`key_levels` |
+| **`ARCHIVE_R2` 收敛 Ground Truth（v2）** | [`server/r2Archive.ts`](./server/r2Archive.ts)<br>[`server/d1ArchiveExporter.ts`](./server/d1ArchiveExporter.ts)<br>[`server/r2Compactor.ts`](./server/r2Compactor.ts)<br>[`server/r2Rehydrator.ts`](./server/r2Rehydrator.ts) | 均采用 **Gzip NDJSON** + 双时态字段（`event_ts_ms` + `recv_ts_ms`）+ `schema_version=2`、`sha256`、`finalized` 标记：<br>• **5 个 DO 原始着陆流（`raw` 只增不删）**：`nbbo`、`flow`、`ticks`、`heatmap`、`skewbot`<br>• **3 个日终去重融合流（`curated/`）**：`curated/{nbbo,flow,ticks}`（保留最早 `recv_ts_ms`）<br>• **9 个 D1/SQLite 确定性收敛流（全业务表覆盖）**：`bars_1m`（含 `deferredPartitions` 防尾根漏导与空分区删除）、`bars_1d`、`daily_mappings`、`atm_straddle_1m`、`opening_dealer_gex`、`key_levels`、`heatmap_buckets`（解码为明文 JSON）、`skewbot_points`、`instruments`<br>• **Manifest 与闭环验证**：`_manifests/ground-truth-latest.json`，配合 `rehydrateD1FromR2`（强制 `sha256` 校验）与 `reconcileD1WithR2` 随时重建与对账 |
 
 ---
 
@@ -153,14 +154,27 @@ export AUTH_BOOTSTRAP_PASSWORD="<10~128位初始化密码>"
 # export CF_HEATMAP_D1_DATABASE_ID="..."
 # export CF_VISITS_D1_DATABASE_ID="..."
 
+# 可选：兼容 Cloudflare R2 Ground Truth v2（通过 S3 SigV4 API，配合本地 SQLite 或远程 D1 HTTP）
+# export R2_ACCOUNT_ID="<Cloudflare Account ID，也可直接复用 CF_ACCOUNT_ID>"
+# export R2_ACCESS_KEY_ID="<R2 S3 Access Key ID>"
+# export R2_SECRET_ACCESS_KEY="<R2 S3 Secret Access Key>"
+# export R2_BUCKET_NAME="spx-market-archive"
+# export DISABLE_R2_AUTO_SYNC="0"   # 设为 1 可禁用 15 分钟自动后台收敛
+
 npm start
 ```
 
-### 3. CLI 批量补录历史真实 K 线
-[`scripts/backfill-range.ts`](./scripts/backfill-range.ts) 可按日期区间批量回填官方真实 1m（ETF 自动双通 `ext=1,2`）与日线（该脚本离线使用的 `.futu-dashboard-auth.json` 已被 `.gitignore` 忽略）：
+### 3. CLI 批量补录历史与 R2 Ground Truth 运维
+[`scripts/backfill-range.ts`](./scripts/backfill-range.ts) 可按日期区间批量回填官方真实 1m（ETF 自动双通 `ext=1,2`）与日线（该脚本离线使用的 `.futu-dashboard-auth.json` 已被 `.gitignore` 忽略）；[`scripts/r2-ground-truth.ts`](./scripts/r2-ground-truth.ts) 支持对本地 SQLite 或远程 D1 执行全量导出、原始流融合、对账与 SHA-256 无损重灌：
 ```bash
 node scripts/backfill-range.ts --start 2026-09-01 --symbols US..SPX,US.ESmain,US.SPY
 node scripts/backfill-range.ts --start 2026-09-01 --symbols US..NDX,US.NQmain,US.QQQ
+
+# Node / VPS 上执行 R2 Ground Truth v2 全量收敛、对账与从 R2 灾备重建
+node scripts/r2-ground-truth.ts --cmd export --mode full --loop
+node scripts/r2-ground-truth.ts --cmd compact --loop
+node scripts/r2-ground-truth.ts --cmd reconcile
+node scripts/r2-ground-truth.ts --cmd rehydrate --dry-run
 ```
 
 ### 4. Cloudflare Worker + DO + 3×D1 + R2 部署
@@ -199,4 +213,4 @@ node scripts/backfill-range.ts --start 2026-09-01 --symbols US..NDX,US.NQmain,US
 | **行情与历史** | `GET /api/snapshot` · `GET /api/history` · `GET /api/daily` · `GET /api/stream` | 本地优先历史分页、24h 内存合成序列、Node SSE 实时推送 |
 | **DO & WS 代理** | `WS /api/ws/live` · `WS /api/futu/ws`<br>`GET/POST /api/collector/status` & `/control` | 浏览器复用同源 WS（行情 / Heatmap / Skewbot / Flow）及 DO 状态监控与强制重启/重载 |
 | **期权量化与点位** | `GET/POST /api/heatmap/history` & `/sync`<br>`GET/POST /api/straddle/spx`<br>`GET /api/skewbot/spx/live` · `/snapshot` · `/history`<br>`GET/POST/DELETE /api/levels` | 5m Heatmap、Opening Dealer GEX、0DTE ATM Straddle、Skewbot 曲面与 Key Levels |
-| **数仓导出与审计** | `GET /api/storage/stats` · `POST /api/storage/backfill`<br>`GET/POST /api/archive/status` & `/export`<br>`GET /api/visits/stats` | D1 存储统计、手工历史回填、D1→R2 导出水位检查/触发及 `/visits` 行为审计数据 |
+| **数仓导出与审计** | `GET /api/storage/stats` · `POST /api/storage/backfill`<br>`GET/POST /api/archive/d1-status` · `/export-d1` · `/compact-raw` · `/reconcile` · `/rehydrate`<br>`GET /api/visits/stats` | D1/SQLite 存储统计、手工回填、R2 Ground Truth v2（Worker & Node VPS 通用）导出/融合/对账/重灌与 `/visits` 审计 |

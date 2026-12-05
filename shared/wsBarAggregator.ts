@@ -8,12 +8,8 @@ const etWeekdayHmFmt = new Intl.DateTimeFormat('en-US', {
   hour12: false,
 });
 
-/**
- * Checks whether a 1m bar timestamp (Unix seconds, bar start) falls inside US Regular Trading Hours:
- * Monday–Friday, 09:30–15:59 ET (half-open [09:30, 16:00) ET).
- */
-export function isUsRegularTradingHour(timeSec: number): boolean {
-  if (!Number.isFinite(timeSec) || timeSec <= 0) return false;
+function getEtWeekdayAndMinutes(timeSec: number): { weekday: string; mins: number } | null {
+  if (!Number.isFinite(timeSec) || timeSec <= 0) return null;
   const parts = etWeekdayHmFmt.formatToParts(new Date(timeSec * 1000));
   let weekday = '';
   let hour = 0;
@@ -23,9 +19,27 @@ export function isUsRegularTradingHour(timeSec: number): boolean {
     if (p.type === 'hour') hour = Number(p.value) % 24;
     if (p.type === 'minute') minute = Number(p.value);
   }
-  if (weekday === 'Sat' || weekday === 'Sun') return false;
-  const mins = hour * 60 + minute;
-  return mins >= 9 * 60 + 30 && mins < 16 * 60;
+  return { weekday, mins: hour * 60 + minute };
+}
+
+/**
+ * Checks whether a 1m bar timestamp (Unix seconds, bar start) falls inside US Regular Trading Hours:
+ * Monday–Friday, 09:30–15:59 ET (half-open [09:30, 16:00) ET).
+ */
+export function isUsRegularTradingHour(timeSec: number): boolean {
+  const info = getEtWeekdayAndMinutes(timeSec);
+  if (!info || info.weekday === 'Sat' || info.weekday === 'Sun') return false;
+  return info.mins >= 9 * 60 + 30 && info.mins < 16 * 60;
+}
+
+/**
+ * Checks whether a 1m bar timestamp (Unix seconds, bar start) falls inside US Extended Session 1
+ * (Futu `extended_time=1` coverage): Monday–Friday, 04:00–19:59 ET (pre-market + regular + after-hours).
+ */
+export function isUsExtended1Session(timeSec: number): boolean {
+  const info = getEtWeekdayAndMinutes(timeSec);
+  if (!info || info.weekday === 'Sat' || info.weekday === 'Sun') return false;
+  return info.mins >= 4 * 60 && info.mins < 20 * 60;
 }
 
 export interface WsAggregatedBar {
@@ -87,26 +101,102 @@ function toAggregatedBar(state: ActiveMinuteState, complete: boolean): WsAggrega
   };
 }
 
+export interface WsOutlierGuardOptions {
+  enabled?: boolean;
+  maxSingleTickPct?: number;
+  confirmBandPct?: number;
+  confirmMinTicks?: number;
+  confirmMinSpanMs?: number;
+  confirmBurstTicks?: number;
+  confirmWindowMs?: number;
+}
+
+interface ResolvedOutlierGuardOptions {
+  enabled: boolean;
+  maxSingleTickPct: number;
+  confirmBandPct: number;
+  confirmMinTicks: number;
+  confirmMinSpanMs: number;
+  confirmBurstTicks: number;
+  confirmWindowMs: number;
+}
+
+interface PendingOutlierTick {
+  price: number;
+  volumeDelta: number;
+  timeMs: number;
+  nowMs: number;
+}
+
+interface SymbolAnchorState {
+  anchorPrice: number;
+  lastAcceptedTimeMs: number;
+  pending: PendingOutlierTick[];
+}
+
+export interface WsIngestStatusResult {
+  closed: WsAggregatedBar[];
+  accepted: boolean;
+}
+
 /**
  * Aggregates live WebSocket ticks into 1-minute OHLCV bars while distinguishing
- * complete bars from partial/boundary bars (mid-minute connect, disconnect, or open-minute checkpoints).
+ * complete bars from partial/boundary bars (mid-minute connect, disconnect, or open-minute checkpoints)
+ * and gating isolated bad-print spikes through a strictly causal confirmation buffer.
  */
 export class WsBarAggregator {
   private readonly graceMs: number;
   private readonly lateTickWindowMs: number;
+  private readonly outlierGuard: ResolvedOutlierGuardOptions;
   private connectedSinceMs: number | null = null;
   private readonly active = new Map<ChartSymbol, ActiveMinuteState>();
   private readonly recentlyClosed = new Map<string, RecentlyClosedState>();
+  private readonly anchors = new Map<ChartSymbol, SymbolAnchorState>();
 
-  constructor(opts?: { graceMs?: number; lateTickWindowMs?: number }) {
+  constructor(opts?: {
+    graceMs?: number;
+    lateTickWindowMs?: number;
+    outlierGuard?: WsOutlierGuardOptions;
+  }) {
     this.graceMs = Math.max(0, opts?.graceMs ?? 3000);
     this.lateTickWindowMs = Math.max(0, opts?.lateTickWindowMs ?? 10_000);
+    const og = opts?.outlierGuard;
+    this.outlierGuard = {
+      enabled: og?.enabled ?? true,
+      maxSingleTickPct: Math.max(0.001, og?.maxSingleTickPct ?? 0.012),
+      confirmBandPct: Math.max(0.001, og?.confirmBandPct ?? 0.01),
+      confirmMinTicks: Math.max(1, og?.confirmMinTicks ?? 2),
+      confirmMinSpanMs: Math.max(0, og?.confirmMinSpanMs ?? 1500),
+      confirmBurstTicks: Math.max(2, og?.confirmBurstTicks ?? 5),
+      confirmWindowMs: Math.max(1000, og?.confirmWindowMs ?? 30_000),
+    };
   }
 
   markConnected(nowMs = Date.now()): void {
     this.connectedSinceMs = nowMs;
     for (const st of this.active.values()) {
       st.startedClean = false;
+    }
+  }
+
+  /**
+   * Seeds the causal outlier-guard anchor price for a symbol from an authoritative reference
+   * without touching pending confirmation entries unless they are cleared on seed.
+   */
+  seedReferencePrice(symbol: ChartSymbol, price: number, timeMs = Date.now()): void {
+    if (!Number.isFinite(price) || price <= 0) return;
+    const safeTimeMs = Number.isFinite(timeMs) && timeMs > 0 ? timeMs : Date.now();
+    const existing = this.anchors.get(symbol);
+    if (existing) {
+      existing.anchorPrice = price;
+      existing.lastAcceptedTimeMs = Math.max(existing.lastAcceptedTimeMs, safeTimeMs);
+      existing.pending = [];
+    } else {
+      this.anchors.set(symbol, {
+        anchorPrice: price,
+        lastAcceptedTimeMs: safeTimeMs,
+        pending: [],
+      });
     }
   }
 
@@ -125,6 +215,8 @@ export class WsBarAggregator {
     if (!Number.isFinite(bar.open) || !Number.isFinite(bar.close) || bar.open <= 0 || bar.close <= 0) {
       return;
     }
+
+    this.seedReferencePrice(symbol, bar.close, Math.max(bar.time * 1000, nowMs));
 
     const vol = Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0;
     const existing = this.active.get(symbol);
@@ -163,27 +255,115 @@ export class WsBarAggregator {
   }
 
   ingestTick(input: WsTickInput): WsAggregatedBar[] {
+    return this.ingestTickWithStatus(input).closed;
+  }
+
+  /**
+   * Ingests a live tick through the strictly causal pending-outlier confirmation gate.
+   * Returns `accepted: false` when a print is invalid, dropped, or held awaiting confirmation.
+   */
+  ingestTickWithStatus(input: WsTickInput): WsIngestStatusResult {
     const { symbol, price, timeMs } = input;
     const nowMs = input.nowMs ?? Date.now();
     if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(timeMs) || timeMs <= 0) {
-      return [];
+      return { closed: [], accepted: false };
     }
     // Reject stale initial-snapshot ticks and future clock skew
     if (this.connectedSinceMs !== null && timeMs < this.connectedSinceMs - 120_000) {
-      return [];
+      return { closed: [], accepted: false };
     }
     if (timeMs > nowMs + 60_000) {
-      return [];
+      return { closed: [], accepted: false };
     }
 
     const minuteSec = Math.floor(timeMs / 60_000) * 60;
     if (isIndexSymbol(symbol) && !isUsRegularTradingHour(minuteSec)) {
-      return [];
+      return { closed: [], accepted: false };
     }
 
     const rawDelta = input.volumeDelta ?? 0;
     const safeDelta = Number.isFinite(rawDelta) && rawDelta > 0 ? rawDelta : 0;
 
+    const anchorState = this.anchors.get(symbol);
+    if (!this.outlierGuard.enabled || !anchorState) {
+      this.anchors.set(symbol, {
+        anchorPrice: price,
+        lastAcceptedTimeMs: timeMs,
+        pending: [],
+      });
+      return {
+        closed: this.applyAcceptedTick(symbol, price, safeDelta, timeMs, nowMs, minuteSec),
+        accepted: true,
+      };
+    }
+
+    const relDev = Math.abs(price - anchorState.anchorPrice) / anchorState.anchorPrice;
+    if (relDev <= this.outlierGuard.maxSingleTickPct) {
+      anchorState.pending = [];
+      anchorState.anchorPrice = price;
+      anchorState.lastAcceptedTimeMs = timeMs;
+      return {
+        closed: this.applyAcceptedTick(symbol, price, safeDelta, timeMs, nowMs, minuteSec),
+        accepted: true,
+      };
+    }
+
+    // Suspected outlier tick: require strictly causal confirmation within the pending window
+    anchorState.pending = anchorState.pending.filter(
+      (p) => timeMs - p.timeMs >= 0 && timeMs - p.timeMs <= this.outlierGuard.confirmWindowMs,
+    );
+
+    if (
+      anchorState.pending.length === 0 ||
+      Math.abs(price - anchorState.pending[0]!.price) / anchorState.pending[0]!.price >
+        this.outlierGuard.confirmBandPct
+    ) {
+      anchorState.pending = [{ price, volumeDelta: safeDelta, timeMs, nowMs }];
+      return { closed: [], accepted: false };
+    }
+
+    anchorState.pending.push({ price, volumeDelta: safeDelta, timeMs, nowMs });
+
+    const spanMs = timeMs - anchorState.pending[0]!.timeMs;
+    const distinctPrices = new Set(anchorState.pending.map((p) => p.price)).size;
+    const reopenedAfterSilence = timeMs - anchorState.lastAcceptedTimeMs > 30 * 60_000;
+    const confirmed =
+      (anchorState.pending.length >= this.outlierGuard.confirmMinTicks &&
+        (reopenedAfterSilence ? spanMs >= 0 : spanMs >= this.outlierGuard.confirmMinSpanMs)) ||
+      (anchorState.pending.length >= this.outlierGuard.confirmBurstTicks && distinctPrices >= 3);
+
+    if (!confirmed) {
+      return { closed: [], accepted: false };
+    }
+
+    const batch = anchorState.pending.splice(0);
+    const closed: WsAggregatedBar[] = [];
+    for (const item of batch) {
+      const itemMinuteSec = Math.floor(item.timeMs / 60_000) * 60;
+      const emitted = this.applyAcceptedTick(
+        symbol,
+        item.price,
+        item.volumeDelta,
+        item.timeMs,
+        item.nowMs,
+        itemMinuteSec,
+      );
+      if (emitted.length > 0) closed.push(...emitted);
+    }
+    const last = batch[batch.length - 1]!;
+    anchorState.anchorPrice = last.price;
+    anchorState.lastAcceptedTimeMs = last.timeMs;
+    return { closed, accepted: true };
+  }
+
+  private applyAcceptedTick(
+    symbol: ChartSymbol,
+    price: number,
+    safeDelta: number,
+    timeMs: number,
+    nowMs: number,
+    minuteSec: number,
+  ): WsAggregatedBar[] {
     // Handle late out-of-order ticks arriving shortly after a minute closed
     const closedKey = `${symbol}|${minuteSec}`;
     const closed = this.recentlyClosed.get(closedKey);
@@ -328,6 +508,9 @@ export class WsBarAggregator {
     }
     this.active.clear();
     this.recentlyClosed.clear();
+    for (const st of this.anchors.values()) {
+      st.pending = [];
+    }
     this.connectedSinceMs = null;
     return emitted;
   }

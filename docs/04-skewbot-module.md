@@ -176,5 +176,5 @@ Skewbot 所有突刺报警和图上峰值标注均**仅回望当前时刻及以�
     - 拖动回放时间轴或处于历史日/非 RTH 视图时，优先向前回溯 `<= activeIdx` 的最近一条 `curveSnapshot` 恢复完整散点曲面并对齐 `curveSpot`/`curveTimestampMs`；若缺失则退化为 `FDV_REPLAY_NODES` 反推近似曲线。
     - **严禁跨日混拼 Term**：`reconstructReplayFrame` 仅在 `liveFrame.frontExpiry === exp` 时才附加实时远期节点；历史日期不再误拼接下一交易日（如 `2026-12-07`）的实时链数据。
     - `recomputeSkewbotPointFromCurveSnapshot` 支持按最新稳健管线从历史存储的 `curveSnapshot` 确定性重算指标。
-- **服务端数仓落盘（[server/store/schema.sql](../server/store/schema.sql) & [server/r2Archive.ts](../server/r2Archive.ts)）**：
-  - DO 批量写入主 D1 表 **`skewbot_points`**（复合主键 `(session_date, front_expiry, time_sec)`），并在 DO 侧同步经流式归档通道写入 **`ARCHIVE_R2` 的 `skewbot/` 前缀 Gzip NDJSON** 永久留存（由流式管道全量持久化，不经每小时 `:15` Cron D1 导出器重复导出），供跨日复盘与离线定量回测。
+- **服务端数仓落盘（[server/store/schema.sql](../server/store/schema.sql)、[server/r2Archive.ts](../server/r2Archive.ts) & [server/d1ArchiveExporter.ts](../server/d1ArchiveExporter.ts)）**：
+  - DO 批量写入主 D1 表 **`skewbot_points`**（复合主键 `(session_date, front_expiry, time_sec)`）并在 DO 侧同步写原始流 **`skewbot/`**；同时在 v2 R2 Ground Truth 架构下，`d1ArchiveExporter.ts` 按日将全部 `skewbot_points`（统一覆盖 DO 路径与 `/api/skewbot/spx/points` Futu/前端写入）确定性收敛至 **`skewbot_points/SPX/{YYYY-MM-DD}/skewbot_points-SPX-{YYYYMMDD}.ndjson.gz`**（带 `sha256`、`finalized` 标记并支持 `r2Rehydrator.ts` 无损重灌），彻底消除双写分叉。

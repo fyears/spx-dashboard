@@ -57,8 +57,9 @@
    - 必须沿用 `getTradingDayKey`（`+6h` ET 偏移 + 周六尾部回钳周五）及 `daily_mappings` 的三级置信顺序（`live-aligned` > `daily-close` > `carried`），不可破坏 `esHalted`（`>25min` 断流接管）逻辑。
 6. **Skewbot & Flow Pulse 严格因果性**：
    - 严禁引入未来函数（Look-ahead Bias）；保留 `expiryToYears` **60 秒下限**、Put-Call Parity -> Black-76 `effSpot`、Cboe VIX 连续双零买价截断、`dealerIv` 对 `bid <= 0`/`ask <= bid` 合约强制置 `null`、Paper 曲面基于单腿净成交 60s 半衰期 EWMA（无流置 `null`）、以及 Flow Pulse 的预热期（`>= 2` 帧且 `>= 60s`）与首帧昨收污染清洗。
-7. **DO 与 R2 流式批处理与额度克制**：
-   - `MarketCollectorDO` 对 D1 写操作保持批量防抖，R2 `ARCHIVE_R2` Gzip NDJSON 分区路径遵循 `bitemporal` 只追加语义；**禁止在高频循环中新增消费 `10 units` 级别的高耗 API（如 `history-1m`），优先评估流式内存状态或 `/live`（`1 unit`）**。
+7. **Medallion R2 Ground Truth v2、DO 防丢重试与额度克制**：
+   - 业务数据以 `ARCHIVE_R2` 为最终收敛 Ground Truth（含 9 个确定性 D1 收敛流、`curated/{nbbo,flow,ticks}` 去重融合流与 `_manifests/ground-truth-latest.json`），所有确定性归档对象均需写入 `schema_version='2'`、`sha256` 与 `finalized` 标记，重灌恢复（[server/r2Rehydrator.ts](./server/r2Rehydrator.ts)）默认强制校验 `sha256`；原始流式 `nbbo`/`flow`/`ticks`/`heatmap`/`skewbot` 只增不删，DO R2 重试采用 `100k 条 / 16 MiB` 上限与退避并暴露 `r2DroppedEntries`（严禁退回 `slice(-1000)` 静默截断）。
+   - **禁止在高频循环中新增消费 `10 units` 级别的高耗 API（如 `history-1m`），优先评估流式内存状态或 `/live`（`1 unit`）**。
 8. **Worker 运行时环境边界**：
    - [server/worker.ts](./server/worker.ts) 运行在 Cloudflare Workers 沙箱，严禁引入 Node 原生 `fs`/`path` 等 API，也不要假设 Worker 会像 [server/index.ts](./server/index.ts) 那样加载本地 `extensions/*/server.ts`。
 9. **零敏感信息与个人账号硬编码泄漏红线**：
@@ -81,14 +82,14 @@
 | [server/worker.ts](./server/worker.ts)、[server/index.ts](./server/index.ts)、[server/apiCore.ts](./server/apiCore.ts) | `docs/01` + 对应业务文档 | 新增/删除/改名 HTTP 路由或 WS/SSE 端点、修改 DO Stub 分发或扩展加载机制 |
 | [server/siteAuth.ts](./server/siteAuth.ts)、[server/accountCrypto.ts](./server/accountCrypto.ts)、[server/oauth.ts](./server/oauth.ts)、[src/apiAuth.ts](./src/apiAuth.ts) | `docs/02` + `AGENTS.md`（若改不变量） | 登录策略、密码强度、PBKDF2 轮次、Cookie/Session 字段、限流参数、AES 加密上下文、Futu OAuth PKCE 流程 |
 | [server/collectorDo.ts](./server/collectorDo.ts)、[server/marketSchedule.ts](./server/marketSchedule.ts)、[server/futuCollectorSync.ts](./server/futuCollectorSync.ts)、[server/yehangsheRest.ts](./server/yehangsheRest.ts)、[server/futuRest.ts](./server/futuRest.ts)、[server/futuWs.ts](./server/futuWs.ts) | `docs/03` +（若改流向则同步 `docs/04`/`05`/`06`） | 新增/停用采集流、REST 轮询频率或 Cron 表达式变化、**第三方 API 积分单价或每日 Quota 估算变化**、DO 定时/Alarm 逻辑调整 |
-| [server/store/](./server/store/)、[server/r2Archive.ts](./server/r2Archive.ts)、[server/d1ArchiveExporter.ts](./server/d1ArchiveExporter.ts) | `docs/03` + `docs/01` + [README.md](./README.md) | 任何 D1 表增删字段、索引调整、R2 对象 Key 前缀/分区规则变化、增量导出游标 `kv_store`（`r2_d1_archive_state_v1`）变更 |
+| [server/store/](./server/store/)、[server/r2Archive.ts](./server/r2Archive.ts)、[server/d1ArchiveExporter.ts](./server/d1ArchiveExporter.ts)、[server/r2Compactor.ts](./server/r2Compactor.ts)、[server/r2Rehydrator.ts](./server/r2Rehydrator.ts)、[server/r2S3Client.ts](./server/r2S3Client.ts)、[server/archiveApi.ts](./server/archiveApi.ts)、[scripts/r2-ground-truth.ts](./scripts/r2-ground-truth.ts) | `docs/03` + `docs/01` + [README.md](./README.md) | D1 表/索引增删、R2 v2 `sha256`/`finalized`/确定性键与 `curated/` 融合规则、`kv_store` 状态键（`r2_d1_archive_state_v1`, `r2_raw_compaction_state_v1`, `r2_ground_truth_reconcile_v1`）、R2→D1 重建对账或 Node S3 兼容变更 |
 | [shared/skewbotMath.ts](./shared/skewbotMath.ts)、[src/skewbot.ts](./src/skewbot.ts)、[skewbot.html](./skewbot.html) | `docs/04` | 隐波求解器边界、`RISK_FREE_RATE`、FDV/`0d Tilt`/`Flex`/`Shear`/脉冲/流动性计算公式、因果峰值阈值或回放数据结构变化 |
 | [shared/flowPulse/](./shared/flowPulse/)、[src/flowPulse/](./src/flowPulse/) | `docs/05` | 校准档案阈值（`FULL_TAPE`/`SAMPLED_SNAPSHOT`）、G1–G4 评分权重与窗口、状态机阈值/护栏、OTM 过滤条件；**若从 DO 打通了 `topGexNodes`/`callWallStrike`/`putWallStrike`/`microstructure` 传参，务必立即更新 `docs/05` 第 5 节已知缺口状态** |
 | [server/synth.ts](./server/synth.ts)、[server/stockFeed.ts](./server/stockFeed.ts)、[shared/wsBarAggregator.ts](./shared/wsBarAggregator.ts)、[shared/resample.ts](./shared/resample.ts)、[src/chartPanel.ts](./src/chartPanel.ts)、[src/keyLevels.ts](./src/keyLevels.ts)、[src/main.ts](./src/main.ts) | `docs/06` | Ticker 更新频率与冷却窗口、支持家族/别名新增、`daily_mappings` 算法或 CME 交易日逻辑、24h 合成层优先级、`esHalted` 阈值、Key Levels/Heatmap 坐标换算公式 |
 | `docs/01`–`06` 增删文档标题或新开 `07+` 章节 | `docs/README.md` + `AGENTS.md` | 同步导航目录表与本文第 1 节“任务启动前必读索引” |
 
 ### 4.2 若修复了“已知审计问题”，如何回填
-在 [docs/01-architecture-overview.md](./docs/01-architecture-overview.md)、[docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) 与 [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) 中已明确标注了当前架构审计发现的已知问题（如 heatmap 运行时 `ALTER TABLE` 缺口、DO `pollOpeningDealerGexBatch` `10u` vs `1u`、DO Flow Pulse 缺少 `topGexNodes` 传参、`US_HOLIDAYS` 重复等）。**一旦你在代码 PR 中解决了其中任意一项，请同步将其状态在对应文档中改为“已解决”并写明新行为。**
+在 [docs/01-architecture-overview.md](./docs/01-architecture-overview.md)、[docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) 与 [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) 中已明确标注了当前架构审计发现的已知问题（如 DO `pollOpeningDealerGexBatch` `10u` vs `1u`、DO Flow Pulse 缺少 `topGexNodes` 传参、`US_HOLIDAYS` 重复等；其中 `README.md` 同步与 `heatmapSchema.sql` 缺列已解决）。**一旦你在代码 PR 中解决了其中任意一项，请同步将其状态在对应文档中改为“已解决”并写明新行为。**
 
 ---
 

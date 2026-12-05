@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS heatmap_buckets (
   payload TEXT NOT NULL,
   source TEXT NOT NULL DEFAULT 'yehangshe-5m',
   updated_at INTEGER NOT NULL,
+  published_ts_ms INTEGER,
+  recv_ts_ms INTEGER,
   PRIMARY KEY (ticker, interval_sec, time_sec, expiration)
 );
 
@@ -21,6 +23,9 @@ CREATE INDEX IF NOT EXISTS idx_hm_buckets_lookup
 
 CREATE INDEX IF NOT EXISTS idx_hm_buckets_dte
   ON heatmap_buckets(ticker, interval_sec, dte_td, time_sec);
+
+CREATE INDEX IF NOT EXISTS idx_hm_buckets_updated_at
+  ON heatmap_buckets(updated_at, ticker, session_date);
 
 CREATE TABLE IF NOT EXISTS opening_dealer_gex (
   ticker TEXT NOT NULL,
@@ -35,12 +40,14 @@ CREATE TABLE IF NOT EXISTS opening_dealer_gex (
   put_wall_strike_usd REAL,
   regime TEXT NOT NULL DEFAULT 'UNKNOWN',
   source TEXT NOT NULL DEFAULT 'yehangshe-1m',
+  recv_ts_ms INTEGER,
   close_snapshot_at TEXT,
   close_snapshot_time_et TEXT,
   close_total_gex_usd REAL,
   close_spot_usd REAL,
   close_regime TEXT,
   close_source TEXT,
+  close_recv_ts_ms INTEGER,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (ticker, session_date)
 );

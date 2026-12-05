@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { gunzipSync } from 'node:zlib';
+import { encodeHeatmapPayload } from '../shared/heatmapCodec.ts';
 import {
   exportD1ArchiveToR2,
   loadD1ArchiveState,
@@ -160,7 +161,7 @@ async function setupStores(dir: string): Promise<{
 }
 
 describe('D1 -> R2 hourly incremental archive exporter', () => {
-  it('exports all 6 D1 streams with deterministic keys, bi-temporal metadata, and partial/open bar filtering', async () => {
+  it('exports all 9 D1 streams with deterministic keys, v2 SHA-256 metadata, and partial/open bar filtering', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'spx-d1-export-all-'));
     let db: SqliteD1Adapter | null = null;
     let heatmapDb: SqliteD1Adapter | null = null;
@@ -170,7 +171,7 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
       heatmapDb = setup.heatmapDb;
       const r2 = createMemoryR2WithCounters();
 
-      const nowMs = Date.UTC(2026, 11, 4, 20, 15, 30); // 2026-12-04T20:15:30Z -> open minute = 20:15:00Z
+      const nowMs = Date.UTC(2026, 11, 4, 20, 15, 30); // 2026-12-04T20:15:30Z -> 15:15:30 ET (open minute = 20:15:00Z)
       const closedTimeSec = Math.floor(Date.UTC(2026, 11, 4, 20, 14, 0) / 1000);
       const openTimeSec = Math.floor(Date.UTC(2026, 11, 4, 20, 15, 0) / 1000);
       const dailyTimeSec = Math.floor(Date.UTC(2026, 11, 4, 5, 0, 0) / 1000);
@@ -219,6 +220,14 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
         )
         .run('SPX', closedTimeSec, '2026-12-04', 6050, 6051, 11.2, 10.8, 22.0, 0.12, 0.13, 'do-nbbo', nowMs - 20_000, closedTimeSec * 1000, nowMs - 19_000);
 
+      // Seed skewbot_points
+      await db.db
+        .prepare(
+          `INSERT INTO skewbot_points (session_date, front_expiry, time_sec, spot, payload_json, updated_at, event_ts_ms, recv_ts_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run('2026-12-04', '2026-12-04', closedTimeSec, 6051, JSON.stringify({ t: closedTimeSec, spot: 6051, flexD: 1.55 }), nowMs - 20_000, closedTimeSec * 1000, nowMs - 19_500);
+
       // Seed key_levels
       await db.db
         .prepare(
@@ -227,7 +236,7 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
         )
         .run('US..SPX', '2026-12-04', 6050, 'Pivot', 'Strong', 'neutral', 'test', nowMs - 20_000);
 
-      // Seed opening_dealer_gex in separate heatmapDb
+      // Seed opening_dealer_gex & heatmap_buckets in separate heatmapDb
       await heatmapDb.db
         .prepare(
           `INSERT INTO opening_dealer_gex (ticker, session_date, snapshot_at, snapshot_time_et, total_gex_usd, spot_usd, gamma_flip_usd, king_strike_usd, call_wall_strike_usd, put_wall_strike_usd, regime, source, recv_ts_ms, close_snapshot_at, close_snapshot_time_et, close_total_gex_usd, close_spot_usd, close_regime, close_source, close_recv_ts_ms, updated_at)
@@ -257,6 +266,32 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
           nowMs - 15_000,
         );
 
+      const packedHm = await encodeHeatmapPayload([
+        { strike: 6045, gex: -500000 },
+        { strike: 6050, gex: 2500000 },
+      ]);
+      await heatmapDb.db
+        .prepare(
+          `INSERT INTO heatmap_buckets (ticker, interval_sec, time_sec, session_date, expiration, dte_td, spot_usd, cell_count, codec, payload, source, published_ts_ms, recv_ts_ms, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'SPX',
+          300,
+          closedTimeSec,
+          '2026-12-04',
+          '2026-12-04',
+          0,
+          6051,
+          packedHm.cellCount,
+          packedHm.codec,
+          packedHm.payload,
+          'yehangshe-5m-live',
+          closedTimeSec * 1000,
+          nowMs - 19_000,
+          nowMs - 19_000,
+        );
+
       const res = await exportD1ArchiveToR2(
         { db, heatmapDb, bucket: r2.bucket },
         { mode: 'full', maxPartitions: 80, nowMs },
@@ -264,23 +299,29 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
 
       assert.equal(res.ok, true);
       assert.equal(res.done, true);
-      assert.equal(res.partitionsWritten, 6);
+      assert.equal(res.partitionsWritten, 9);
       assert.equal(res.partitionsDeleted, 0);
-      assert.equal(r2.counters.puts, 6);
+      assert.equal(r2.counters.puts, 9);
 
-      const expectedKeys = [
+      const expectedSpxKeys = [
         'bars_1m/SPX/2026-12-04/bars_1m-SPX-20261204.ndjson.gz',
         'bars_1d/SPX/2026/bars_1d-SPX-2026.ndjson.gz',
         'daily_mappings/SPX/2026/daily_mappings-SPX-2026.ndjson.gz',
         'atm_straddle_1m/SPX/2026-12-04/atm_straddle_1m-SPX-20261204.ndjson.gz',
         'opening_dealer_gex/SPX/2026/opening_dealer_gex-SPX-2026.ndjson.gz',
         'key_levels/SPX/2026/key_levels-SPX-2026.ndjson.gz',
+        'heatmap_buckets/SPX/2026-12-04/heatmap_buckets-SPX-20261204.ndjson.gz',
+        'skewbot_points/SPX/2026-12-04/skewbot_points-SPX-20261204.ndjson.gz',
       ];
-      for (const k of expectedKeys) {
+      for (const k of expectedSpxKeys) {
         const obj = r2.stored.get(k);
         assert.ok(obj, `Missing R2 archive object ${k}`);
         assert.equal(obj.httpMetadata?.contentType, 'application/x-ndjson');
         assert.equal(obj.httpMetadata?.contentEncoding, 'gzip');
+        assert.equal(obj.customMetadata.schema_version, '2');
+        assert.equal(obj.customMetadata.layer, 'curated');
+        assert.equal(obj.customMetadata.finalized, 'false');
+        assert.match(obj.customMetadata.sha256, /^[a-f0-9]{64}$/);
         assert.equal(obj.customMetadata.ticker, 'SPX');
         assert.equal(obj.customMetadata.source, 'd1-backfill-archive');
         assert.equal(obj.customMetadata.exported_at_ms, String(nowMs));
@@ -298,16 +339,35 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
         }
       }
 
+      const instObj = r2.stored.get('instruments/ALL/snapshot/instruments-ALL-snapshot.ndjson.gz');
+      assert.ok(instObj);
+      assert.equal(instObj.customMetadata.finalized, 'true');
+      assert.equal(instObj.customMetadata.schema_version, '2');
+      assert.equal(parseNdjsonGz(instObj).length, 6);
+
       // bars_1m must exclude both the partial row and the currently open minute row
-      const bars1mRows = parseNdjsonGz(r2.stored.get(expectedKeys[0]!)!);
+      const bars1mRows = parseNdjsonGz(r2.stored.get(expectedSpxKeys[0]!)!);
       assert.equal(bars1mRows.length, 1);
       assert.equal(bars1mRows[0]!.time_sec, closedTimeSec);
       assert.equal(bars1mRows[0]!.source, 'futu-cur-1m');
 
-      const gexRows = parseNdjsonGz(r2.stored.get(expectedKeys[4]!)!);
+      const gexRows = parseNdjsonGz(r2.stored.get(expectedSpxKeys[4]!)!);
       assert.equal(gexRows[0]!.event_ts_ms, Date.parse('2026-12-04T14:31:00Z'));
       assert.equal(gexRows[0]!.total_gex_usd, 125000000);
       assert.equal(gexRows[0]!.close_total_gex_usd, 140000000);
+
+      // heatmap_buckets must decode compressed binary cells to canonical plain JSON array
+      const hmRows = parseNdjsonGz(r2.stored.get(expectedSpxKeys[6]!)!);
+      assert.equal(hmRows.length, 1);
+      assert.deepEqual(hmRows[0]!.cells, [
+        { strike: 6045, gex: -500000 },
+        { strike: 6050, gex: 2500000 },
+      ]);
+
+      // skewbot_points must deserialize payload JSON cleanly
+      const sbRows = parseNdjsonGz(r2.stored.get(expectedSpxKeys[7]!)!);
+      assert.equal(sbRows.length, 1);
+      assert.equal((sbRows[0]!.payload as { flexD: number }).flexD, 1.55);
     } finally {
       db?.close();
       heatmapDb?.close();
@@ -352,8 +412,8 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
         { db, heatmapDb, bucket: r2.bucket },
         { mode: 'incremental', nowMs: t0 },
       );
-      assert.equal(first.partitionsWritten, 3);
-      assert.equal(r2.counters.puts, 3);
+      assert.equal(first.partitionsWritten, 4); // 2 bars_1m + 1 key_levels + 1 instruments
+      assert.equal(r2.counters.puts, 4);
 
       // Nothing changed -> 0 R2 PUTs and 0 DELETEs
       r2.resetCounters();
@@ -434,7 +494,7 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
         calls += 1;
         const step = await exportD1ArchiveToR2(
           { db, heatmapDb, bucket: r2.bucket },
-          { mode: 'full', maxPartitions: 3, nowMs },
+          { mode: 'full', streams: ['bars_1m'], maxPartitions: 3, nowMs },
         );
         seenExportedKeys.push(...step.streams.bars_1m.keys);
         done = step.done;
@@ -487,7 +547,7 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
       const r1915 = await runHourlyD1ArchiveIfDue({ db, heatmapDb, bucket: r2.bucket }, t1915);
       assert.equal(r1915.skipped, false);
       assert.equal(r1915.result?.done, true);
-      assert.equal(r1915.result?.partitionsWritten, 1);
+      assert.equal(r1915.result?.partitionsWritten, 2); // 1 bars_1m + 1 instruments
       assert.equal(r1915.result?.state.lastHourlyCronSlot, '2026-12-04T19');
 
       // 3) 19:30 and 19:45 UTC -> skipped for same hour slot
@@ -542,6 +602,99 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
       assert.equal(r2115.result?.partitionsWritten, 0);
       assert.equal(r2.counters.puts, 0);
       assert.equal(r2115.result?.state.lastHourlyCronSlot, '2026-12-04T21');
+    } finally {
+      db?.close();
+      heatmapDb?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('defers bars_1m partitions containing skipped open/-partial bars and finalizes daily streams after 20:30 ET', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-d1-export-defer-eod-'));
+    let db: SqliteD1Adapter | null = null;
+    let heatmapDb: SqliteD1Adapter | null = null;
+    try {
+      const setup = await setupStores(dir);
+      db = setup.db;
+      heatmapDb = setup.heatmapDb;
+      const r2 = createMemoryR2WithCounters();
+
+      const tClosedSec = Math.floor(Date.UTC(2026, 11, 4, 20, 14, 0) / 1000);
+      const tOpenSec = Math.floor(Date.UTC(2026, 11, 4, 20, 15, 0) / 1000); // 15:15:00 ET
+      const tExp1 = Date.UTC(2026, 11, 4, 20, 15, 20); // 15:15:20 ET -> open minute 20:15:00Z skipped!
+
+      await db.db
+        .prepare(
+          `INSERT INTO bars (symbol, ktype, time_sec, trade_date, open, high, low, close, volume, source, updated_at, recv_ts_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run('US..SPX', 1, tClosedSec, '2026-12-04', 6049, 6050, 6048, 6049.5, 800, 'futu-cur-1m', tExp1 - 20_000, tExp1 - 20_000);
+      await db.db
+        .prepare(
+          `INSERT INTO bars (symbol, ktype, time_sec, trade_date, open, high, low, close, volume, source, updated_at, recv_ts_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run('US..SPX', 1, tOpenSec, '2026-12-04', 6050, 6051, 6049, 6050.5, 900, 'futu-cur-1m', tExp1 - 12_000, tExp1 - 12_000);
+
+      // Export 1 skips tOpenSec, exports 1 row, advances watermark past tExp1 - 12_000, but defers partition!
+      const res1 = await exportD1ArchiveToR2(
+        { db, heatmapDb, bucket: r2.bucket },
+        { mode: 'incremental', streams: ['bars_1m'], nowMs: tExp1 },
+      );
+      assert.equal(res1.partitionsWritten, 1);
+      assert.equal(res1.rowsWritten, 1);
+      assert.deepEqual(res1.state.streams.bars_1m.deferredPartitions, [
+        { rawSym: 'US..SPX', part: '2026-12-04' },
+      ]);
+
+      // Export 2 at 16:15 ET with zero new DB writes must still drain deferredPartitions and emit tOpenSec!
+      const tExp2 = Date.UTC(2026, 11, 4, 21, 15, 0);
+      const res2 = await exportD1ArchiveToR2(
+        { db, heatmapDb, bucket: r2.bucket },
+        { mode: 'incremental', streams: ['bars_1m'], nowMs: tExp2 },
+      );
+      assert.equal(res2.partitionsWritten, 1);
+      assert.equal(res2.rowsWritten, 2);
+      assert.deepEqual(res2.state.streams.bars_1m.deferredPartitions, []);
+      const objBeforeEod = r2.stored.get('bars_1m/SPX/2026-12-04/bars_1m-SPX-20261204.ndjson.gz')!;
+      assert.equal(objBeforeEod.customMetadata.finalized, 'false');
+
+      // Cron at 20:35 ET (2026-12-05T01:35Z) must run EOD finalizer sweep and flip finalized='true'
+      const tEod = Date.UTC(2026, 11, 5, 1, 35, 0);
+      const eodCron = await runHourlyD1ArchiveIfDue({ db, heatmapDb, bucket: r2.bucket }, tEod);
+      assert.equal(eodCron.skipped, false);
+      assert.equal(eodCron.eodSweepTriggered, true);
+      assert.equal(eodCron.result?.state.lastEodFinalizedDate, '2026-12-04');
+      const objAfterEod = r2.stored.get('bars_1m/SPX/2026-12-04/bars_1m-SPX-20261204.ndjson.gz')!;
+      assert.equal(objAfterEod.customMetadata.finalized, 'true');
+    } finally {
+      db?.close();
+      heatmapDb?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-upgrades legacy version 1 kv_store state to version 2 with fullRunActive=true', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-d1-upgrade-v1-'));
+    let db: SqliteD1Adapter | null = null;
+    let heatmapDb: SqliteD1Adapter | null = null;
+    try {
+      const setup = await setupStores(dir);
+      db = setup.db;
+      heatmapDb = setup.heatmapDb;
+      await db.db
+        .prepare('INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES (?, ?, ?)')
+        .run(
+          'r2_d1_archive_state_v1',
+          JSON.stringify({ version: 1, lastHourlyCronSlot: '2026-12-05T16', fullRunActive: false, streams: {} }),
+          Date.now(),
+        );
+      const loaded = await loadD1ArchiveState(db);
+      assert.equal(loaded.version, 2);
+      assert.equal(loaded.fullRunActive, true);
+      assert.ok('heatmap_buckets' in loaded.streams);
+      assert.ok('skewbot_points' in loaded.streams);
+      assert.ok('instruments' in loaded.streams);
     } finally {
       db?.close();
       heatmapDb?.close();
