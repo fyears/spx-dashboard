@@ -26,6 +26,14 @@ export interface PendingOAuthFlow {
   createdAtMs: number;
 }
 
+export type FutuOAuthRefreshBrokerResult =
+  | { ok: true; data: StoredOAuthData }
+  | { ok: false; authFailed?: boolean; error?: string; status?: number };
+
+export interface FutuOAuthManagerOptions {
+  refreshBroker?: () => Promise<FutuOAuthRefreshBrokerResult | null>;
+}
+
 interface TokenEndpointResp {
   access_token?: string;
   refresh_token?: string;
@@ -67,11 +75,14 @@ async function sha256Base64Url(text: string): Promise<string> {
  */
 export class FutuOAuthManager {
   private readonly persistence: OAuthTokenPersistence;
+  private readonly refreshBroker?: FutuOAuthManagerOptions['refreshBroker'];
   private stored: StoredOAuthData | null = null;
   private loaded = false;
   private pendingFlow: PendingOAuthFlow | null = null;
   private refreshInFlight: Promise<string | null> | null = null;
   private refreshedData: StoredOAuthData | null = null;
+  private lastRefreshError: string | null = null;
+  private lastRefreshStatus: number | null = null;
 
   static parseHeaderToken(raw: string | null | undefined): StoredOAuthData | null {
     if (!raw) return null;
@@ -107,8 +118,38 @@ export class FutuOAuthManager {
     return out;
   }
 
-  constructor(persistence: OAuthTokenPersistence) {
+  constructor(persistence: OAuthTokenPersistence, options?: FutuOAuthManagerOptions) {
     this.persistence = persistence;
+    this.refreshBroker = options?.refreshBroker;
+  }
+
+  getStoredData(): StoredOAuthData | null {
+    return this.stored ? { ...this.stored } : null;
+  }
+
+  getLastRefreshError(): string | null {
+    return this.lastRefreshError;
+  }
+
+  getLastRefreshStatus(): number | null {
+    return this.lastRefreshStatus;
+  }
+
+  async reload(): Promise<void> {
+    if (this.refreshInFlight) {
+      await this.refreshInFlight.catch(() => null);
+    }
+    try {
+      const data = await this.persistence.load();
+      this.loaded = true;
+      this.stored =
+        data && typeof data.accessToken === 'string' && data.accessToken.length > 0 ? data : null;
+    } catch {
+      this.loaded = true;
+      this.stored = null;
+    }
+    this.lastRefreshError = null;
+    this.lastRefreshStatus = null;
   }
 
   async ensureLoaded(): Promise<void> {
@@ -280,17 +321,51 @@ export class FutuOAuthManager {
     if (Date.now() < this.stored.expiresAtMs - EXPIRY_BUFFER_MS) {
       return this.stored.accessToken;
     }
-    if (!this.stored.refreshToken || !this.stored.clientId) {
-      return null;
-    }
     if (this.refreshInFlight) return this.refreshInFlight;
 
     this.refreshInFlight = (async () => {
       try {
+        // Re-read persistence before refreshing so an external isolate refresh in D1 is reused
+        // instead of rotating a stale refresh_token twice.
+        const fresh = await this.persistence.load().catch(() => null);
+        if (!fresh || !fresh.accessToken) {
+          this.stored = null;
+          this.lastRefreshStatus = 401;
+          this.lastRefreshError = 'Futu OAuth cleared';
+          return null;
+        }
+        this.stored = fresh;
+        if (Date.now() < fresh.expiresAtMs - EXPIRY_BUFFER_MS) {
+          this.lastRefreshError = null;
+          this.lastRefreshStatus = null;
+          return fresh.accessToken;
+        }
+        if (!fresh.refreshToken || !fresh.clientId) {
+          this.lastRefreshStatus = 401;
+          this.lastRefreshError = 'Missing refresh_token';
+          return null;
+        }
+
+        if (this.refreshBroker) {
+          const brokerRes = await this.refreshBroker().catch(() => null);
+          if (brokerRes?.ok && brokerRes.data?.accessToken) {
+            this.stored = brokerRes.data;
+            this.refreshedData = brokerRes.data;
+            this.lastRefreshError = null;
+            this.lastRefreshStatus = null;
+            return brokerRes.data.accessToken;
+          }
+          if (brokerRes && !brokerRes.ok && brokerRes.authFailed) {
+            this.lastRefreshStatus = brokerRes.status ?? 401;
+            this.lastRefreshError = brokerRes.error || 'OAuth refresh failed';
+            return null;
+          }
+        }
+
         const form = new URLSearchParams({
           grant_type: 'refresh_token',
-          client_id: this.stored!.clientId,
-          refresh_token: this.stored!.refreshToken,
+          client_id: fresh.clientId,
+          refresh_token: fresh.refreshToken,
         });
         const res = await fetch(`${OAUTH_BASE}/oauth2/token`, {
           method: 'POST',
@@ -298,28 +373,40 @@ export class FutuOAuthManager {
           body: form.toString(),
         });
         if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          const snippet = errBody.trim().slice(0, 120);
+          this.lastRefreshStatus = res.status;
+          this.lastRefreshError = `HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`;
           console.warn(`[oauth-refresh] HTTP ${res.status}`);
           return null;
         }
         const json = (await res.json()) as TokenEndpointResp;
-        if (!json.access_token) return null;
+        if (!json.access_token) {
+          this.lastRefreshStatus = 401;
+          this.lastRefreshError = json.error_description || json.error || 'Missing access_token';
+          return null;
+        }
         const expiresInSec =
           typeof json.expires_in === 'number' && json.expires_in > 0 ? json.expires_in : 7200;
         const nextData: StoredOAuthData = {
-          clientId: this.stored!.clientId,
-          redirectUri: this.stored!.redirectUri,
-          scope: json.scope || this.stored!.scope || READ_ONLY_SCOPE,
+          clientId: fresh.clientId,
+          redirectUri: fresh.redirectUri,
+          scope: json.scope || fresh.scope || READ_ONLY_SCOPE,
           accessToken: json.access_token,
-          refreshToken: json.refresh_token || this.stored!.refreshToken,
+          refreshToken: json.refresh_token || fresh.refreshToken,
           expiresAtMs: Date.now() + expiresInSec * 1000,
           updatedAtMs: Date.now(),
         };
         this.stored = nextData;
         this.refreshedData = nextData;
+        this.lastRefreshError = null;
+        this.lastRefreshStatus = null;
         await this.persistence.save(nextData);
         return nextData.accessToken;
       } catch (err) {
-        console.warn('[oauth-refresh]', err instanceof Error ? err.message : err);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastRefreshError = msg;
+        console.warn('[oauth-refresh]', msg);
         return null;
       } finally {
         this.refreshInFlight = null;

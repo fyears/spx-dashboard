@@ -22,6 +22,7 @@ import {
   type AtmStraddlePoint,
   type CandleBar,
   type ChartSymbol,
+  type CollectorFutuRestSyncStatus,
   type CollectorStatusResponse,
   type CollectorWsStatus,
   type HeatmapBucketRecord,
@@ -39,9 +40,24 @@ import {
   computeNextCollectorWakeMs,
   getEtClockSnapshot,
   getUsMarketWindowState,
+  isCmeFuturesSyncWindow,
+  isFutuEodSyncWindow,
+  isFutuIndexSyncWindow,
   parseOccContract,
+  type UsMarketWindowState,
 } from './marketSchedule.ts';
-import { FutuOAuthManager, type OAuthTokenPersistence, type StoredOAuthData } from './oauth.ts';
+import {
+  createFutuCollectorSyncCursor,
+  syncFutuEodDailyAndMappings,
+  syncFutuIntradayBars,
+} from './futuCollectorSync.ts';
+import { FutuCloudRestClient } from './futuRest.ts';
+import {
+  FutuOAuthManager,
+  type FutuOAuthRefreshBrokerResult,
+  type OAuthTokenPersistence,
+  type StoredOAuthData,
+} from './oauth.ts';
 import {
   sanitizeArchiveTicker,
   writePartitionedArchiveBatch,
@@ -138,6 +154,7 @@ interface DailyCollectorStats {
   nbboRowsArchived: number;
   flowRowsArchived: number;
   tickRowsArchived: number;
+  futuBarsWritten: number;
   heatmapCreditsUsed: number;
   capTrippedReason: string | null;
 }
@@ -155,6 +172,7 @@ const FUTU_WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
 const YEHANGSHE_STREAM_HTTP = 'https://stream.yehangshe.com/v1/stream';
 const YEHANGSHE_FLOW_HTTP = 'https://stream.yehangshe.com/v1/flow/stream';
 const R2_FLUSH_INTERVAL_MS = 5 * 60_000;
+const FUTU_REST_SYNC_INTERVAL_MS = 5 * 60_000;
 
 function emptyDailyStats(date: string): DailyCollectorStats {
   return {
@@ -167,6 +185,7 @@ function emptyDailyStats(date: string): DailyCollectorStats {
     nbboRowsArchived: 0,
     flowRowsArchived: 0,
     tickRowsArchived: 0,
+    futuBarsWritten: 0,
     heatmapCreditsUsed: 0,
     capTrippedReason: null,
   };
@@ -269,6 +288,8 @@ export class MarketCollectorDO {
   private readonly heatmapStore: ReturnType<typeof createD1BindingHeatmapStore>;
   private readonly yehangshe = new YehangsheRestClient();
   private readonly futuOAuth: FutuOAuthManager;
+  private readonly futuRest: FutuCloudRestClient;
+  private readonly futuSyncCursor = createFutuCollectorSyncCursor();
 
   // Credentials & Watchlists
   private accountUsername: string | null = null;
@@ -278,6 +299,14 @@ export class MarketCollectorDO {
   private hasFutuOAuth = false;
   private spotWatchlist: string[] = [...DEFAULT_SPOT_WATCHLIST];
   private heatmapWatchlist: HeatmapTicker[] = [...DEFAULT_HEATMAP_WATCHLIST];
+
+  // Futu scheduled REST sync & token broker state
+  private futuRestSyncState: CollectorFutuRestSyncStatus = 'idle';
+  private futuRestSyncDetail = 'Idle';
+  private lastFutuRestSyncAtMs: number | null = null;
+  private futuRestCooldownUntilMs = 0;
+  private futuRestSyncInFlight = false;
+  private readonly tokenRefreshInFlight = new Map<string, Promise<FutuOAuthRefreshBrokerResult>>();
 
   // Runtime state
   private forceWakeUntilMs = 0;
@@ -393,6 +422,7 @@ export class MarketCollectorDO {
         () => this.getMasterSecret(),
       ),
     );
+    this.futuRest = new FutuCloudRestClient(() => this.futuOAuth.getValidAccessToken());
 
     const pairCtor = (
       globalThis as unknown as {
@@ -413,7 +443,7 @@ export class MarketCollectorDO {
       const savedStats = await this.ctx.storage.get<DailyCollectorStats>('dailyStats');
       const todayEt = formatEtDate(Date.now());
       if (savedStats && savedStats.date === todayEt) {
-        this.dailyStats = savedStats;
+        this.dailyStats = { ...emptyDailyStats(todayEt), ...savedStats };
       } else {
         this.dailyStats = emptyDailyStats(todayEt);
       }
@@ -458,9 +488,12 @@ export class MarketCollectorDO {
     this.accountUsername = targetUser;
 
     if (!targetUser) {
+      await this.futuOAuth.reload();
       this.yehangsheApiKey = null;
       this.yehangsheHeatmapKey = null;
       this.hasFutuOAuth = false;
+      this.futuRestSyncState = 'paused-auth';
+      this.futuRestSyncDetail = 'Futu OAuth 未授权';
       this.spotWatchlist = [...DEFAULT_SPOT_WATCHLIST];
       this.heatmapWatchlist = [...DEFAULT_HEATMAP_WATCHLIST];
       return;
@@ -469,18 +502,27 @@ export class MarketCollectorDO {
     const acc: StoredAccountRecord | null = await this.store.getAccount(targetUser);
     if (!acc) return;
     const secret = this.getMasterSecret();
-    const [yhsKey, hmKey, futuPlain] = await Promise.all([
+    const [yhsKey, hmKey] = await Promise.all([
       decryptSecret(acc.yehangsheKeyEnc, secret),
       decryptSecret(acc.yehangsheHeatmapKeyEnc, secret),
-      decryptSecret(acc.futuOAuthEnc, secret),
     ]);
 
     this.yehangsheApiKey = yhsKey?.trim() || null;
     this.yehangsheHeatmapKey = hmKey?.trim() || null;
-    this.hasFutuOAuth = Boolean(futuPlain && futuPlain.trim().startsWith('{'));
-    if (this.hasFutuOAuth) {
-      await this.futuOAuth.getValidAccessToken().catch(() => undefined);
-      this.hasFutuOAuth = this.futuOAuth.getState().authorized;
+
+    const prevUpdatedAt = this.futuOAuth.getStoredData()?.updatedAtMs ?? 0;
+    await this.futuOAuth.reload();
+    const curData = this.futuOAuth.getStoredData();
+    this.hasFutuOAuth = Boolean(curData?.accessToken);
+    if (!this.hasFutuOAuth) {
+      this.futuRestSyncState = 'paused-auth';
+      this.futuRestSyncDetail = 'Futu OAuth 未授权';
+    } else if (force || (curData && curData.updatedAtMs > prevUpdatedAt)) {
+      this.futuRestCooldownUntilMs = 0;
+      if (this.futuRestSyncState === 'paused-auth') {
+        this.futuRestSyncState = 'idle';
+        this.futuRestSyncDetail = 'Ready';
+      }
     }
 
     if (acc.settingsJson) {
@@ -601,6 +643,10 @@ export class MarketCollectorDO {
       flowWsDetail: `${this.flowWsDetail} [${Math.round(this.flowEgressBytes / 1024)}KB v2-26c]`,
       futuWsState: this.futuWsState,
       futuWsDetail: this.futuWsDetail,
+      futuRestSyncState: this.futuRestSyncState,
+      futuRestSyncDetail: this.futuRestSyncDetail,
+      lastFutuRestSyncAtMs: this.lastFutuRestSyncAtMs,
+      futuEodSyncedDate: this.futuSyncCursor.eodSyncedDate,
       spotWatchlist: [...this.spotWatchlist],
       heatmapWatchlist: [...this.heatmapWatchlist],
       subscribedContractsCount: this.subscribedContracts.length,
@@ -638,6 +684,7 @@ export class MarketCollectorDO {
         nbboRowsArchived: this.dailyStats.nbboRowsArchived,
         flowRowsArchived: this.dailyStats.flowRowsArchived,
         tickRowsArchived: this.dailyStats.tickRowsArchived,
+        futuBarsWritten: this.dailyStats.futuBarsWritten,
         heatmapCreditsUsed: this.dailyStats.heatmapCreditsUsed,
         capTrippedReason: this.dailyStats.capTrippedReason,
       },
@@ -911,7 +958,7 @@ export class MarketCollectorDO {
         this.subscribedCenterStrike = null;
         const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
         if (flushed.length > 0) {
-          void this.persistAggregatedBars(flushed, 'yehangshe-1m');
+          void this.persistAggregatedBars(flushed, 'yehangshe-ws-1m');
         }
         if (this.streamWsState !== 'sleeping' && this.streamWsState !== 'paused-cap') {
           this.streamWsState = 'disconnected';
@@ -1097,7 +1144,15 @@ export class MarketCollectorDO {
         if (ticker === 'SPX') {
           this.latestSpot = price;
         }
-        this.ingestPriceTick(toChartSymbolFromTicker(ticker) ?? 'US..SPX', ticker, price, 0, eventTsMs, recvTsMs);
+        this.ingestPriceTick(
+          toChartSymbolFromTicker(ticker) ?? 'US..SPX',
+          ticker,
+          price,
+          0,
+          eventTsMs,
+          recvTsMs,
+          'yehangshe-ws-1m',
+        );
       } else if (channel === 'stock-trades') {
         const ticker = String(row.ticker ?? row.symbol ?? '').toUpperCase();
         const sym = toChartSymbolFromTicker(ticker);
@@ -1105,7 +1160,7 @@ export class MarketCollectorDO {
         const size = Math.max(0, Number(row.size ?? 0) || 0);
         if (!sym || !Number.isFinite(price) || price <= 0) continue;
         const eventTsMs = normalizeWsEventTimeMs(row.reported_at ?? msg.ts ?? msg.timestamp, recvTsMs);
-        this.ingestPriceTick(sym, ticker, price, size, eventTsMs, recvTsMs);
+        this.ingestPriceTick(sym, ticker, price, size, eventTsMs, recvTsMs, 'yehangshe-ws-1m');
       } else if (channel === 'option-quotes') {
         const contractRaw = String(row.contract_symbol ?? row.symbol ?? '');
         const parsed = parseOccContract(contractRaw);
@@ -1172,6 +1227,7 @@ export class MarketCollectorDO {
     volumeDelta: number,
     eventTsMs: number,
     recvTsMs: number,
+    sourcePrefix: 'yehangshe-ws-1m' | 'futu-ws-1m' = 'yehangshe-ws-1m',
   ): void {
     this.lastEventTsMs = eventTsMs;
     this.lastRecvTsMs = recvTsMs;
@@ -1184,7 +1240,7 @@ export class MarketCollectorDO {
       nowMs: recvTsMs,
     });
     if (closed.length > 0) {
-      void this.persistAggregatedBars(closed, 'yehangshe-1m');
+      void this.persistAggregatedBars(closed, sourcePrefix);
     }
 
     this.dailyStats.tickRowsArchived += 1;
@@ -1453,9 +1509,15 @@ export class MarketCollectorDO {
     if (!this.hasFutuOAuth || this.futuWs) return;
     const token = await this.futuOAuth.getValidAccessToken().catch(() => null);
     if (!token) {
+      const status = this.futuOAuth.getLastRefreshStatus();
+      const errMsg = this.futuOAuth.getLastRefreshError() || 'Futu OAuth unavailable';
+      const isPermanent = status === 400 || status === 401 || !this.futuOAuth.getState().authorized;
       this.futuWsState = 'paused-auth';
-      this.futuWsDetail = 'Futu OAuth unavailable';
-      this.hasFutuOAuth = false;
+      this.futuWsDetail = errMsg;
+      this.futuRetryAfterMs = Date.now() + (isPermanent ? 15 * 60_000 : 60_000);
+      if (!this.futuOAuth.getState().authorized) {
+        this.hasFutuOAuth = false;
+      }
       return;
     }
 
@@ -1523,7 +1585,7 @@ export class MarketCollectorDO {
         this.futuAuthed = false;
         const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
         if (flushed.length > 0) {
-          void this.persistAggregatedBars(flushed, 'futu-ws');
+          void this.persistAggregatedBars(flushed, 'futu-ws-1m');
         }
         if (this.futuWsState !== 'sleeping') {
           this.futuWsState = 'disconnected';
@@ -1601,7 +1663,15 @@ export class MarketCollectorDO {
           item.time_ms ?? item.data_time_ms ?? item.timestamp ?? item.time,
           pushTsMs,
         );
-        this.ingestPriceTick(sym as ChartSymbol, sym.slice(3), price, size, eventTsMs, recvTsMs);
+        this.ingestPriceTick(
+          sym as ChartSymbol,
+          sym.slice(3),
+          price,
+          size,
+          eventTsMs,
+          recvTsMs,
+          'futu-ws-1m',
+        );
       }
     } else if (msgType === 'QUOTE') {
       const payload = (msg.data && typeof msg.data === 'object' ? msg.data : msg) as Record<string, unknown>;
@@ -1616,7 +1686,15 @@ export class MarketCollectorDO {
         ov?.data_time_ms ?? payload.data_time_ms ?? payload.data_time,
         pushTsMs,
       );
-      this.ingestPriceTick(sym as ChartSymbol, sym.slice(3), price, 0, eventTsMs, recvTsMs);
+      this.ingestPriceTick(
+        sym as ChartSymbol,
+        sym.slice(3),
+        price,
+        0,
+        eventTsMs,
+        recvTsMs,
+        'futu-ws-1m',
+      );
     }
   }
 
@@ -1874,19 +1952,23 @@ export class MarketCollectorDO {
 
   private async persistAggregatedBars(
     items: ReturnType<WsBarAggregator['flushExpired']>,
-    source: string,
+    sourcePrefix: 'yehangshe-ws-1m' | 'futu-ws-1m',
   ): Promise<void> {
     if (items.length === 0) return;
-    const bySym = new Map<string, CandleBar[]>();
+    const bySym = new Map<string, { complete: CandleBar[]; partial: CandleBar[] }>();
     for (const item of items) {
-      let arr = bySym.get(item.symbol);
-      if (!arr) {
-        arr = [];
-        bySym.set(item.symbol, arr);
+      let bucket = bySym.get(item.symbol);
+      if (!bucket) {
+        bucket = { complete: [], partial: [] };
+        bySym.set(item.symbol, bucket);
       }
-      arr.push(item.bar);
+      if (item.complete) {
+        bucket.complete.push(item.bar);
+      } else {
+        bucket.partial.push(item.bar);
+      }
     }
-    for (const [sym, bars] of bySym.entries()) {
+    for (const [sym, bucket] of bySym.entries()) {
       try {
         if (!this.registeredInstruments.has(sym)) {
           await this.store
@@ -1896,8 +1978,19 @@ export class MarketCollectorDO {
             })
             .catch(() => undefined);
         }
-        const written = await this.store.upsertBars(sym, 1, bars, source);
-        this.dailyStats.d1RowsWritten += Math.max(written, bars.length);
+        if (bucket.complete.length > 0) {
+          const written = await this.store.upsertBars(sym, 1, bucket.complete, sourcePrefix);
+          this.dailyStats.d1RowsWritten += Math.max(written, bucket.complete.length);
+        }
+        if (bucket.partial.length > 0) {
+          const written = await this.store.upsertBars(
+            sym,
+            1,
+            bucket.partial,
+            `${sourcePrefix}-partial`,
+          );
+          this.dailyStats.d1RowsWritten += Math.max(written, bucket.partial.length);
+        }
       } catch (err) {
         console.warn(`[collector:d1Bars:${sym}]`, err instanceof Error ? err.message : err);
       }
@@ -1907,13 +2000,13 @@ export class MarketCollectorDO {
   private async flushD1Batches(): Promise<void> {
     const now = Date.now();
     const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
-    const barSource = win.isFutuOvernight && !win.isYehangsheHours ? 'futu-ws' : 'yehangshe-1m';
+    const barPrefix = win.isFutuOvernight && !win.isYehangsheHours ? 'futu-ws-1m' : 'yehangshe-ws-1m';
 
     const closed = this.barAggregator.flushExpired(now);
     const partial = this.barAggregator.checkpointDirtyOpenBars(now);
     const combined = [...closed, ...partial];
     if (combined.length > 0) {
-      await this.persistAggregatedBars(combined, barSource);
+      await this.persistAggregatedBars(combined, barPrefix);
     }
 
     if (this.pendingD1Skewbot.length > 0) {
@@ -1977,7 +2070,10 @@ export class MarketCollectorDO {
       if (forceDisconnect) {
         const remaining = this.barAggregator.flushAllOnDisconnect(Date.now());
         if (remaining.length > 0) {
-          await this.persistAggregatedBars(remaining, 'yehangshe-1m');
+          const win = getUsMarketWindowState(Date.now(), this.hasFutuOAuth, this.forceWakeUntilMs);
+          const barPrefix =
+            win.isFutuOvernight && !win.isYehangsheHours ? 'futu-ws-1m' : 'yehangshe-ws-1m';
+          await this.persistAggregatedBars(remaining, barPrefix);
         }
       }
       await this.flushD1Batches();
@@ -1991,7 +2087,128 @@ export class MarketCollectorDO {
     }
   }
 
-  private async onSlow60sTick(): Promise<void> {
+  private async syncFutuRestIfDue(
+    nowMs: number,
+    win: UsMarketWindowState,
+    force = false,
+  ): Promise<void> {
+    if (this.futuRestSyncInFlight || this.checkDailySafetyCaps()) return;
+    if (!this.hasFutuOAuth) {
+      this.futuRestSyncState = 'paused-auth';
+      this.futuRestSyncDetail = 'Futu OAuth 未授权';
+      return;
+    }
+    if (!force && nowMs < this.futuRestCooldownUntilMs) return;
+    if (
+      !force &&
+      this.lastFutuRestSyncAtMs !== null &&
+      nowMs - this.lastFutuRestSyncAtMs < FUTU_REST_SYNC_INTERVAL_MS
+    ) {
+      return;
+    }
+
+    const includeFutures = isCmeFuturesSyncWindow(win.clock) || force;
+    const includeIndices = isFutuIndexSyncWindow(win.clock) || force;
+    const wantEod =
+      isFutuEodSyncWindow(win.clock) && this.futuSyncCursor.eodSyncedDate !== win.clock.dateStr;
+    if (!includeFutures && !includeIndices && !wantEod) return;
+
+    this.futuRestSyncInFlight = true;
+    this.futuRestSyncState = 'syncing';
+    try {
+      const token = await this.futuOAuth.getValidAccessToken().catch(() => null);
+      if (!token) {
+        const status = this.futuOAuth.getLastRefreshStatus();
+        const errMsg = this.futuOAuth.getLastRefreshError() || 'Futu OAuth unavailable';
+        const isPermanent =
+          status === 400 || status === 401 || !this.futuOAuth.getState().authorized;
+        this.futuRestSyncState = 'paused-auth';
+        this.futuRestSyncDetail = errMsg.slice(0, 120);
+        this.futuRestCooldownUntilMs = nowMs + (isPermanent ? 15 * 60_000 : 2 * 60_000);
+        if (!this.futuOAuth.getState().authorized) {
+          this.hasFutuOAuth = false;
+        }
+        return;
+      }
+
+      let totalBarsWritten = 0;
+      let syncedSymbols: string[] = [];
+      let rateLimited = false;
+      let authError: string | null = null;
+      const errors: string[] = [];
+      let eodRanOk = false;
+
+      if (includeFutures || includeIndices) {
+        const res = await syncFutuIntradayBars({
+          store: this.store,
+          rest: this.futuRest,
+          cursor: this.futuSyncCursor,
+          nowMs,
+          clock: win.clock,
+          includeFutures,
+          includeIndices,
+        });
+        totalBarsWritten += res.barsWritten;
+        this.dailyStats.futuBarsWritten += res.barsWritten;
+        this.dailyStats.d1RowsWritten += res.d1RowsWritten;
+        syncedSymbols = res.syncedSymbols;
+        if (res.rateLimited) rateLimited = true;
+        if (res.authError) authError = res.authError;
+        errors.push(...res.errors);
+      }
+
+      if (wantEod && !rateLimited && !authError) {
+        const eodRes = await syncFutuEodDailyAndMappings({
+          store: this.store,
+          rest: this.futuRest,
+          cursor: this.futuSyncCursor,
+          nowMs: Date.now(),
+          etDate: win.clock.dateStr,
+          clockMins: win.clock.mins,
+        });
+        totalBarsWritten += eodRes.barsWritten;
+        this.dailyStats.futuBarsWritten += eodRes.barsWritten;
+        this.dailyStats.d1RowsWritten += eodRes.d1RowsWritten;
+        if (eodRes.rateLimited) rateLimited = true;
+        if (eodRes.authError) authError = eodRes.authError;
+        errors.push(...eodRes.errors);
+        eodRanOk = !eodRes.rateLimited && !eodRes.authError && eodRes.errors.length === 0;
+      }
+
+      if (authError) {
+        this.futuRestSyncState = 'paused-auth';
+        this.futuRestSyncDetail = authError.slice(0, 120);
+        this.futuRestCooldownUntilMs = nowMs + 15 * 60_000;
+      } else if (rateLimited) {
+        this.futuRestSyncState = 'rate-limited';
+        this.futuRestSyncDetail = 'Futu rate limit, backing off 5m';
+        this.futuRestCooldownUntilMs = nowMs + 5 * 60_000;
+      } else if (errors.length > 0 && syncedSymbols.length === 0 && !eodRanOk) {
+        this.futuRestSyncState = 'error';
+        this.futuRestSyncDetail = errors[0]!.slice(0, 120);
+        this.futuRestCooldownUntilMs = nowMs + 2 * 60_000;
+      } else {
+        this.futuRestSyncState = 'ok';
+        this.lastFutuRestSyncAtMs = Date.now();
+        this.futuRestCooldownUntilMs = 0;
+        const shortSyms = syncedSymbols
+          .map((s) => s.replace(/^US\.\.?/, '').replace(/main$/i, ''))
+          .join('/');
+        const baseDetail =
+          shortSyms
+            ? `${shortSyms} (+${totalBarsWritten})`
+            : eodRanOk
+              ? 'EOD daily+mappings ok'
+              : `Synced (+${totalBarsWritten})`;
+        this.futuRestSyncDetail =
+          errors.length > 0 ? `${baseDetail} (${errors.length} err)` : baseDetail;
+      }
+    } finally {
+      this.futuRestSyncInFlight = false;
+    }
+  }
+
+  private async onSlow60sTick(forceFutuSync = false): Promise<void> {
     const now = Date.now();
     const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
     this.resetDailyStatsIfNeeded(win.clock.dateStr);
@@ -2010,6 +2227,8 @@ export class MarketCollectorDO {
         await this.pollClosingDealerGexBatch(win.clock.dateStr);
       }
     }
+
+    await this.syncFutuRestIfDue(now, win, forceFutuSync);
 
     if (this.lastArchiveFlushAtMs === 0) {
       this.lastArchiveFlushAtMs = now;
@@ -2400,6 +2619,79 @@ export class MarketCollectorDO {
       });
     }
 
+    if (pathname === '/internal/futu-token' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as { username?: unknown };
+      const requestedUser =
+        typeof body.username === 'string' && body.username.trim()
+          ? body.username.trim()
+          : this.accountUsername;
+      if (!requestedUser) {
+        return Response.json({
+          ok: false,
+          authFailed: true,
+          status: 401,
+          error: 'No account username',
+        });
+      }
+
+      let pending = this.tokenRefreshInFlight.get(requestedUser);
+      if (!pending) {
+        pending = (async (): Promise<FutuOAuthRefreshBrokerResult> => {
+          if (requestedUser === this.accountUsername) {
+            const existing = this.futuOAuth.getStoredData();
+            if (!existing || Date.now() >= existing.expiresAtMs - 60_000) {
+              await this.futuOAuth.reload();
+            }
+            const token = await this.futuOAuth.getValidAccessToken().catch(() => null);
+            const stored = this.futuOAuth.getStoredData();
+            if (token && stored?.accessToken) {
+              this.hasFutuOAuth = true;
+              if (this.futuRestSyncState === 'paused-auth') {
+                this.futuRestSyncState = 'idle';
+                this.futuRestSyncDetail = 'Ready';
+                this.futuRestCooldownUntilMs = 0;
+              }
+              return { ok: true, data: stored };
+            }
+            const status = this.futuOAuth.getLastRefreshStatus() ?? 401;
+            const error = this.futuOAuth.getLastRefreshError() || 'OAuth refresh failed';
+            const isAuthFail = status === 400 || status === 401 || !this.futuOAuth.getState().authorized;
+            if (isAuthFail && !this.futuOAuth.getState().authorized) {
+              this.hasFutuOAuth = false;
+            }
+            return { ok: false, authFailed: isAuthFail, status, error };
+          }
+
+          const scopedOAuth = new FutuOAuthManager(
+            new AccountFutuTokenPersistence(
+              () => requestedUser,
+              () => this.store,
+              () => this.getMasterSecret(),
+            ),
+          );
+          const token = await scopedOAuth.getValidAccessToken().catch(() => null);
+          const stored = scopedOAuth.getStoredData();
+          if (token && stored?.accessToken) {
+            return { ok: true, data: stored };
+          }
+          const status = scopedOAuth.getLastRefreshStatus() ?? 401;
+          const error = scopedOAuth.getLastRefreshError() || 'OAuth refresh failed';
+          return {
+            ok: false,
+            authFailed: status === 400 || status === 401 || !scopedOAuth.getState().authorized,
+            status,
+            error,
+          };
+        })().finally(() => {
+          this.tokenRefreshInFlight.delete(requestedUser);
+        });
+        this.tokenRefreshInFlight.set(requestedUser, pending);
+      }
+
+      const result = await pending;
+      return Response.json(result);
+    }
+
     if (pathname === '/internal/watchdog' && request.method === 'POST') {
       await this.ensureScheduleState(true);
       return Response.json({ ok: true, status: this.buildStatusResponse() });
@@ -2433,6 +2725,7 @@ export class MarketCollectorDO {
         this.streamRetryAfterMs = 0;
         this.flowRetryAfterMs = 0;
         this.futuRetryAfterMs = 0;
+        this.futuRestCooldownUntilMs = 0;
         await this.ensureScheduleState(true);
       } else if (action === 'force_wake_30m') {
         this.forceWakeUntilMs = now + 30 * 60_000;
@@ -2449,7 +2742,7 @@ export class MarketCollectorDO {
         await this.enterSleepMode(now, formatEtDate(now));
       } else if (action === 'flush') {
         await this.flushAll(false);
-        await this.onSlow60sTick();
+        await this.onSlow60sTick(true);
       }
 
       return Response.json({ ok: true, action, status: this.buildStatusResponse() });

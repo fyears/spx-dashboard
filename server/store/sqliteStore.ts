@@ -78,6 +78,9 @@ export class SqliteMarketStore implements MarketStore {
       CREATE INDEX IF NOT EXISTS idx_bars_sym_ktype_date
         ON bars(symbol, ktype, trade_date);
 
+      CREATE INDEX IF NOT EXISTS idx_bars_ktype_updated_at
+        ON bars(ktype, updated_at, symbol, trade_date);
+
       CREATE TABLE IF NOT EXISTS daily_mappings (
         index_symbol TEXT NOT NULL,
         trade_date TEXT NOT NULL,
@@ -90,6 +93,9 @@ export class SqliteMarketStore implements MarketStore {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (index_symbol, trade_date)
       );
+
+      CREATE INDEX IF NOT EXISTS idx_daily_mappings_updated_at
+        ON daily_mappings(updated_at, index_symbol, trade_date);
 
       CREATE TABLE IF NOT EXISTS kv_store (
         key TEXT PRIMARY KEY,
@@ -112,6 +118,9 @@ export class SqliteMarketStore implements MarketStore {
       CREATE INDEX IF NOT EXISTS idx_key_levels_sym_date
         ON key_levels(symbol, trade_date);
 
+      CREATE INDEX IF NOT EXISTS idx_key_levels_updated_at
+        ON key_levels(updated_at, symbol, trade_date);
+
       CREATE TABLE IF NOT EXISTS atm_straddle_1m (
         ticker TEXT NOT NULL,
         time_sec INTEGER NOT NULL,
@@ -132,6 +141,9 @@ export class SqliteMarketStore implements MarketStore {
 
       CREATE INDEX IF NOT EXISTS idx_atm_straddle_lookup
         ON atm_straddle_1m(ticker, session_date, time_sec);
+
+      CREATE INDEX IF NOT EXISTS idx_atm_straddle_updated_at
+        ON atm_straddle_1m(updated_at, ticker, session_date);
 
       CREATE TABLE IF NOT EXISTS skewbot_points (
         session_date TEXT NOT NULL,

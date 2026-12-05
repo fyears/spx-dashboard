@@ -157,6 +157,7 @@ class BaseD1HeatmapStore implements HeatmapStore {
         PRIMARY KEY (ticker, session_date)
       )`,
       `CREATE INDEX IF NOT EXISTS idx_opening_dealer_gex_lookup ON opening_dealer_gex(ticker, session_date)`,
+      `CREATE INDEX IF NOT EXISTS idx_opening_dealer_gex_updated_at ON opening_dealer_gex(updated_at, ticker, session_date)`,
     ];
     for (const sql of ddls) {
       await this.exec.run(sql);

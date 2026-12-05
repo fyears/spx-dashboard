@@ -5,9 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import {
+  buildD1ArchiveKey,
   isLegacyArchiveKey,
+  isValidD1ArchiveKey,
   isValidPartitionedArchiveKey,
   sanitizeArchiveTicker,
+  writeDeterministicArchiveBatch,
   writePartitionedArchiveBatch,
   type R2BucketLike,
   type R2ListResultLike,
@@ -17,9 +20,23 @@ import { SqliteMarketStore } from '../server/store/sqliteStore.ts';
 
 function createMemoryR2Bucket(): {
   bucket: R2BucketLike;
-  stored: Map<string, { bytes: Uint8Array; customMetadata: Record<string, string> }>;
+  stored: Map<
+    string,
+    {
+      bytes: Uint8Array;
+      httpMetadata?: { contentType?: string; contentEncoding?: string };
+      customMetadata: Record<string, string>;
+    }
+  >;
 } {
-  const stored = new Map<string, { bytes: Uint8Array; customMetadata: Record<string, string> }>();
+  const stored = new Map<
+    string,
+    {
+      bytes: Uint8Array;
+      httpMetadata?: { contentType?: string; contentEncoding?: string };
+      customMetadata: Record<string, string>;
+    }
+  >();
   const bucket: R2BucketLike = {
     async put(key, value, options) {
       let bytes: Uint8Array;
@@ -27,7 +44,11 @@ function createMemoryR2Bucket(): {
       else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value);
       else if (typeof value === 'string') bytes = new TextEncoder().encode(value);
       else throw new Error('Stream input not expected in test');
-      stored.set(key, { bytes, customMetadata: { ...(options?.customMetadata ?? {}) } });
+      stored.set(key, {
+        bytes,
+        httpMetadata: options?.httpMetadata ? { ...options.httpMetadata } : undefined,
+        customMetadata: { ...(options?.customMetadata ?? {}) },
+      });
     },
     async get(key): Promise<R2ObjectBodyLike | null> {
       const hit = stored.get(key);
@@ -187,5 +208,97 @@ describe('storage stats unregistered symbols & ticker-partitioned R2 archive', (
       assert.equal(isValidPartitionedArchiveKey(k), false, `expected invalid partitioned key: ${k}`);
       assert.equal(isLegacyArchiveKey(k), false, `expected invalid legacy key: ${k}`);
     }
+  });
+
+  it('builds, validates, and writes deterministic D1 archive keys cleanly without colliding with streaming keys', async () => {
+    const validD1Keys = [
+      buildD1ArchiveKey('bars_1m', 'US..SPX', '2026-12-04'),
+      buildD1ArchiveKey('atm_straddle_1m', 'SPX', '2026-12-04'),
+      buildD1ArchiveKey('bars_1d', 'US.ESmain', '2026'),
+      buildD1ArchiveKey('daily_mappings', 'US..NDX', '2026'),
+      buildD1ArchiveKey('opening_dealer_gex', 'QQQ', '2026'),
+      buildD1ArchiveKey('key_levels', 'US..SPX', '2026'),
+    ];
+    assert.deepEqual(validD1Keys, [
+      'bars_1m/SPX/2026-12-04/bars_1m-SPX-20261204.ndjson.gz',
+      'atm_straddle_1m/SPX/2026-12-04/atm_straddle_1m-SPX-20261204.ndjson.gz',
+      'bars_1d/ESMAIN/2026/bars_1d-ESMAIN-2026.ndjson.gz',
+      'daily_mappings/NDX/2026/daily_mappings-NDX-2026.ndjson.gz',
+      'opening_dealer_gex/QQQ/2026/opening_dealer_gex-QQQ-2026.ndjson.gz',
+      'key_levels/SPX/2026/key_levels-SPX-2026.ndjson.gz',
+    ]);
+
+    for (const k of validD1Keys) {
+      assert.equal(isValidD1ArchiveKey(k), true, `expected valid D1 archive key: ${k}`);
+      assert.equal(isValidPartitionedArchiveKey(k), false, `D1 key must NOT match streaming key: ${k}`);
+      assert.equal(isLegacyArchiveKey(k), false, `D1 key must NOT match legacy key: ${k}`);
+    }
+
+    const streamingKey = 'nbbo/SPX/2026-12-04/15/nbbo-SPX-20261204T152516ET-4000-25abbc.ndjson.gz';
+    assert.equal(isValidD1ArchiveKey(streamingKey), false);
+
+    const invalidD1Keys = [
+      '',
+      'bars_1m/SPX/2026-12-04/bars_1m-SPX-20261205.ndjson.gz',
+      'bars_1m/SPX/2026-12-04/bars_1d-SPX-20261204.ndjson.gz',
+      'bars_1m/SPX/2026/bars_1m-SPX-2026.ndjson.gz',
+      'bars_1d/SPX/2026-12-04/bars_1d-SPX-20261204.ndjson.gz',
+      'key_levels/SPX/2026/key_levels-SPY-2026.ndjson.gz',
+    ];
+    for (const k of invalidD1Keys) {
+      assert.equal(isValidD1ArchiveKey(k), false, `expected invalid D1 archive key: ${k}`);
+    }
+
+    assert.throws(() => buildD1ArchiveKey('bars_1m', 'SPX', '2026'));
+    assert.throws(() => buildD1ArchiveKey('bars_1d', 'SPX', '2026-12-04'));
+
+    const { bucket, stored } = createMemoryR2Bucket();
+    const emptyRes = await writeDeterministicArchiveBatch(bucket, 'bars_1m', 'US..SPX', '2026-12-04', []);
+    assert.equal(emptyRes.count, 0);
+    assert.equal(stored.size, 0);
+
+    const res = await writeDeterministicArchiveBatch(
+      bucket,
+      'bars_1m',
+      'US..SPX',
+      '2026-12-04',
+      [
+        {
+          ticker: 'SPX',
+          eventTsMs: 1764858600000,
+          recvTsMs: 1764858660500,
+          line: JSON.stringify({ ticker: 'SPX', close: 6050.25 }),
+        },
+        {
+          ticker: 'SPX',
+          eventTsMs: 1764858660000,
+          recvTsMs: 1764858720500,
+          line: JSON.stringify({ ticker: 'SPX', close: 6051.5 }),
+        },
+      ],
+      { nowMs: 1764860000000, source: 'd1-hourly-archive' },
+    );
+
+    assert.equal(res.key, 'bars_1m/SPX/2026-12-04/bars_1m-SPX-20261204.ndjson.gz');
+    assert.equal(res.count, 2);
+    const obj = stored.get(res.key)!;
+    assert.deepEqual(obj.httpMetadata, {
+      contentType: 'application/x-ndjson',
+      contentEncoding: 'gzip',
+    });
+    assert.equal(obj.customMetadata.stream, 'bars_1m');
+    assert.equal(obj.customMetadata.ticker, 'SPX');
+    assert.equal(obj.customMetadata.partition, '2026-12-04');
+    assert.equal(obj.customMetadata.count, '2');
+    assert.equal(obj.customMetadata.min_event_ts_ms, '1764858600000');
+    assert.equal(obj.customMetadata.max_event_ts_ms, '1764858660000');
+    assert.equal(obj.customMetadata.min_recv_ts_ms, '1764858660500');
+    assert.equal(obj.customMetadata.max_recv_ts_ms, '1764858720500');
+    assert.equal(obj.customMetadata.source, 'd1-hourly-archive');
+    assert.equal(obj.customMetadata.exported_at_ms, '1764860000000');
+
+    const lines = gunzipSync(obj.bytes).toString('utf8').trim().split('\n');
+    assert.equal(lines.length, 2);
+    assert.equal(JSON.parse(lines[1]!).close, 6051.5);
   });
 });

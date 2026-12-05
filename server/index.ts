@@ -537,6 +537,12 @@ async function bootstrap(): Promise<void> {
         flowWsDetail: 'Node local runtime',
         futuWsState: engine.getTransportStatus().wsState === 'connected' ? 'connected' : 'disconnected',
         futuWsDetail: engine.getTransportStatus().wsError ?? 'Node Futu WS',
+        futuRestSyncState: oauth.getState().authorized ? 'ok' : 'paused-auth',
+        futuRestSyncDetail: oauth.getState().authorized
+          ? 'Node background polling active'
+          : 'Futu OAuth 未授权',
+        lastFutuRestSyncAtMs: null,
+        futuEodSyncedDate: null,
         spotWatchlist: localAcc?.settings.spotWatchlist ?? [...DEFAULT_SPOT_WATCHLIST],
         heatmapWatchlist: localAcc?.settings.heatmapWatchlist ?? [...DEFAULT_HEATMAP_WATCHLIST],
         subscribedContractsCount: 0,
@@ -564,6 +570,7 @@ async function bootstrap(): Promise<void> {
           nbboRowsArchived: 0,
           flowRowsArchived: 0,
           tickRowsArchived: 0,
+          futuBarsWritten: 0,
           heatmapCreditsUsed: 0,
           capTrippedReason: null,
         },

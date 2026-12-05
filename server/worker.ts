@@ -9,12 +9,20 @@ import { MarketCollectorDO } from './collectorDo.ts';
 import { MarketEngine, getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
 import { FutuOAuthManager } from './oauth.ts';
-import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
+import type { FutuOAuthRefreshBrokerResult, OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
 import {
+  D1_ARCHIVE_STREAMS,
   isLegacyArchiveKey,
+  isValidD1ArchiveKey,
   isValidPartitionedArchiveKey,
+  type D1ArchiveStreamName,
   type R2BucketLike,
 } from './r2Archive.ts';
+import {
+  exportD1ArchiveToR2,
+  loadD1ArchiveState,
+  runHourlyD1ArchiveIfDue,
+} from './d1ArchiveExporter.ts';
 import { createD1BindingStore } from './store/d1Store.ts';
 import type { D1DatabaseLike } from './store/d1Store.ts';
 import { createD1BindingHeatmapStore } from './store/heatmapD1Store.ts';
@@ -73,6 +81,7 @@ function safeCloseCfWs(ws: CfWebSocket, code?: number, reason?: string): void {
 }
 
 async function handleFutuWsProxy(
+  env: WorkerEnv,
   request: Request,
   store: MarketStore,
   masterSecret: string,
@@ -88,13 +97,7 @@ async function handleFutuWsProxy(
     return new Response('Expected Upgrade: websocket', { status: 426 });
   }
 
-  const oauth = new FutuOAuthManager(
-    new AccountBackedTokenPersistence({
-      store,
-      username,
-      masterSecret,
-    }),
-  );
+  const oauth = createWorkerFutuOAuth(env, store, username, masterSecret);
   const accessToken = await oauth.getValidAccessToken().catch(() => null);
   if (!accessToken) {
     return Response.json(
@@ -211,8 +214,6 @@ class AccountBackedTokenPersistence implements OAuthTokenPersistence {
   private readonly store: MarketStore;
   private readonly username: string | null;
   private readonly masterSecret: string;
-  private cached: StoredOAuthData | null = null;
-  private loaded = false;
 
   constructor(opts: {
     store: MarketStore;
@@ -225,8 +226,6 @@ class AccountBackedTokenPersistence implements OAuthTokenPersistence {
   }
 
   async load(): Promise<StoredOAuthData | null> {
-    if (this.loaded) return this.cached;
-    this.loaded = true;
     if (!this.username || !this.masterSecret) return null;
     const acc = await this.store.getAccount(this.username);
     if (!acc?.futuOAuthEnc) return null;
@@ -235,8 +234,7 @@ class AccountBackedTokenPersistence implements OAuthTokenPersistence {
     try {
       const parsed = JSON.parse(plain) as Partial<StoredOAuthData>;
       if (parsed && parsed.accessToken && parsed.refreshToken) {
-        this.cached = parsed as StoredOAuthData;
-        return this.cached;
+        return parsed as StoredOAuthData;
       }
     } catch {
       // ignore invalid stored payload
@@ -245,19 +243,64 @@ class AccountBackedTokenPersistence implements OAuthTokenPersistence {
   }
 
   async save(data: StoredOAuthData): Promise<void> {
-    this.cached = data;
-    this.loaded = true;
     if (!this.username || !this.masterSecret) return;
     const enc = await encryptSecret(JSON.stringify(data), this.masterSecret);
     await this.store.updateAccountCredentials(this.username, { futuOAuthEnc: enc });
   }
 
   async clear(): Promise<void> {
-    this.cached = null;
-    this.loaded = true;
     if (!this.username) return;
     await this.store.updateAccountCredentials(this.username, { futuOAuthEnc: null });
   }
+}
+
+function createWorkerFutuOAuth(
+  env: WorkerEnv,
+  store: MarketStore,
+  username: string | null,
+  masterSecret: string,
+): FutuOAuthManager {
+  const persistence = new AccountBackedTokenPersistence({
+    store,
+    username,
+    masterSecret,
+  });
+  const stub = username ? getCollectorStub(env) : null;
+  if (!stub || !username) {
+    return new FutuOAuthManager(persistence);
+  }
+  return new FutuOAuthManager(persistence, {
+    refreshBroker: async (): Promise<FutuOAuthRefreshBrokerResult | null> => {
+      const res = await stub.fetch('https://collector/internal/futu-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username }),
+      });
+      if (!res.ok) return null;
+      const body = (await res.json().catch(() => null)) as
+        | {
+            ok?: boolean;
+            data?: StoredOAuthData;
+            authFailed?: boolean;
+            error?: string;
+            status?: number;
+          }
+        | null;
+      if (!body) return null;
+      if (body.ok && body.data?.accessToken) {
+        return { ok: true, data: body.data };
+      }
+      if (body.authFailed) {
+        return {
+          ok: false,
+          authFailed: true,
+          error: body.error,
+          status: body.status,
+        };
+      }
+      return null;
+    },
+  });
 }
 
 async function resolveAccountContext(
@@ -327,13 +370,7 @@ async function createWorkerEngine(
     env.HEATMAP_DB ? 'spx-heatmap-db' : 'spx-dashboard-db',
   );
   const masterSecret = getMasterSecret(env);
-  const oauth = new FutuOAuthManager(
-    new AccountBackedTokenPersistence({
-      store,
-      username,
-      masterSecret,
-    }),
-  );
+  const oauth = createWorkerFutuOAuth(env, store, username, masterSecret);
   const rest = new FutuCloudRestClient(() => oauth.getValidAccessToken());
   const engine = new MarketEngine({ store, heatmapStore, oauth, rest });
   await engine.init(opts);
@@ -545,7 +582,7 @@ async function handleWorkerRequest(
       return Response.json({ ok: false, error: 'ARCHIVE_R2 unavailable' }, { status: 503 });
     }
     const key = (url.searchParams.get('key') || '').trim();
-    if (!isValidPartitionedArchiveKey(key)) {
+    if (!isValidPartitionedArchiveKey(key) && !isValidD1ArchiveKey(key)) {
       return Response.json({ ok: false, error: 'Invalid partitioned archive key' }, { status: 400 });
     }
     const buf = new Uint8Array(await request.arrayBuffer());
@@ -580,6 +617,10 @@ async function handleWorkerRequest(
       min_recv_ts_ms: hdr('x-archive-min-recv-ts-ms') || '0',
       max_recv_ts_ms: hdr('x-archive-max-recv-ts-ms') || '0',
     };
+    const partitionHdr = hdr('x-archive-partition');
+    if (partitionHdr) {
+      customMetadata.partition = partitionHdr.slice(0, 32);
+    }
     const sourceHdr = hdr('x-archive-source');
     if (sourceHdr) {
       customMetadata.source = sourceHdr.slice(0, 64);
@@ -587,6 +628,10 @@ async function handleWorkerRequest(
     const backfilledAtHdr = hdr('x-archive-backfilled-at-ms');
     if (backfilledAtHdr) {
       customMetadata.backfilled_at_ms = backfilledAtHdr.slice(0, 32);
+    }
+    const exportedAtHdr = hdr('x-archive-exported-at-ms');
+    if (exportedAtHdr) {
+      customMetadata.exported_at_ms = exportedAtHdr.slice(0, 32);
     }
     await env.ARCHIVE_R2.put(key, buf, {
       httpMetadata: {
@@ -600,6 +645,72 @@ async function handleWorkerRequest(
       key,
       gzBytes: buf.byteLength,
     });
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/archive/d1-status') {
+    if (!authUsername) {
+      return Response.json(
+        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+      );
+    }
+    return Response.json({
+      ok: true,
+      state: await loadD1ArchiveState(env.DB),
+    });
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/archive/export-d1') {
+    if (!authUsername) {
+      return Response.json(
+        { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+      );
+    }
+    if (!env.ARCHIVE_R2) {
+      return Response.json({ ok: false, error: 'ARCHIVE_R2 unavailable' }, { status: 503 });
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      mode?: unknown;
+      streams?: unknown;
+      maxPartitions?: unknown;
+      reset?: unknown;
+    } | null;
+    const mode: 'incremental' | 'full' = body?.mode === 'full' ? 'full' : 'incremental';
+    let streams: D1ArchiveStreamName[] | undefined;
+    if (Array.isArray(body?.streams) && body.streams.length > 0) {
+      streams = body.streams.filter(
+        (s): s is D1ArchiveStreamName =>
+          typeof s === 'string' && (D1_ARCHIVE_STREAMS as readonly string[]).includes(s),
+      );
+      if (streams.length === 0) {
+        return Response.json({ ok: false, error: 'Invalid D1 archive streams' }, { status: 400 });
+      }
+    }
+    const rawMax =
+      typeof body?.maxPartitions === 'number' && Number.isFinite(body.maxPartitions)
+        ? body.maxPartitions
+        : 80;
+    const maxPartitions = Math.max(1, Math.min(150, Math.floor(rawMax)));
+    const reset = body?.reset === true;
+    try {
+      const result = await exportD1ArchiveToR2(
+        { db: env.DB, heatmapDb: env.HEATMAP_DB, bucket: env.ARCHIVE_R2 },
+        {
+          mode,
+          streams,
+          maxPartitions,
+          reset,
+          source: mode === 'full' ? 'd1-backfill-archive' : 'd1-manual-archive',
+        },
+      );
+      return Response.json(result);
+    } catch (err) {
+      return Response.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        { status: 500 },
+      );
+    }
   }
 
   if (request.method === 'POST' && url.pathname === '/api/archive/delete-legacy') {
@@ -739,7 +850,7 @@ async function handleWorkerRequest(
 
   // Same-origin WebSocket proxy for Futu cloud quote push (worker injects D1 OAuth credentials server-side)
   if (url.pathname === '/api/futu/ws') {
-    return handleFutuWsProxy(request, authStore, masterSecret, authUsername);
+    return handleFutuWsProxy(env, request, authStore, masterSecret, authUsername);
   }
 
   if (url.pathname.startsWith('/api/')) {
@@ -837,13 +948,28 @@ export default {
     return withHttpsSecurityHeaders(res, isHttps);
   },
 
-  async scheduled(_event: unknown, env: WorkerEnv, ctx: WorkerExecutionContext): Promise<void> {
+  async scheduled(
+    event: { scheduledTime?: number; cron?: string } | undefined,
+    env: WorkerEnv,
+    ctx: WorkerExecutionContext,
+  ): Promise<void> {
     const stub = getCollectorStub(env);
-    if (!stub) return;
-    ctx.waitUntil(
-      stub
-        .fetch('https://collector/internal/watchdog', { method: 'POST' })
-        .catch(() => undefined),
-    );
+    if (stub) {
+      ctx.waitUntil(
+        stub
+          .fetch('https://collector/internal/watchdog', { method: 'POST' })
+          .catch(() => undefined),
+      );
+    }
+    if (env.ARCHIVE_R2) {
+      ctx.waitUntil(
+        runHourlyD1ArchiveIfDue(
+          { db: env.DB, heatmapDb: env.HEATMAP_DB, bucket: env.ARCHIVE_R2 },
+          event?.scheduledTime,
+        ).catch((err) => {
+          console.warn('[cron:d1-archive]', err instanceof Error ? err.message : err);
+        }),
+      );
+    }
   },
 };

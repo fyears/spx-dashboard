@@ -844,6 +844,31 @@ function renderHeatmapQuota(quota: YehangsheQuotaInfo | null, errMsg?: string): 
   syncTopCreditBtn();
 }
 
+const etShortHmFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function formatCollectorFutuSyncText(st: CollectorStatusResponse): string {
+  const etTimeShort = st.lastFutuRestSyncAtMs
+    ? etShortHmFmt.format(new Date(st.lastFutuRestSyncAtMs))
+    : '--:--';
+  if (st.futuRestSyncState === 'ok') {
+    const eodTag = st.futuEodSyncedDate === st.etDate ? ',日线✓' : '';
+    return `FutuSync:ok(${etTimeShort} ET,+${st.dailyStats.futuBarsWritten}行${eodTag})`;
+  }
+  if (
+    st.futuRestSyncState === 'paused-auth' ||
+    st.futuRestSyncState === 'rate-limited' ||
+    st.futuRestSyncState === 'error'
+  ) {
+    return `FutuSync:${st.futuRestSyncState}(${st.futuRestSyncDetail})`;
+  }
+  return `FutuSync:${st.futuRestSyncState}`;
+}
+
 function renderCollectorStatusSummary(st: CollectorStatusResponse | null): void {
   collectorStatus = st;
   if (!st) {
@@ -853,7 +878,8 @@ function renderCollectorStatusSummary(st: CollectorStatusResponse | null): void 
   const lagTxt = st.lastBiTemporalLagMs !== null ? ` · 延迟 ${st.lastBiTemporalLagMs}ms` : '';
   const spotTxt = st.latestSpot ? ` · SPX ${st.latestSpot.toFixed(2)}` : '';
   const r2Mb = (st.dailyStats.r2BytesWritten / (1024 * 1024)).toFixed(2);
-  doStatusSummary.textContent = `${st.runtime === 'worker-do' ? 'CF DO' : 'Node'} [${st.mode}/${st.marketWindow}] ${st.etTimeHms} ET · Stream:${st.streamWsState} · Flow:${st.flowWsState} (${st.subscribedContractsCount}合约${spotTxt}${lagTxt}) · D1:${st.dailyStats.d1RowsWritten} R2:${st.dailyStats.r2Puts}次(${r2Mb}MB)`;
+  const futuSyncTxt = formatCollectorFutuSyncText(st);
+  doStatusSummary.textContent = `${st.runtime === 'worker-do' ? 'CF DO' : 'Node'} [${st.mode}/${st.marketWindow}] ${st.etTimeHms} ET · Stream:${st.streamWsState} · Flow:${st.flowWsState} (${st.subscribedContractsCount}合约${spotTxt}${lagTxt}) · D1:${st.dailyStats.d1RowsWritten} R2:${st.dailyStats.r2Puts}次(${r2Mb}MB) · ${futuSyncTxt}`;
   if (activeProvider === 'yehangshe') {
     renderYehangsheConnectionStatus();
   }
@@ -869,7 +895,7 @@ function renderYehangsheConnectionStatus(): void {
 
   if (isDoCollectorRuntime && collectorStatus) {
     const st = collectorStatus;
-    yhsStatusLine.textContent = `状态：DO 云端直采 [${st.marketWindow}] · Stream=${st.streamWsState} · Flow=${st.flowWsState} · ${keyDesc}`;
+    yhsStatusLine.textContent = `状态：DO 云端直采 [${st.marketWindow}] · Stream=${st.streamWsState} · Flow=${st.flowWsState} · FutuSync=${st.futuRestSyncState} · ${keyDesc}`;
     if (!hasEffectiveYhsKey('market')) {
       connDot.className = 'dot';
       oauthFastBtn.classList.remove('active');
@@ -881,7 +907,8 @@ function renderYehangsheConnectionStatus(): void {
       connDot.className = 'dot live';
       oauthFastBtn.classList.add('active');
       oauthFastBtn.textContent = st.flowWsState === 'connected' ? 'DO 24×5 实时' : 'DO WS 在线';
-      oauthFastBtn.title = `CF Durable Object 采集运行中 (${st.subscribedContractsCount} 合约 · 双时间落盘)；点击管理账号与 DO`;
+      const futuAuthNote = st.futuRestSyncState === 'paused-auth' ? ' (需重新授权Futu)' : '';
+      oauthFastBtn.title = `CF Durable Object 采集运行中 (${st.subscribedContractsCount} 合约 · 双时间落盘) · FutuSync=${st.futuRestSyncState}${futuAuthNote}；点击管理账号与 DO`;
       mobWsVal.textContent = 'DO 实时';
     } else if (st.mode === 'sleeping') {
       connDot.className = 'dot';

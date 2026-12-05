@@ -133,6 +133,32 @@ export function getUsMarketWindowState(
 }
 
 /**
+ * CME US equity index futures (ESmain / NQmain) active sync window:
+ * Covers Mon-Fri 00:00-17:24 ET (including 25m delayed-quote catch-up buffer after 17:00 settle),
+ * skips the 17:25-17:59 ET daily maintenance halt, and resumes Sun-Thu 18:00-23:59 ET
+ * whenever the next calendar day is a US trading day.
+ */
+export function isCmeFuturesSyncWindow(clock: EtClockSnapshot): boolean {
+  if (clock.mins < 17 * 60 + 25) return clock.isTradingDay;
+  if (clock.mins < 18 * 60) return false;
+  return clock.isNextTradingDay;
+}
+
+/**
+ * Futu official constituent-volume cash index 1m sync window (09:31-16:10 ET on trading days).
+ */
+export function isFutuIndexSyncWindow(clock: EtClockSnapshot): boolean {
+  return clock.isTradingDay && clock.mins >= 9 * 60 + 31 && clock.mins <= 16 * 60 + 10;
+}
+
+/**
+ * End-of-day daily bars (ktype=2) + daily_mappings recomputation window (16:05-16:45 ET on trading days).
+ */
+export function isFutuEodSyncWindow(clock: EtClockSnapshot): boolean {
+  return clock.isTradingDay && clock.mins >= 16 * 60 + 5 && clock.mins <= 16 * 60 + 45;
+}
+
+/**
  * Computes the next scheduled wake time (epoch ms) when the DO enters hibernation:
  * - If Futu OAuth is present, wakes before next 19:58 ET overnight open or 03:58 ET pre-market open
  * - Otherwise wakes at 03:58 ET before the next Yehangshe trading day open

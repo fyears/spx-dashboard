@@ -842,6 +842,14 @@ export type CollectorWsStatus =
   | 'paused-auth'
   | 'error';
 
+export type CollectorFutuRestSyncStatus =
+  | 'idle'
+  | 'ok'
+  | 'syncing'
+  | 'paused-auth'
+  | 'rate-limited'
+  | 'error';
+
 export interface CollectorStatusResponse {
   ok: boolean;
   runtime: 'worker-do' | 'node-local';
@@ -857,6 +865,10 @@ export interface CollectorStatusResponse {
   flowWsDetail: string;
   futuWsState: CollectorWsStatus;
   futuWsDetail: string;
+  futuRestSyncState: CollectorFutuRestSyncStatus;
+  futuRestSyncDetail: string;
+  lastFutuRestSyncAtMs: number | null;
+  futuEodSyncedDate: string | null;
   spotWatchlist: string[];
   heatmapWatchlist: string[];
   subscribedContractsCount: number;
@@ -891,6 +903,7 @@ export interface CollectorStatusResponse {
     nbboRowsArchived: number;
     flowRowsArchived: number;
     tickRowsArchived: number;
+    futuBarsWritten: number;
     heatmapCreditsUsed: number;
     capTrippedReason: string | null;
   };

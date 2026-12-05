@@ -65,6 +65,70 @@ export function isLegacyArchiveKey(key: string): boolean {
 
 export type ArchiveStreamName = 'nbbo' | 'flow' | 'ticks' | 'heatmap' | 'skewbot';
 
+export type D1ArchiveStreamName =
+  | 'bars_1m'
+  | 'bars_1d'
+  | 'daily_mappings'
+  | 'atm_straddle_1m'
+  | 'opening_dealer_gex'
+  | 'key_levels';
+
+export const D1_ARCHIVE_STREAMS: readonly D1ArchiveStreamName[] = [
+  'bars_1m',
+  'bars_1d',
+  'daily_mappings',
+  'atm_straddle_1m',
+  'opening_dealer_gex',
+  'key_levels',
+];
+
+export type AnyArchiveStreamName = ArchiveStreamName | D1ArchiveStreamName;
+
+const DAILY_D1_ARCHIVE_KEY_RE =
+  /^(bars_1m|atm_straddle_1m)\/([A-Z0-9._-]{1,24})\/(\d{4}-\d{2}-\d{2})\/(bars_1m|atm_straddle_1m)-([A-Z0-9._-]{1,24})-(\d{8})\.ndjson\.gz$/;
+
+const YEARLY_D1_ARCHIVE_KEY_RE =
+  /^(bars_1d|daily_mappings|opening_dealer_gex|key_levels)\/([A-Z0-9._-]{1,24})\/(\d{4})\/(bars_1d|daily_mappings|opening_dealer_gex|key_levels)-([A-Z0-9._-]{1,24})-(\d{4})\.ndjson\.gz$/;
+
+export function isDailyD1ArchiveStream(stream: D1ArchiveStreamName): boolean {
+  return stream === 'bars_1m' || stream === 'atm_straddle_1m';
+}
+
+export function buildD1ArchiveKey(
+  stream: D1ArchiveStreamName,
+  ticker: string,
+  partition: string,
+): string {
+  const cleanTicker = sanitizeArchiveTicker(ticker);
+  if (isDailyD1ArchiveStream(stream)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(partition)) {
+      throw new Error(`Invalid daily D1 archive partition for ${stream}: ${partition}`);
+    }
+    const compactDate = partition.replaceAll('-', '');
+    return `${stream}/${cleanTicker}/${partition}/${stream}-${cleanTicker}-${compactDate}.ndjson.gz`;
+  }
+  if (!/^\d{4}$/.test(partition)) {
+    throw new Error(`Invalid yearly D1 archive partition for ${stream}: ${partition}`);
+  }
+  return `${stream}/${cleanTicker}/${partition}/${stream}-${cleanTicker}-${partition}.ndjson.gz`;
+}
+
+export function isValidD1ArchiveKey(key: string): boolean {
+  const daily = DAILY_D1_ARCHIVE_KEY_RE.exec(key);
+  if (daily) {
+    return (
+      daily[1] === daily[4] &&
+      daily[2] === daily[5] &&
+      daily[3]!.replaceAll('-', '') === daily[6]
+    );
+  }
+  const yearly = YEARLY_D1_ARCHIVE_KEY_RE.exec(key);
+  if (yearly) {
+    return yearly[1] === yearly[4] && yearly[2] === yearly[5] && yearly[3] === yearly[6];
+  }
+  return false;
+}
+
 export interface BiTemporalArchiveEntry {
   line: string;
   eventTsMs: number;
@@ -143,17 +207,17 @@ export async function gzipUtf8(text: string): Promise<{ bytes: Uint8Array; rawBy
   return { bytes: out, rawBytes: raw.byteLength };
 }
 
-export async function writeArchiveBatch(
-  bucket: R2BucketLike,
-  stream: ArchiveStreamName,
+async function encodeBiTemporalEntries(
   entries: readonly BiTemporalArchiveEntry[],
-  nowMs = Date.now(),
-  ticker?: string,
-): Promise<{ key: string; count: number; rawBytes: number; gzBytes: number }> {
-  if (entries.length === 0) {
-    return { key: '', count: 0, rawBytes: 0, gzBytes: 0 };
-  }
-
+  nowMs: number,
+): Promise<{
+  gz: Uint8Array;
+  rawBytes: number;
+  minEventTs: number;
+  maxEventTs: number;
+  minRecvTs: number;
+  maxRecvTs: number;
+}> {
   let minEventTs = Infinity;
   let maxEventTs = -Infinity;
   let minRecvTs = Infinity;
@@ -169,12 +233,32 @@ export async function writeArchiveBatch(
     if (e.recvTsMs > maxRecvTs) maxRecvTs = e.recvTsMs;
   }
 
-  const cleanTicker = sanitizeArchiveTicker(ticker ?? entries[0]?.ticker);
   const ndjson = `${lines.join('\n')}\n`;
   const { bytes: gz, rawBytes } = await gzipUtf8(ndjson);
-  const { dateStr, hourStr, compactTs } = formatEtPartition(
-    Number.isFinite(minRecvTs) ? minRecvTs : nowMs,
-  );
+  return {
+    gz,
+    rawBytes,
+    minEventTs: Number.isFinite(minEventTs) ? Math.floor(minEventTs) : Math.floor(nowMs),
+    maxEventTs: Number.isFinite(maxEventTs) ? Math.floor(maxEventTs) : Math.floor(nowMs),
+    minRecvTs: Number.isFinite(minRecvTs) ? Math.floor(minRecvTs) : Math.floor(nowMs),
+    maxRecvTs: Number.isFinite(maxRecvTs) ? Math.floor(maxRecvTs) : Math.floor(nowMs),
+  };
+}
+
+export async function writeArchiveBatch(
+  bucket: R2BucketLike,
+  stream: ArchiveStreamName,
+  entries: readonly BiTemporalArchiveEntry[],
+  nowMs = Date.now(),
+  ticker?: string,
+): Promise<{ key: string; count: number; rawBytes: number; gzBytes: number }> {
+  if (entries.length === 0) {
+    return { key: '', count: 0, rawBytes: 0, gzBytes: 0 };
+  }
+
+  const cleanTicker = sanitizeArchiveTicker(ticker ?? entries[0]?.ticker);
+  const encoded = await encodeBiTemporalEntries(entries, nowMs);
+  const { dateStr, hourStr, compactTs } = formatEtPartition(encoded.minRecvTs);
   const randBytes = new Uint8Array(3);
   crypto.getRandomValues(randBytes);
   const randHex = Array.from(randBytes)
@@ -183,7 +267,7 @@ export async function writeArchiveBatch(
 
   const key = `${stream}/${cleanTicker}/${dateStr}/${hourStr}/${stream}-${cleanTicker}-${compactTs}-${String(entries.length)}-${randHex}.ndjson.gz`;
 
-  await bucket.put(key, gz, {
+  await bucket.put(key, encoded.gz, {
     httpMetadata: {
       contentType: 'application/x-ndjson',
       contentEncoding: typeof CompressionStream !== 'undefined' ? 'gzip' : 'identity',
@@ -192,20 +276,67 @@ export async function writeArchiveBatch(
       stream,
       ticker: cleanTicker,
       count: String(entries.length),
-      raw_bytes: String(rawBytes),
-      gz_bytes: String(gz.byteLength),
-      min_event_ts_ms: String(Number.isFinite(minEventTs) ? Math.floor(minEventTs) : nowMs),
-      max_event_ts_ms: String(Number.isFinite(maxEventTs) ? Math.floor(maxEventTs) : nowMs),
-      min_recv_ts_ms: String(Number.isFinite(minRecvTs) ? Math.floor(minRecvTs) : nowMs),
-      max_recv_ts_ms: String(Number.isFinite(maxRecvTs) ? Math.floor(maxRecvTs) : nowMs),
+      raw_bytes: String(encoded.rawBytes),
+      gz_bytes: String(encoded.gz.byteLength),
+      min_event_ts_ms: String(encoded.minEventTs),
+      max_event_ts_ms: String(encoded.maxEventTs),
+      min_recv_ts_ms: String(encoded.minRecvTs),
+      max_recv_ts_ms: String(encoded.maxRecvTs),
     },
   });
 
   return {
     key,
     count: entries.length,
-    rawBytes,
-    gzBytes: gz.byteLength,
+    rawBytes: encoded.rawBytes,
+    gzBytes: encoded.gz.byteLength,
+  };
+}
+
+/** Writes a deterministic D1 table partition as a gzipped NDJSON object in R2 with bi-temporal metadata. */
+export async function writeDeterministicArchiveBatch(
+  bucket: R2BucketLike,
+  stream: D1ArchiveStreamName,
+  ticker: string,
+  partition: string,
+  entries: readonly BiTemporalArchiveEntry[],
+  opts?: { nowMs?: number; source?: string },
+): Promise<{ key: string; count: number; rawBytes: number; gzBytes: number }> {
+  const key = buildD1ArchiveKey(stream, ticker, partition);
+  if (entries.length === 0) {
+    return { key, count: 0, rawBytes: 0, gzBytes: 0 };
+  }
+
+  const nowMs = opts?.nowMs ?? Date.now();
+  const cleanTicker = sanitizeArchiveTicker(ticker);
+  const encoded = await encodeBiTemporalEntries(entries, nowMs);
+
+  await bucket.put(key, encoded.gz, {
+    httpMetadata: {
+      contentType: 'application/x-ndjson',
+      contentEncoding: typeof CompressionStream !== 'undefined' ? 'gzip' : 'identity',
+    },
+    customMetadata: {
+      stream,
+      ticker: cleanTicker,
+      partition,
+      count: String(entries.length),
+      raw_bytes: String(encoded.rawBytes),
+      gz_bytes: String(encoded.gz.byteLength),
+      min_event_ts_ms: String(encoded.minEventTs),
+      max_event_ts_ms: String(encoded.maxEventTs),
+      min_recv_ts_ms: String(encoded.minRecvTs),
+      max_recv_ts_ms: String(encoded.maxRecvTs),
+      source: opts?.source ?? 'd1-hourly-archive',
+      exported_at_ms: String(Math.floor(nowMs)),
+    },
+  });
+
+  return {
+    key,
+    count: entries.length,
+    rawBytes: encoded.rawBytes,
+    gzBytes: encoded.gz.byteLength,
   };
 }
 

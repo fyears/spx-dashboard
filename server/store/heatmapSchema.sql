@@ -47,3 +47,6 @@ CREATE TABLE IF NOT EXISTS opening_dealer_gex (
 
 CREATE INDEX IF NOT EXISTS idx_opening_dealer_gex_lookup
   ON opening_dealer_gex(ticker, session_date);
+
+CREATE INDEX IF NOT EXISTS idx_opening_dealer_gex_updated_at
+  ON opening_dealer_gex(updated_at, ticker, session_date);
