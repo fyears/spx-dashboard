@@ -93,21 +93,21 @@ describe('visits store migration & actor attribution', () => {
 
       const store = new SqliteVisitStore(dbPath);
       await store.init();
-      await store.record({ ip: '198.51.100.10', ua: 'BrowserA', country: 'JP', action: 'visit_visits', username: 'fyears', tsMs: now });
+      await store.record({ ip: '198.51.100.10', ua: 'BrowserA', country: 'JP', action: 'visit_visits', username: 'trader', tsMs: now });
       await store.record({ ip: '198.51.100.11', ua: 'BrowserB', country: 'US', action: 'update_levels', username: 'alice', tsMs: now + 1000 });
 
       const allStats = await store.getStats({ rangeDays: 7, tzOffsetMin: 480 });
       assert.equal(allStats.overview.totalActions, 7);
       assert.equal(allStats.overview.usersCount, 2);
-      assert.equal(allStats.byUser.find((u) => u.username === 'fyears')?.totalActions, 1);
+      assert.equal(allStats.byUser.find((u) => u.username === 'trader')?.totalActions, 1);
       assert.equal(allStats.byUser.find((u) => u.username === 'alice')?.totalActions, 1);
       assert.equal(allStats.byUser.find((u) => u.username === '')?.totalActions, 5);
-      assert.ok(allStats.byUserAction.some((ua) => ua.username === 'fyears' && ua.action === 'visit_visits' && ua.totalActions === 1));
+      assert.ok(allStats.byUserAction.some((ua) => ua.username === 'trader' && ua.action === 'visit_visits' && ua.totalActions === 1));
 
-      const fyearsOnly = await store.getStats({ rangeDays: 7, tzOffsetMin: 480, user: 'fyears' });
-      assert.equal(fyearsOnly.userFilter, 'fyears');
-      assert.equal(fyearsOnly.overview.totalActions, 1);
-      assert.equal(fyearsOnly.overview.usersCount, 1);
+      const traderOnly = await store.getStats({ rangeDays: 7, tzOffsetMin: 480, user: 'trader' });
+      assert.equal(traderOnly.userFilter, 'trader');
+      assert.equal(traderOnly.overview.totalActions, 1);
+      assert.equal(traderOnly.overview.usersCount, 1);
 
       const anonOnly = await store.getStats({ rangeDays: 7, tzOffsetMin: 480, user: ANONYMOUS_USER_FILTER });
       assert.equal(anonOnly.userFilter, ANONYMOUS_USER_FILTER);
@@ -135,14 +135,14 @@ describe('visits store migration & actor attribution', () => {
         ua: 'WorkerUA',
         country: 'US',
         action: 'visit_visits',
-        username: 'fyears',
+        username: 'trader',
         tsMs: now,
       });
 
       const stats = await d1Store.getStats({ rangeDays: 7, tzOffsetMin: 480 });
       assert.equal(stats.overview.totalActions, 5);
       assert.equal(stats.overview.usersCount, 1);
-      assert.equal(stats.byUser.find((u) => u.username === 'fyears')?.totalActions, 1);
+      assert.equal(stats.byUser.find((u) => u.username === 'trader')?.totalActions, 1);
       assert.equal(stats.byUser.find((u) => u.username === '')?.totalActions, 4);
       seedDb.close();
     } finally {

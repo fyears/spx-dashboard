@@ -49,7 +49,7 @@ describe('backend-only credential storage & OAuth PKCE server flow', () => {
       const store = new SqliteMarketStore(join(dir, 'market.db'));
       await store.init();
       await store.upsertAccount({
-        username: 'fyears',
+        username: 'trader',
         passwordHash: await hashPassword('test-pw-999999', 10_000),
         yehangsheKeyEnc: await encryptSecret('test-market-key-0001', masterSecret),
         yehangsheHeatmapKeyEnc: null,
@@ -58,7 +58,7 @@ describe('backend-only credential storage & OAuth PKCE server flow', () => {
         updatedAt: Date.now(),
       });
 
-      const oauth = new FutuOAuthManager(new TestAccountPersistence(store, 'fyears', masterSecret));
+      const oauth = new FutuOAuthManager(new TestAccountPersistence(store, 'trader', masterSecret));
       const rest = new FutuCloudRestClient(() => oauth.getValidAccessToken());
       const engine = new MarketEngine({ store, heatmapStore: null, oauth, rest });
       await engine.init({ skipMarketHydrate: true });
@@ -88,7 +88,7 @@ describe('backend-only credential storage & OAuth PKCE server flow', () => {
       }) as typeof fetch;
 
       const accountCtx: AccountContext = {
-        username: 'fyears',
+        username: 'trader',
         yehangsheApiKey: 'test-market-key-0001',
         yehangsheHeatmapApiKey: null,
         hasFutuOAuth: false,
@@ -140,7 +140,7 @@ describe('backend-only credential storage & OAuth PKCE server flow', () => {
       assert.equal(await store.getKv(`futu_oauth_pending:${state}`), null, 'pending state consumed');
 
       // Encrypted token stored in D1/SQLite account record
-      const storedAcc = await store.getAccount('fyears');
+      const storedAcc = await store.getAccount('trader');
       assert.ok(storedAcc?.futuOAuthEnc);
       const decrypted = await decryptSecret(storedAcc.futuOAuthEnc, masterSecret);
       assert.ok(decrypted);
@@ -165,7 +165,7 @@ describe('backend-only credential storage & OAuth PKCE server flow', () => {
 
   it('ignores client X-Yehangshe-Api-Key header whenever account context is present', () => {
     const accountCtx: AccountContext = {
-      username: 'fyears',
+      username: 'trader',
       yehangsheApiKey: 'account-market-key',
       yehangsheHeatmapApiKey: 'account-hm-key',
       hasFutuOAuth: false,

@@ -82,6 +82,7 @@ export interface CollectorDoEnv {
   ARCHIVE_R2?: R2BucketLike;
   ACCOUNT_SECRET?: string;
   SITE_PASSWORD?: string;
+  COLLECTOR_ACCOUNT?: string;
 }
 
 interface CfWebSocket {
@@ -481,16 +482,46 @@ export class MarketCollectorDO {
     this.heatmapEtags.clear();
   }
 
+  /**
+   * Select which account drives the singleton background collector:
+   * explicit `COLLECTOR_ACCOUNT` env override -> sole account -> highest credential completeness
+   * (`yehangsheKeyEnc` + `futuOAuthEnc`), breaking ties in deterministic `username ASC` order.
+   */
+  private async selectCollectorAccount(usernames: string[]): Promise<StoredAccountRecord | null> {
+    if (usernames.length === 0) return null;
+    const configured = this.env.COLLECTOR_ACCOUNT?.trim();
+    if (configured && usernames.includes(configured)) {
+      const explicit = await this.store.getAccount(configured);
+      if (explicit) return explicit;
+    }
+    if (usernames.length === 1) {
+      return this.store.getAccount(usernames[0]!);
+    }
+    let best: StoredAccountRecord | null = null;
+    let bestRank = -1;
+    for (const u of usernames) {
+      const rec = await this.store.getAccount(u);
+      if (!rec) continue;
+      const rank = (rec.yehangsheKeyEnc ? 2 : 0) + (rec.futuOAuthEnc ? 1 : 0);
+      if (rank > bestRank) {
+        best = rec;
+        bestRank = rank;
+        if (bestRank === 3) break;
+      }
+    }
+    return best;
+  }
+
   private async reloadAccountConfig(force = false): Promise<void> {
     const now = Date.now();
     if (!force && now - this.accountLoadedAtMs < 60_000) return;
     this.accountLoadedAtMs = now;
 
     const usernames = await this.store.listAccountUsernames();
-    const targetUser = usernames.includes('fyears') ? 'fyears' : (usernames[0] ?? null);
-    this.accountUsername = targetUser;
+    const acc = await this.selectCollectorAccount(usernames);
+    this.accountUsername = acc?.username ?? null;
 
-    if (!targetUser) {
+    if (!acc) {
       await this.futuOAuth.reload();
       this.yehangsheApiKey = null;
       this.yehangsheHeatmapKey = null;
@@ -501,9 +532,6 @@ export class MarketCollectorDO {
       this.heatmapWatchlist = [...DEFAULT_HEATMAP_WATCHLIST];
       return;
     }
-
-    const acc: StoredAccountRecord | null = await this.store.getAccount(targetUser);
-    if (!acc) return;
     const secret = this.getMasterSecret();
     const [yhsKey, hmKey] = await Promise.all([
       decryptSecret(acc.yehangsheKeyEnc, secret),

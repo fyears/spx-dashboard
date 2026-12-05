@@ -7,8 +7,14 @@ directory = "./dist"
 binding = "ASSETS"
 run_worker_first = true
 
-# Required in production: set site access password as a Worker secret (never commit to git):
-# npx wrangler secret put SITE_PASSWORD
+# Required in production: set encryption/session secret as a Worker secret (never commit to git):
+# npx wrangler secret put ACCOUNT_SECRET
+# (Fallback if ACCOUNT_SECRET is unset: npx wrangler secret put SITE_PASSWORD)
+#
+# Optional in multi-account deployments: pin which `accounts.username` drives MarketCollectorDO
+# (otherwise DO auto-selects the account with configured API credentials):
+# [vars]
+# COLLECTOR_ACCOUNT = "your-collector-username"
 
 # Bind your Cloudflare D1 database (create via: npx wrangler d1 create spx-dashboard-db)
 [[d1_databases]]

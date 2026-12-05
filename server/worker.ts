@@ -51,6 +51,7 @@ export interface WorkerEnv {
   ASSETS?: { fetch(req: Request): Promise<Response> };
   SITE_PASSWORD?: string;
   ACCOUNT_SECRET?: string;
+  COLLECTOR_ACCOUNT?: string;
 }
 
 interface WorkerExecutionContext {

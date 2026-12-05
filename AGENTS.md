@@ -61,8 +61,8 @@
    - `MarketCollectorDO` 对 D1 写操作保持批量防抖，R2 `ARCHIVE_R2` Gzip NDJSON 分区路径遵循 `bitemporal` 只追加语义；**禁止在高频循环中新增消费 `10 units` 级别的高耗 API（如 `history-1m`），优先评估流式内存状态或 `/live`（`1 unit`）**。
 8. **Worker 运行时环境边界**：
    - [server/worker.ts](./server/worker.ts) 运行在 Cloudflare Workers 沙箱，严禁引入 Node 原生 `fs`/`path` 等 API，也不要假设 Worker 会像 [server/index.ts](./server/index.ts) 那样加载本地 `extensions/*/server.ts`。
-9. **零敏感信息泄漏红线**：
-   - 严禁将本地 `wrangler.toml`、`.env*`、`.futu-dashboard-auth.json` 中的真实 Cloudflare `account_id`、D1 `database_id`、自定义域名或任何真实 Secret 值提交至代码、测试或文档中。
+9. **零敏感信息与个人账号硬编码泄漏红线**：
+   - 严禁将本地 `wrangler.toml`、`.env*`、`.futu-dashboard-auth.json` 中的真实 Cloudflare `account_id`、D1 `database_id`、自定义域名、任何真实 Secret 值、以及真实/个人账号用户名硬编码提交至源码、测试或文档中（DO 采集账号通过可选 `COLLECTOR_ACCOUNT` 配置或按凭证完备度自动选取）。
 
 ---
 

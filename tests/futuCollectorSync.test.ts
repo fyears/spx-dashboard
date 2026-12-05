@@ -774,7 +774,7 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
           `INSERT INTO accounts (username, password_hash, yehangshe_key_enc, yehangshe_heatmap_key_enc, futu_oauth_enc, settings_json, updated_at)
            VALUES (?, ?, NULL, NULL, ?, NULL, ?)`,
         )
-        .bind('fyears', pwHash, encOAuth, Date.now())
+        .bind('trader', pwHash, encOAuth, Date.now())
         .run();
 
       // Reload DO config without restarting isolate -> picks up new Futu OAuth and clears paused-auth
@@ -833,7 +833,7 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
       );
       await d1
         .prepare('UPDATE accounts SET futu_oauth_enc = ? WHERE username = ?')
-        .bind(encExpiredAgain, 'fyears')
+        .bind(encExpiredAgain, 'trader')
         .run();
 
       tokenRefreshCalls = 0;
@@ -844,7 +844,7 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
               new Request('https://collector/internal/futu-token', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ username: 'fyears' }),
+                body: JSON.stringify({ username: 'trader' }),
               }),
             )
             .then((r) => r.json() as Promise<{ ok: boolean; data?: StoredOAuthData }>),
@@ -857,6 +857,105 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
       }
     } finally {
       globalThis.fetch = origFetch;
+      d1.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('selects collector account via COLLECTOR_ACCOUNT env or credential-ranked fallback', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-collector-do-select-'));
+    const d1 = new SqliteD1Adapter(join(dir, 'collector.db'));
+    let bootDo: MarketCollectorDO | null = null;
+    let doAuto: MarketCollectorDO | null = null;
+    let doExplicit: MarketCollectorDO | null = null;
+    try {
+      const masterSecret = 'do-select-secret-1234';
+      const boot = makeFakeDoCtx();
+      bootDo = new MarketCollectorDO(boot.ctx, {
+        DB: d1,
+        ACCOUNT_SECRET: masterSecret,
+      });
+      await boot.waitReady();
+      await bootDo.fetch(
+        new Request('https://collector/internal/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'sleep' }),
+        }),
+      );
+
+      const pwHash = await hashPassword('pw-select-123456', 10_000);
+      const encYhs = await encryptSecret('yhs-collector-key', masterSecret);
+      const encOAuth = await encryptSecret(
+        JSON.stringify({
+          clientId: 'do-client',
+          redirectUri: 'https://example.com/cb',
+          scope: 'quote:read',
+          accessToken: 'valid-access',
+          refreshToken: 'valid-refresh',
+          expiresAtMs: Date.now() + 3_600_000,
+          updatedAtMs: Date.now(),
+        }),
+        masterSecret,
+      );
+
+      await d1
+        .prepare(
+          `INSERT INTO accounts (username, password_hash, yehangshe_key_enc, yehangshe_heatmap_key_enc, futu_oauth_enc, settings_json, updated_at)
+           VALUES (?, ?, ?, NULL, ?, ?, ?)`,
+        )
+        .bind('alpha', pwHash, null, null, JSON.stringify({ spotWatchlist: ['AAPL'] }), Date.now())
+        .run();
+
+      await d1
+        .prepare(
+          `INSERT INTO accounts (username, password_hash, yehangshe_key_enc, yehangshe_heatmap_key_enc, futu_oauth_enc, settings_json, updated_at)
+           VALUES (?, ?, ?, NULL, ?, ?, ?)`,
+        )
+        .bind('zeta', pwHash, encYhs, encOAuth, JSON.stringify({ spotWatchlist: ['NVDA'] }), Date.now())
+        .run();
+
+      // Without COLLECTOR_ACCOUNT: skips key-less 'alpha' and picks credential-complete 'zeta'
+      const auto = makeFakeDoCtx();
+      doAuto = new MarketCollectorDO(auto.ctx, {
+        DB: d1,
+        ACCOUNT_SECRET: masterSecret,
+      });
+      await auto.waitReady();
+      const autoRes = await doAuto.fetch(new Request('https://collector/internal/status'));
+      const stAuto = (await autoRes.json()) as CollectorStatusResponse;
+      assert.equal(stAuto.hasApiKey, true);
+      assert.equal(stAuto.hasFutuOAuth, true);
+      assert.equal(stAuto.spotWatchlist.includes('NVDA'), true);
+      assert.equal(stAuto.spotWatchlist.includes('AAPL'), false);
+
+      // With COLLECTOR_ACCOUNT='alpha': honors explicit override even without credentials
+      const explicit = makeFakeDoCtx();
+      doExplicit = new MarketCollectorDO(explicit.ctx, {
+        DB: d1,
+        ACCOUNT_SECRET: masterSecret,
+        COLLECTOR_ACCOUNT: 'alpha',
+      });
+      await explicit.waitReady();
+      const explicitRes = await doExplicit.fetch(new Request('https://collector/internal/status'));
+      const stExplicit = (await explicitRes.json()) as CollectorStatusResponse;
+      assert.equal(stExplicit.hasApiKey, false);
+      assert.equal(stExplicit.hasFutuOAuth, false);
+      assert.equal(stExplicit.spotWatchlist.includes('AAPL'), true);
+      assert.equal(stExplicit.spotWatchlist.includes('NVDA'), false);
+    } finally {
+      for (const inst of [doAuto, doExplicit]) {
+        if (!inst) continue;
+        await inst
+          .fetch(
+            new Request('https://collector/internal/control', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'sleep' }),
+            }),
+          )
+          .catch(() => undefined);
+      }
       d1.close();
       rmSync(dir, { recursive: true, force: true });
     }

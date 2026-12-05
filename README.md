@@ -174,9 +174,11 @@ node scripts/backfill-range.ts --start 2026-09-01 --symbols US..NDX,US.NQmain,US
    npx wrangler d1 execute spx-heatmap-db --remote --file=server/store/heatmapSchema.sql
    npx wrangler d1 execute spx-visits-db --remote --file=server/store/visitsSchema.sql
    ```
-3. 通过 Wrangler 注入至少 `ACCOUNT_SECRET`（Worker 未配置 `ACCOUNT_SECRET` 与 `SITE_PASSWORD` 将直接 `503` Fail-Closed）：
+3. 通过 Wrangler 注入至少 `ACCOUNT_SECRET`（Worker 未配置 `ACCOUNT_SECRET` 与 `SITE_PASSWORD` 将直接 `503` Fail-Closed）；多账号部署如需显式固定驱动 `MarketCollectorDO` 的采集账号，可额外配置可选变量/Secret `COLLECTOR_ACCOUNT`（未配置时 DO 将自动选取已配置 API 凭证的账号）：
    ```bash
    npx wrangler secret put ACCOUNT_SECRET
+   # 可选（多账号显式指定采集账号）：
+   # npx wrangler secret put COLLECTOR_ACCOUNT
    ```
 4. 构建并发布（含 `MarketCollectorDO` 与 `*/15 * * * *` Cron 触发器）：
    ```bash

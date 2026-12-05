@@ -160,6 +160,7 @@ sequenceDiagram
 | --- | --- | --- | --- | --- |
 | `ACCOUNT_SECRET` | Worker / DO / Node | 账号凭证 AES-256-GCM 加密主密钥 + 会话 HMAC 密钥（优先于 `SITE_PASSWORD`） | Worker 回退 `SITE_PASSWORD`；Node/DO 回退 `SITE_PASSWORD \|\| 'local-dev-secret'` | **最高机密 (Secret)** |
 | `SITE_PASSWORD` | Worker / DO / Node | 当未设 `ACCOUNT_SECRET` 时兜底主密钥；Node 单密码模式站点密码 | Worker 二者皆空则 `503` 拒绝全部请求 | **最高机密 (Secret)** |
+| `COLLECTOR_ACCOUNT` | Worker / DO | 多账号部署下显式指定驱动全局单例 `MarketCollectorDO` 的 `accounts.username` | 未配置时按凭证完备度排序（YHS+Futu > YHS > Futu > `username ASC`）自动选取 | 普通配置 / Secret |
 | `AUTH_BOOTSTRAP_USER` / `AUTH_BOOTSTRAP_PASSWORD` | Node VPS | 启动时自动向 `accounts` 表幂等创建管理员账号 | 空（不自动建号） | **最高机密 (Env)** |
 | `HOST` / `PORT` | Node VPS | HTTP 服务监听地址与端口 | `127.0.0.1` / `3001` | 普通配置 |
 | `CF_ACCOUNT_ID` / `CF_API_TOKEN` / `CF_D1_DATABASE_ID` | Node VPS / CLI | 令 Node 服务或 `backfill-range.ts` 切换为远程 Cloudflare D1 HTTP API | 未全设则使用本地 `data/market.db` | **机密 (Env)** |

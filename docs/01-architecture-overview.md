@@ -203,7 +203,7 @@ flowchart TB
 3. **Key Levels 扩展机制的前后端运行时不对称**：
    * 前端 [`src/keyLevels.ts`](../src/keyLevels.ts) 使用 `import.meta.glob('../extensions/*/client.ts', { eager: true })`，在 `npm run build` 时静态打包进 `dist/`，Worker 与 Node 均可使用前端展示与解析扩展。
    * 服务端 [`server/index.ts`](../server/index.ts) 动态扫描 `extensions/*/server.ts`，而 [`server/worker.ts`](../server/worker.ts) **不会**自动加载 `extensions/*/server.ts`（因为 Worker 打包入口未扫描忽略目录）。
-4. **DO 单例对多账号的选择逻辑**：[`server/collectorDo.ts`](../server/collectorDo.ts) 是全局单例（`global-collector-v1`），其 `reloadAccountConfig()` 硬编码优先加载用户名 `'fyears'`，若不存在则取 `listAccountUsernames()[0]`。虽 `accounts` 表支持多用户登录隔离，但后台 24×5 DO 采集器只服务单一主账号凭证。
+4. **DO 单例对多账号的选择逻辑**：[`server/collectorDo.ts`](../server/collectorDo.ts) 是全局单例（`global-collector-v1`），其 `reloadAccountConfig()` 通过 `selectCollectorAccount()` 决定采纳哪个账号：若配置了可选环境变量 `COLLECTOR_ACCOUNT` 且存在于 `accounts` 表则优先选用；否则自动按凭证完备度加权（`yehangshe_key_enc` + `futu_oauth_enc` > 仅 `yehangshe_key_enc` > 仅 `futu_oauth_enc` > 按 `username ASC` 兜底）。虽 `accounts` 表支持多用户登录隔离，但后台 24×5 DO 采集器仍作为全局单实例服务单一主账号凭证。
 5. **美股节假日列表存在双份维护**：后端/共享模块使用 [`shared/usHolidays.ts`](../shared/usHolidays.ts)（涵盖 2026–2027），前端 [`src/heatmapPoller.ts`](../src/heatmapPoller.ts) 内部独立硬编码了一份 `US_HOLIDAYS` 常量；更新假期日历时必须两处同步。
 6. **无账号开发模式保留 Header 透传兜底**：[`server/apiCore.ts`](../server/apiCore.ts) 中的 `getYehangsheApiKey()` 在 `hooks.account` 存在时严格忽略 `X-Yehangshe-Api-Key`；但在未配置账号的纯本地开发模式下仍允许通过该 Header（以及 Skewbot 的 `x-futu-oauth` Header）透传调试。
 7. **Node 本地模式不含 DO 与 R2**：在 `server/index.ts` 下运行时，`/api/ws/live`、`/api/futu/ws` 与 `/api/archive/*` 均不可用，Skewbot `/api/skewbot/spx/live` 固定返回 `frame: null`，前端自动走 Futu 轮询 / SSE 模式。
