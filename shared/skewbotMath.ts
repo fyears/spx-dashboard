@@ -248,6 +248,73 @@ const etDateOnlyFmt = new Intl.DateTimeFormat('en-CA', {
   day: '2-digit',
 });
 
+const etClockPartsFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+const RTH_OPEN_SEC = 9 * 3600 + 30 * 60; // 34200
+const RTH_CLOSE_SEC = 16 * 3600; // 57600
+
+export const SKEWBOT_CLOSE_TRIM_OPTIONS = [0, 5, 30] as const;
+export type SkewbotCloseTrimMinutes = (typeof SKEWBOT_CLOSE_TRIM_OPTIONS)[number];
+
+/** Returns ET weekday status and seconds since midnight ET (`0..86399`). */
+export function getEtClockSec(ms: number): { isWeekday: boolean; secOfDay: number } {
+  let wd = '';
+  let h = 0;
+  let m = 0;
+  let s = 0;
+  for (const p of etClockPartsFmt.formatToParts(ms)) {
+    if (p.type === 'weekday') wd = p.value;
+    else if (p.type === 'hour') {
+      const hr = Number(p.value);
+      h = hr === 24 ? 0 : hr;
+    } else if (p.type === 'minute') m = Number(p.value);
+    else if (p.type === 'second') s = Number(p.value);
+  }
+  return {
+    isWeekday: wd !== 'Sat' && wd !== 'Sun',
+    secOfDay: h * 3600 + m * 60 + s,
+  };
+}
+
+/** Returns true when `ms` falls within regular US equity/option hours (`09:30:00–16:00:00 ET`, Mon–Fri). */
+export function isRthEtTimestamp(ms: number): boolean {
+  const { isWeekday, secOfDay } = getEtClockSec(ms);
+  return isWeekday && secOfDay >= RTH_OPEN_SEC && secOfDay <= RTH_CLOSE_SEC;
+}
+
+/** Returns true when `ms` is inside the pre-close trim window (`[16:00 - closeTrimMinutes, 16:00] ET`, Mon–Fri). */
+export function isInCloseTrimWindow(ms: number, closeTrimMinutes: number): boolean {
+  if (!(closeTrimMinutes > 0)) return false;
+  const { isWeekday, secOfDay } = getEtClockSec(ms);
+  const cutoffSec = RTH_CLOSE_SEC - closeTrimMinutes * 60;
+  return isWeekday && secOfDay >= cutoffSec && secOfDay <= RTH_CLOSE_SEC;
+}
+
+/** Filters a Skewbot series for RTH plotting, optional pre-close trim, and trailing display timespan without mutating the input. */
+export function filterSkewbotDisplaySeries(
+  series: readonly SkewbotSeriesPoint[],
+  opts?: { closeTrimMinutes?: number; timespanMs?: number },
+): SkewbotSeriesPoint[] {
+  const trimMin = Math.max(0, Number(opts?.closeTrimMinutes ?? 0));
+  const cutoffSec = RTH_CLOSE_SEC - trimMin * 60;
+  const filtered = series.filter((p) => {
+    const { isWeekday, secOfDay } = getEtClockSec(p.timeMs);
+    if (!isWeekday || secOfDay < RTH_OPEN_SEC) return false;
+    return trimMin > 0 ? secOfDay < cutoffSec : secOfDay <= RTH_CLOSE_SEC;
+  });
+  const spanMs = Number(opts?.timespanMs ?? 0);
+  if (!(spanMs > 0) || filtered.length === 0) return filtered;
+  const cutoffMs = filtered[filtered.length - 1]!.timeMs - spanMs;
+  return filtered.filter((p) => p.timeMs >= cutoffMs);
+}
+
 export function dteToYears(dteDays: number): number {
   return Math.max(dteDays > 0 ? dteDays : 0.25, 0.05) / 365;
 }

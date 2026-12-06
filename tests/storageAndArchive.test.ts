@@ -21,6 +21,7 @@ import {
   type R2ListResultLike,
   type R2ObjectBodyLike,
 } from '../server/r2Archive.ts';
+import { createD1BindingStore, type D1DatabaseLike, type D1PreparedStatementLike } from '../server/store/d1Store.ts';
 import { SqliteMarketStore } from '../server/store/sqliteStore.ts';
 
 function createMemoryR2Bucket(): {
@@ -344,5 +345,38 @@ describe('storage stats unregistered symbols & ticker-partitioned R2 archive', (
     const lines = plainBuf.toString('utf8').trim().split('\n');
     assert.equal(lines.length, 2);
     assert.equal(JSON.parse(lines[1]!).close, 6051.5);
+  });
+
+  it('runs D1 store DDL init once per store instance without duplicate queries', async () => {
+    let prepareCalls = 0;
+    const mkStmt = (): D1PreparedStatementLike => ({
+      bind() {
+        return this;
+      },
+      async all() {
+        return { results: [] };
+      },
+      async first() {
+        return null;
+      },
+      async run() {
+        return {};
+      },
+    });
+    const mockDb: D1DatabaseLike = {
+      prepare() {
+        prepareCalls += 1;
+        return mkStmt();
+      },
+      async batch() {
+        return [];
+      },
+    };
+    const store = createD1BindingStore(mockDb, 'test-d1');
+    await store.init();
+    const firstPassCalls = prepareCalls;
+    assert.ok(firstPassCalls > 0);
+    await store.init();
+    assert.equal(prepareCalls, firstPassCalls);
   });
 });

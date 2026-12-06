@@ -3,9 +3,13 @@ import { CollectorWsClient } from './collectorWs.ts';
 import {
   computeSkewbotFrame,
   createEmptySessionState,
+  filterSkewbotDisplaySeries,
   findRichStrikes,
+  isInCloseTrimWindow,
+  isRthEtTimestamp,
   reconstructReplayFrame,
   stabilizeCausalLiquidity,
+  type SkewbotCloseTrimMinutes,
   type SkewbotComputedFrame,
   type SkewbotSeriesPoint,
   type SkewbotSessionState,
@@ -65,30 +69,12 @@ const etHmsFmt = new Intl.DateTimeFormat('en-GB', {
   hour12: false,
 });
 
-const etPartsFmt = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'America/New_York',
-  weekday: 'short',
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hour12: false,
-});
-
 function getEtToday(): string {
   return etDateFmt.format(Date.now());
 }
 
 function isRthEt(ms = Date.now()): boolean {
-  let wd = '', h = 0, m = 0, s = 0;
-  for (const p of etPartsFmt.formatToParts(ms)) {
-    if (p.type === 'weekday') wd = p.value;
-    else if (p.type === 'hour') h = Number(p.value) === 24 ? 0 : Number(p.value);
-    else if (p.type === 'minute') m = Number(p.value);
-    else if (p.type === 'second') s = Number(p.value);
-  }
-  if (wd === 'Sat' || wd === 'Sun') return false;
-  const sec = h * 3600 + m * 60 + s;
-  return sec >= 34200 && sec <= 57600;
+  return isRthEtTimestamp(ms);
 }
 
 const ctrl: ChartCtrlFlags = {
@@ -178,6 +164,10 @@ const pollSelect = $<HTMLSelectElement>('poll-interval-select');
 const timespanSelect = $<HTMLSelectElement>('timespan-select');
 const refreshBtn = $<HTMLButtonElement>('sb-refresh-btn');
 const clearBtn = $<HTMLButtonElement>('sb-clear-btn');
+const closeTrimBadge = $<HTMLSpanElement>('sb-close-trim-badge');
+const loadingOverlay = $<HTMLDivElement>('sb-loading-overlay');
+const loadingTitleEl = $<HTMLDivElement>('sb-loading-title');
+const loadingSubEl = $<HTMLDivElement>('sb-loading-sub');
 const scrubRange = $<HTMLInputElement>('scrub-range');
 const scrubTimeEl = $<HTMLSpanElement>('scrub-time');
 const scrubCountEl = $<HTMLSpanElement>('scrub-count');
@@ -222,6 +212,105 @@ let doRuntimeActive = false;
 let collectorWsClient: CollectorWsClient | null = null;
 let historyReqSeq = 0;
 let liveBackTermNodes: TermExpiryNode[] = [];
+
+const CLOSE_TRIM_STORAGE_KEY = 'spx-skewbot.closeTrimMin.v1';
+const HISTORY_CACHE_LIMIT = 6;
+interface CachedHistoryEntry {
+  frontExpiry: string;
+  points: SkewbotSeriesPoint[];
+  savedSecs: number[];
+  pointCount: number;
+}
+
+function loadSavedCloseTrim(): SkewbotCloseTrimMinutes {
+  try {
+    const raw = Number(localStorage.getItem(CLOSE_TRIM_STORAGE_KEY));
+    if (raw === 5 || raw === 30) return raw;
+  } catch { /* ignore */ }
+  return 0;
+}
+
+function saveCloseTrim(min: SkewbotCloseTrimMinutes): void {
+  try {
+    localStorage.setItem(CLOSE_TRIM_STORAGE_KEY, String(min));
+  } catch { /* ignore */ }
+}
+
+let closeTrimMin: SkewbotCloseTrimMinutes = loadSavedCloseTrim();
+let historyLoading = false;
+let historyLoadingLabel = '';
+let historyLoadError: string | null = null;
+let historyAbortCtrl: AbortController | null = null;
+const historyCache = new Map<string, CachedHistoryEntry>();
+
+function syncCloseTrimUi(): void {
+  document.querySelectorAll<HTMLButtonElement>('.sb-seg[data-close-trim]').forEach((btn) => {
+    const val = Number(btn.dataset.closeTrim ?? 0);
+    btn.classList.toggle('active', val === closeTrimMin);
+  });
+  if (closeTrimMin > 0) {
+    const cutoffLabel = closeTrimMin === 5 ? '15:55' : closeTrimMin === 30 ? '15:30' : '16:00';
+    closeTrimBadge.textContent = `已忽略收盘前 ${closeTrimMin}m (<${cutoffLabel} ET)`;
+    closeTrimBadge.classList.remove('hidden');
+  } else {
+    closeTrimBadge.textContent = '';
+    closeTrimBadge.classList.add('hidden');
+  }
+}
+
+function setHistoryLoading(
+  active: boolean,
+  targetLabel = '',
+  subText = '正在从数据库拉取当日 5s 隐波曲面与指标序列',
+): void {
+  historyLoading = active;
+  historyLoadingLabel = active ? targetLabel : '';
+  loadingOverlay.classList.toggle('hidden', !active);
+  loadingOverlay.setAttribute('aria-busy', active ? 'true' : 'false');
+  activeDateBadge.classList.toggle('loading', active);
+  refreshBtn.disabled = active;
+  refreshBtn.textContent = active ? '加载中...' : '↻ 刷新';
+  if (active) {
+    loadingTitleEl.textContent = targetLabel ? `正在加载 ${targetLabel} 数据...` : '正在加载数据...';
+    loadingSubEl.textContent = subText;
+  }
+}
+
+function getValidatedCachedHistory(targetDate: string): CachedHistoryEntry | null {
+  if (targetDate >= getEtToday()) return null;
+  const cached = historyCache.get(targetDate);
+  if (!cached) return null;
+  const meta = historyDates.find((d) => d.sessionDate === targetDate);
+  if (meta && meta.pointCount !== cached.pointCount) {
+    historyCache.delete(targetDate);
+    return null;
+  }
+  historyCache.delete(targetDate);
+  historyCache.set(targetDate, cached);
+  return cached;
+}
+
+function cacheHistoryEntry(targetDate: string, entry: CachedHistoryEntry): void {
+  if (targetDate >= getEtToday() || entry.points.length === 0) return;
+  historyCache.delete(targetDate);
+  historyCache.set(targetDate, entry);
+  while (historyCache.size > HISTORY_CACHE_LIMIT) {
+    const oldestKey = historyCache.keys().next().value;
+    if (!oldestKey) break;
+    historyCache.delete(oldestKey);
+  }
+}
+
+function applyCachedHistory(targetDate: string, cached: CachedHistoryEntry, followLive: boolean): void {
+  savedTimeSecs.clear();
+  for (const sec of cached.savedSecs) savedTimeSecs.add(sec);
+  session = createEmptySessionState(targetDate, cached.frontExpiry || targetDate);
+  session.series = cached.points;
+  scrubberFollowLive = followLive;
+  scrubberCursor = Math.max(0, cached.points.length - 1);
+  historyLoadError = null;
+  dbBadge.textContent = `DB ${savedTimeSecs.size} pts`;
+}
 
 function upsertPointSorted(series: SkewbotSeriesPoint[], pt: SkewbotSeriesPoint): SkewbotSeriesPoint[] {
   const sec = Math.floor(pt.timeMs / 1000);
@@ -334,14 +423,36 @@ function renderDateSelect(): void {
   dateNextBtn.disabled = !hasNewer;
 }
 
-async function fetchBackendHistory(targetDate: string): Promise<void> {
+async function fetchBackendHistory(
+  targetDate: string,
+  opts: { showLoading?: boolean; forceRefresh?: boolean; keepLoadingOnFinish?: boolean } = {},
+): Promise<void> {
   const reqId = ++historyReqSeq;
+  historyAbortCtrl?.abort();
+  const abortCtrl = new AbortController();
+  historyAbortCtrl = abortCtrl;
+  historyLoadError = null;
+  if (opts.showLoading) {
+    setHistoryLoading(true, targetDate, '正在从数据库拉取当日 5s 隐波曲面与指标序列');
+  }
   try {
     const qs = new URLSearchParams({ date: targetDate });
-    const res = await fetch(`/api/skewbot/spx/history?${qs.toString()}`);
-    if (!res.ok || reqId !== historyReqSeq) return;
+    const res = await fetch(`/api/skewbot/spx/history?${qs.toString()}`, {
+      signal: abortCtrl.signal,
+    });
+    if (reqId !== historyReqSeq) return;
+    if (!res.ok) {
+      historyLoadError = `HTTP ${res.status}`;
+      dbBadge.textContent = 'DB 加载失败';
+      return;
+    }
     const data = (await res.json()) as SkewbotHistoryResponse;
-    if (!data.ok || reqId !== historyReqSeq) return;
+    if (reqId !== historyReqSeq) return;
+    if (!data.ok) {
+      historyLoadError = data.error || '服务端返回失败';
+      dbBadge.textContent = 'DB 加载失败';
+      return;
+    }
     historyDates = data.dates ?? [];
     const loaded: SkewbotSeriesPoint[] = [];
     const targetSaved = new Set<number>();
@@ -354,6 +465,13 @@ async function fetchBackendHistory(targetDate: string): Promise<void> {
         }
       } catch { /* ignore */ }
     }
+    const meta = historyDates.find((d) => d.sessionDate === targetDate);
+    cacheHistoryEntry(targetDate, {
+      frontExpiry: data.frontExpiry,
+      points: loaded,
+      savedSecs: Array.from(targetSaved),
+      pointCount: meta?.pointCount ?? data.points.length,
+    });
     if (reviewDate === targetDate) {
       savedTimeSecs.clear();
       for (const sec of targetSaved) savedTimeSecs.add(sec);
@@ -376,8 +494,23 @@ async function fetchBackendHistory(targetDate: string): Promise<void> {
     }
     renderDateSelect();
     dbBadge.textContent = `DB ${savedTimeSecs.size} pts`;
-    renderAll();
-  } catch { /* non-fatal */ }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return;
+    if (reqId === historyReqSeq) {
+      historyLoadError = err instanceof Error ? err.message : '网络请求失败';
+      dbBadge.textContent = 'DB 加载失败';
+    }
+  } finally {
+    if (historyAbortCtrl === abortCtrl) {
+      historyAbortCtrl = null;
+    }
+    if (reqId === historyReqSeq) {
+      if (!opts.keepLoadingOnFinish) {
+        setHistoryLoading(false);
+      }
+      renderAll();
+    }
+  }
 }
 
 async function flushPointsToBackend(force = false): Promise<void> {
@@ -411,11 +544,52 @@ async function flushPointsToBackend(force = false): Promise<void> {
 }
 
 function getFilteredSeries(): SkewbotSeriesPoint[] {
-  const rth = session.series.filter((p) => isRthEt(p.timeMs));
-  const spanMs = Number(timespanSelect.value || 0);
-  if (!(spanMs > 0) || rth.length === 0) return rth;
-  const cutoff = rth[rth.length - 1]!.timeMs - spanMs;
-  return rth.filter((p) => p.timeMs >= cutoff);
+  return filterSkewbotDisplaySeries(session.series, {
+    closeTrimMinutes: closeTrimMin,
+    timespanMs: Number(timespanSelect.value || 0),
+  });
+}
+
+function resetDiagnosticsUi(modeNote: string): void {
+  const clearText = (id: string, text = '--') => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.textContent = text;
+      el.style.removeProperty('color');
+    }
+  };
+  clearText('kpi-spot');
+  clearText('kpi-chg');
+  clearText('kpi-fwd');
+  clearText('kpi-straddle');
+  clearText('kpi-tilt');
+  clearText('kpi-flex');
+  clearText('kpi-taker');
+  clearText('kpi-shear');
+  clearText('kpi-gex');
+  clearText('kpi-regime-pill', 'REGIME: --');
+  clearText('kpi-term-pill', 'Term: --');
+  clearText('kpi-liq-pill', 'Liq(压力): --');
+  clearText('sb-mode-note', modeNote);
+  clearText('sub-tilt');
+  clearText('sub-flex');
+  clearText('badge-shear', 'Shear --');
+  clearText('sub-shear');
+  clearText('sub-fdv');
+  clearText('sub-liq');
+  clearText('side-time');
+  clearText('side-regime-box');
+  clearText('side-call-tilt');
+  clearText('side-put-tilt');
+  clearText('side-call-rich');
+  clearText('side-put-rich');
+  clearText('side-flex');
+  clearText('side-shear');
+  clearText('side-liq');
+  clearText('side-gex');
+  clearText('side-term-state');
+  const termTable = document.getElementById('side-term-table');
+  if (termTable) termTable.textContent = '等待期限数据...';
 }
 
 function updateDiagnostics(
@@ -434,11 +608,21 @@ function updateDiagnostics(
     ? `${etDateFmt.format(new Date(p.timeMs))} ${etHmFmt.format(new Date(p.timeMs))} ET`
     : `${activeDate} --:-- ET`;
   if (!p) {
-    $<HTMLElement>('sb-mode-note').textContent = reviewDate
-      ? `历史回放 (${reviewDate}) · 暂无记录`
-      : offHoursDisplayDate
-        ? `非 RTH 时段 · 显示最近交易日 ${offHoursDisplayDate}`
-        : `实时模式 (${activeDate}) · 等待数据...`;
+    let note: string;
+    if (historyLoading) {
+      note = `正在加载 ${historyLoadingLabel || activeDate} 历史数据...`;
+    } else if (session.series.length > 0 && closeTrimMin > 0) {
+      note = `当前全部 ${session.series.length} 条记录均位于收盘前 ${closeTrimMin}m 忽略区间，切换为“全天”可查看`;
+    } else if (historyLoadError) {
+      note = `加载 ${activeDate} 失败：${historyLoadError}（可点击“↻ 刷新”重试）`;
+    } else {
+      note = reviewDate
+        ? `历史回放 (${reviewDate}) · 暂无记录`
+        : offHoursDisplayDate
+          ? `非 RTH 时段 · 显示最近交易日 ${offHoursDisplayDate}`
+          : `实时模式 (${activeDate}) · 等待数据...`;
+    }
+    resetDiagnosticsUi(note);
     return;
   }
 
@@ -460,11 +644,14 @@ function updateDiagnostics(
   $<HTMLElement>('kpi-regime-pill').textContent = `REGIME: ${regime.toUpperCase()}`;
   $<HTMLElement>('kpi-term-pill').textContent = `Term: ${frameView?.termState ?? '--'}`;
   $<HTMLElement>('kpi-liq-pill').textContent = `Liq(压力): C ${f2(liq.otmCalls)} · P ${f2(liq.otmPuts)}`;
-  $<HTMLElement>('sb-mode-note').textContent = reviewDate
-    ? `历史回放 (${reviewDate}) · 当前帧 ${tStr} ET`
-    : offHoursDisplayDate
-      ? `非 RTH 时段 · 显示最近交易日 ${offHoursDisplayDate} (09:30–16:00 ET)`
-      : `实时录制中 · 最近刷新 ${tStr} ET · 自动落库 SQLite/D1`;
+  const trimNote = closeTrimMin > 0 ? ` · 已忽略收盘前 ${closeTrimMin}m` : '';
+  $<HTMLElement>('sb-mode-note').textContent = (
+    reviewDate
+      ? `历史回放 (${reviewDate}) · 当前帧 ${tStr} ET`
+      : offHoursDisplayDate
+        ? `非 RTH 时段 · 显示最近交易日 ${offHoursDisplayDate} (09:30–16:00 ET)`
+        : `实时录制中 · 最近刷新 ${tStr} ET · 自动落库 SQLite/D1`
+  ) + trimNote;
 
   $<HTMLElement>('sub-tilt').textContent = `${tStr} ET · QC ${f3(p.tilt.callDealer)} / QP ${f3(p.tilt.putDealer)}`;
   $<HTMLElement>('sub-flex').textContent = `${tStr} ET · quote ${f3(p.flex.fullDealer)} · txn C ${f3(p.flex.callPaper)} / P ${f3(p.flex.putPaper)}`;
@@ -505,7 +692,17 @@ function updateDiagnostics(
       const chgEl = $<HTMLElement>('kpi-chg');
       chgEl.textContent = `${diff >= 0 ? '+' : ''}${diff.toFixed(2)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
       chgEl.style.color = diff >= 0 ? '#22c55e' : '#ef4444';
+    } else {
+      const chgEl = $<HTMLElement>('kpi-chg');
+      chgEl.textContent = '--';
+      chgEl.style.removeProperty('color');
     }
+  } else {
+    const chgEl = $<HTMLElement>('kpi-chg');
+    chgEl.textContent = '--';
+    chgEl.style.removeProperty('color');
+    $<HTMLElement>('side-term-state').textContent = '--';
+    $<HTMLElement>('side-term-table').textContent = '等待期限数据...';
   }
 }
 
@@ -515,11 +712,22 @@ function renderAll(): void {
     scrubberCursor = Math.max(0, pts.length - 1);
   }
   const viewingHistorical = reviewDate !== null || offHoursDisplayDate !== null;
-  const isReplay = pts.length > 0 && (!scrubberFollowLive || viewingHistorical || scrubberCursor < pts.length - 1);
+  const liveTrimmed =
+    !viewingHistorical &&
+    closeTrimMin > 0 &&
+    latestFrame !== null &&
+    isInCloseTrimWindow(latestFrame.timestampMs, closeTrimMin);
+  const isReplay = pts.length > 0 && (!scrubberFollowLive || viewingHistorical || liveTrimmed || scrubberCursor < pts.length - 1);
   const liveFrontEmpty = !latestFrame || (latestFrame.curvesByExpiry[latestFrame.frontExpiry] ?? []).every((c) => c.dealerIv === null && c.paperIv === null);
-  const useReplayFrame = pts.length > 0 && (viewingHistorical || !scrubberFollowLive || scrubberCursor < pts.length - 1 || (!isRthEt(Date.now()) && liveFrontEmpty));
+  const useReplayFrame =
+    pts.length > 0 &&
+    (viewingHistorical ||
+      liveTrimmed ||
+      !scrubberFollowLive ||
+      scrubberCursor < pts.length - 1 ||
+      (!isRthEt(Date.now()) && liveFrontEmpty));
   const replay = useReplayFrame ? reconstructReplayFrame(pts, scrubberCursor, viewingHistorical ? null : latestFrame, session.frontExpiry) : null;
-  const activeFrame = replay ? replay.frame : latestFrame;
+  const activeFrame = replay ? replay.frame : viewingHistorical || liveTrimmed ? null : latestFrame;
   const errStats = isReplay || viewingHistorical ? {} : session.errorStats;
   const regime = activeFrame?.surfaceRegime ?? 'NEUTRAL';
   const opts = (view: string) => ({
@@ -1268,6 +1476,10 @@ function syncDateUrlParam(targetDate: string | null): void {
 
 function switchToDate(targetDate: string | null): void {
   stopPlay();
+  historyReqSeq += 1;
+  historyAbortCtrl?.abort();
+  historyAbortCtrl = null;
+  historyLoadError = null;
   sharedTimeRange = null;
   for (const k of Object.keys(zooms)) delete zooms[k];
   savedTimeSecs.clear();
@@ -1278,16 +1490,39 @@ function switchToDate(targetDate: string | null): void {
     reviewDate = null;
     offHoursDisplayDate = null;
     scrubberFollowLive = true;
+    session = loadLocalSession(getEtToday(), '');
+    scrubberCursor = Math.max(0, session.series.length - 1);
+    dbBadge.textContent = `DB ${session.series.length} pts`;
+    if (session.series.length === 0) {
+      setHistoryLoading(true, '最新交易日', '正在同步实时数据与最近交易日记录...');
+    } else {
+      setHistoryLoading(false);
+    }
     renderDateSelect();
+    renderAll();
     restartTimer();
     void initLiveSession();
   } else {
     reviewDate = targetDate;
     offHoursDisplayDate = null;
     scrubberFollowLive = false;
+    const cached = getValidatedCachedHistory(targetDate);
+    if (cached) {
+      applyCachedHistory(targetDate, cached, false);
+      setHistoryLoading(false);
+      renderDateSelect();
+      renderAll();
+      restartTimer();
+      return;
+    }
+    session = createEmptySessionState(targetDate, '');
+    scrubberCursor = 0;
+    dbBadge.textContent = 'DB 加载中...';
+    setHistoryLoading(true, targetDate, '正在从数据库拉取当日 5s 隐波曲面与指标序列');
     renderDateSelect();
+    renderAll();
     restartTimer();
-    void fetchBackendHistory(targetDate);
+    void fetchBackendHistory(targetDate, { showLoading: true });
   }
 }
 
@@ -1329,6 +1564,41 @@ dateNextBtn.addEventListener('click', () => {
   }
 });
 
+document.querySelectorAll<HTMLButtonElement>('.sb-seg[data-close-trim]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const raw = Number(btn.dataset.closeTrim ?? 0);
+    const nextTrim: SkewbotCloseTrimMinutes = raw === 5 ? 5 : raw === 30 ? 30 : 0;
+    if (nextTrim === closeTrimMin) return;
+    const prevPts = getFilteredSeries();
+    const wasAtEnd = scrubberFollowLive || prevPts.length === 0 || scrubberCursor >= prevPts.length - 1;
+    const prevTimeMs = prevPts[Math.min(Math.max(0, scrubberCursor), Math.max(0, prevPts.length - 1))]?.timeMs ?? null;
+    closeTrimMin = nextTrim;
+    saveCloseTrim(nextTrim);
+    syncCloseTrimUi();
+    sharedTimeRange = null;
+    for (const v of TIME_VIEWS) delete zooms[v];
+    clearAllHover();
+    const nextPts = getFilteredSeries();
+    if (nextPts.length === 0) {
+      scrubberCursor = 0;
+    } else if (wasAtEnd || (prevTimeMs !== null && prevTimeMs > nextPts[nextPts.length - 1]!.timeMs)) {
+      scrubberCursor = nextPts.length - 1;
+    } else if (prevTimeMs !== null) {
+      let bestIdx = 0;
+      let bestDiff = Infinity;
+      for (let i = 0; i < nextPts.length; i++) {
+        const d = Math.abs(nextPts[i]!.timeMs - prevTimeMs);
+        if (d < bestDiff) {
+          bestDiff = d;
+          bestIdx = i;
+        }
+      }
+      scrubberCursor = bestIdx;
+    }
+    renderAll();
+  });
+});
+
 $<HTMLButtonElement>('term-clear-pins-btn').addEventListener('click', () => { termPins = []; renderAll(); });
 $<HTMLButtonElement>('sb-reset-view-btn').addEventListener('click', () => resetViewZoom());
 $<HTMLButtonElement>('sb-mobile-menu-btn').addEventListener('click', () => {
@@ -1338,12 +1608,19 @@ frontSelect.addEventListener('change', () => { cachedTermChains = {}; void pollS
 pollSelect.addEventListener('change', restartTimer);
 timespanSelect.addEventListener('change', () => { sharedTimeRange = null; renderAll(); });
 refreshBtn.addEventListener('click', () => {
-  if (reviewDate !== null) void fetchBackendHistory(reviewDate);
-  else if (offHoursDisplayDate !== null) void fetchBackendHistory(offHoursDisplayDate);
-  else void pollSnapshot(true);
+  if (reviewDate !== null) {
+    historyCache.delete(reviewDate);
+    void fetchBackendHistory(reviewDate, { showLoading: true, forceRefresh: true });
+  } else if (offHoursDisplayDate !== null) {
+    historyCache.delete(offHoursDisplayDate);
+    void fetchBackendHistory(offHoursDisplayDate, { showLoading: true, forceRefresh: true });
+  } else {
+    void pollSnapshot(true);
+  }
 });
 clearBtn.addEventListener('click', () => {
   const active = getActiveDisplayDate();
+  historyCache.delete(active);
   session = createEmptySessionState(active, frontSelect.value || '');
   localStorage.removeItem(STORAGE_PREFIX + active);
   savedTimeSecs.clear();
@@ -1391,6 +1668,7 @@ async function fetchDoLiveSkewbot(): Promise<boolean> {
       latestFrame = frame;
       connDot.className = 'sb-dot live';
       authBanner.classList.add('hidden');
+      if (historyLoading) setHistoryLoading(false);
       renderDateSelect();
       renderAll();
     }
@@ -1453,6 +1731,7 @@ function ensureCollectorWsStarted(): void {
       latestFrame = msg.frame;
       connDot.className = 'sb-dot live';
       authBanner.classList.add('hidden');
+      if (historyLoading) setHistoryLoading(false);
       saveLocalSession(session);
       renderDateSelect();
       renderAll();
@@ -1465,12 +1744,15 @@ async function initLiveSession(): Promise<void> {
   offHoursDisplayDate = null;
   const today = getEtToday();
   session = loadLocalSession(today, '');
+  if (session.series.length === 0) {
+    setHistoryLoading(true, '最新交易日', '正在同步实时数据与最近交易日记录...');
+  }
   renderDateSelect();
   renderAll();
   ensureCollectorWsStarted();
   await Promise.all([
     fetchExpirations().catch(() => undefined),
-    fetchBackendHistory(today),
+    fetchBackendHistory(today, { showLoading: false, keepLoadingOnFinish: true }),
     fetchDoLiveSkewbot(),
   ]);
   if (reviewDate !== null) return;
@@ -1479,9 +1761,23 @@ async function initLiveSession(): Promise<void> {
     if (latest) {
       offHoursDisplayDate = latest;
       renderDateSelect();
-      await fetchBackendHistory(latest);
+      const cached = getValidatedCachedHistory(latest);
+      if (cached) {
+        applyCachedHistory(latest, cached, true);
+        setHistoryLoading(false);
+        renderDateSelect();
+        renderAll();
+      } else {
+        await fetchBackendHistory(latest, { showLoading: true });
+      }
       if (reviewDate !== null) return;
+    } else {
+      setHistoryLoading(false);
+      renderAll();
     }
+  } else {
+    setHistoryLoading(false);
+    renderAll();
   }
   if (reviewDate === null && offHoursDisplayDate === null && (!doRuntimeActive || !isRthEt(Date.now()))) {
     void pollSnapshot(true);
@@ -1491,6 +1787,7 @@ async function initLiveSession(): Promise<void> {
 }
 
 const initUrlDate = new URLSearchParams(window.location.search).get('date')?.trim() ?? '';
+syncCloseTrimUi();
 renderDateSelect();
 renderAll();
 restartTimer();

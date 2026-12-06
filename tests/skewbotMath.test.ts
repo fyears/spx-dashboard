@@ -12,7 +12,10 @@ import {
   detectCausalRichnessArrows,
   expiryToYears,
   FDV_DISPLAY_KEYS,
+  filterSkewbotDisplaySeries,
   findRichStrikes,
+  isInCloseTrimWindow,
+  isRthEtTimestamp,
   recomputeSkewbotPointFromCurveSnapshot,
   reconstructReplayFrame,
   stabilizeCausalLiquidity,
@@ -735,5 +738,95 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
     const mutated = seq.map((p, idx) => (idx > 3 ? mkPt(idx * 60, 0, 0, 99) : p));
     const stabilizedMut = stabilizeCausalSeriesValues(mutated, (p) => p.flex.fullDealer, 240_000, 4);
     assert.equal(stabilized[3], stabilizedMut[3]);
+  });
+
+  it('filters RTH points and trims 5m/30m pre-close windows accurately across EST and EDT without mutating source', () => {
+    const expiry = '2026-12-04';
+    const baseMs = Date.UTC(2026, 11, 4, 15, 0, 0);
+    const snap: SkewbotSpxSnapshotResponse = {
+      ok: true,
+      provider: 'yehangshe',
+      quotaUsed: 0,
+      timestampMs: baseMs,
+      recvTimestampMs: baseMs + 50,
+      spot: 6050,
+      prevClose: 6050,
+      frontExpiry: expiry,
+      chains: { [expiry]: buildSyntheticChain(6050, 6050, expiry, baseMs) },
+    };
+    const template = computeSkewbotFrame(snap, createEmptySessionState(expiry, expiry), null).latestPoint;
+    const mkAt = (timeMs: number): SkewbotSeriesPoint => ({ ...template, timeMs });
+
+    // EST date: 2026-12-04 (UTC-5 -> 09:30 ET = 14:30 UTC, 16:00 ET = 21:00 UTC)
+    const estPreOpen = Date.UTC(2026, 11, 4, 14, 29, 55); // 09:29:55 ET
+    const estOpen = Date.UTC(2026, 11, 4, 14, 30, 0); // 09:30:00 ET
+    const est1430 = Date.UTC(2026, 11, 4, 19, 30, 0); // 14:30:00 ET
+    const est152955 = Date.UTC(2026, 11, 4, 20, 29, 55); // 15:29:55 ET
+    const est153000 = Date.UTC(2026, 11, 4, 20, 30, 0); // 15:30:00 ET
+    const est155455 = Date.UTC(2026, 11, 4, 20, 54, 55); // 15:54:55 ET
+    const est155500 = Date.UTC(2026, 11, 4, 20, 55, 0); // 15:55:00 ET
+    const est155800 = Date.UTC(2026, 11, 4, 20, 58, 0); // 15:58:00 ET
+    const estClose = Date.UTC(2026, 11, 4, 21, 0, 0); // 16:00:00 ET
+    const estPostClose = Date.UTC(2026, 11, 4, 21, 0, 5); // 16:00:05 ET
+
+    assert.equal(isRthEtTimestamp(estPreOpen), false);
+    assert.equal(isRthEtTimestamp(estOpen), true);
+    assert.equal(isRthEtTimestamp(estClose), true);
+    assert.equal(isRthEtTimestamp(estPostClose), false);
+    assert.equal(isInCloseTrimWindow(est155455, 5), false);
+    assert.equal(isInCloseTrimWindow(est155500, 5), true);
+    assert.equal(isInCloseTrimWindow(estClose, 5), true);
+    assert.equal(isInCloseTrimWindow(est152955, 30), false);
+    assert.equal(isInCloseTrimWindow(est153000, 30), true);
+
+    const estSeries = [
+      estPreOpen,
+      estOpen,
+      est1430,
+      est152955,
+      est153000,
+      est155455,
+      est155500,
+      est155800,
+      estClose,
+      estPostClose,
+    ].map(mkAt);
+    const snapshotBefore = estSeries.map((p) => p.timeMs);
+
+    assert.deepEqual(
+      filterSkewbotDisplaySeries(estSeries, { closeTrimMinutes: 0 }).map((p) => p.timeMs),
+      [estOpen, est1430, est152955, est153000, est155455, est155500, est155800, estClose],
+    );
+    assert.deepEqual(
+      filterSkewbotDisplaySeries(estSeries, { closeTrimMinutes: 5 }).map((p) => p.timeMs),
+      [estOpen, est1430, est152955, est153000, est155455],
+    );
+    assert.deepEqual(
+      filterSkewbotDisplaySeries(estSeries, { closeTrimMinutes: 30 }).map((p) => p.timeMs),
+      [estOpen, est1430, est152955],
+    );
+    // timespanMs (1h) applies AFTER close-trim 30m, anchored to 15:29:55 ET -> covers 14:30:00..15:29:55
+    assert.deepEqual(
+      filterSkewbotDisplaySeries(estSeries, { closeTrimMinutes: 30, timespanMs: 3_600_000 }).map((p) => p.timeMs),
+      [est1430, est152955],
+    );
+    assert.deepEqual(estSeries.map((p) => p.timeMs), snapshotBefore);
+
+    // EDT date: 2026-07-15 (UTC-4 -> 09:30 ET = 13:30 UTC, 16:00 ET = 20:00 UTC)
+    const edt152955 = Date.UTC(2026, 6, 15, 19, 29, 55);
+    const edt153000 = Date.UTC(2026, 6, 15, 19, 30, 0);
+    const edt155455 = Date.UTC(2026, 6, 15, 19, 54, 55);
+    const edt155500 = Date.UTC(2026, 6, 15, 19, 55, 0);
+    const edtClose = Date.UTC(2026, 6, 15, 20, 0, 0);
+    const edtSeries = [edt152955, edt153000, edt155455, edt155500, edtClose].map(mkAt);
+
+    assert.deepEqual(
+      filterSkewbotDisplaySeries(edtSeries, { closeTrimMinutes: 5 }).map((p) => p.timeMs),
+      [edt152955, edt153000, edt155455],
+    );
+    assert.deepEqual(
+      filterSkewbotDisplaySeries(edtSeries, { closeTrimMinutes: 30 }).map((p) => p.timeMs),
+      [edt152955],
+    );
   });
 });

@@ -122,6 +122,7 @@ class BaseD1MarketStore implements MarketStore {
   readonly backendName: string;
   readonly locationLabel: string;
   private readonly exec: SqlExecutor;
+  private initDone = false;
 
   constructor(backendName: string, locationLabel: string, exec: SqlExecutor) {
     this.backendName = backendName;
@@ -130,6 +131,7 @@ class BaseD1MarketStore implements MarketStore {
   }
 
   async init(): Promise<void> {
+    if (this.initDone) return;
     const ddlStatements = [
       `CREATE TABLE IF NOT EXISTS instruments (
         symbol TEXT PRIMARY KEY,
@@ -262,6 +264,7 @@ class BaseD1MarketStore implements MarketStore {
     );
     await this.exec.run(`UPDATE instruments SET extended_time = 1 WHERE symbol IN ('US.SPY', 'US.QQQ')`);
     await this.exec.run(`DELETE FROM bars WHERE source IN ('live-tick', 'es-synth', 'spy-synth', 'synthetic')`);
+    this.initDone = true;
   }
 
   private async ensureColumns(

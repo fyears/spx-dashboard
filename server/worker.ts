@@ -352,9 +352,9 @@ async function createWorkerEngine(
   env: WorkerEnv,
   _request: Request,
   username: string | null,
-  opts?: { skipMarketHydrate?: boolean; skipHeatmapInit?: boolean },
+  opts?: { skipMarketHydrate?: boolean; skipHeatmapInit?: boolean; existingStore?: MarketStore },
 ): Promise<{ engine: MarketEngine; store: MarketStore; account?: AccountContext }> {
-  const store = createD1BindingStore(env.DB, 'spx-dashboard-db');
+  const store = opts?.existingStore ?? createD1BindingStore(env.DB, 'spx-dashboard-db');
   const heatmapStore = createD1BindingHeatmapStore(
     env.HEATMAP_DB ?? env.DB,
     env.HEATMAP_DB ? 'spx-heatmap-db' : 'spx-dashboard-db',
@@ -638,7 +638,9 @@ async function handleWorkerRequest(
   if (request.method === 'GET' && url.pathname === '/api/stream') {
     const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));
     const family = getFamilySpec(symbol).family;
-    const { engine } = await createWorkerEngine(env, request, authUsername);
+    const { engine } = await createWorkerEngine(env, request, authUsername, {
+      existingStore: authStore,
+    });
     await engine.syncMarketStates();
     await engine.runBackgroundSync(false, { family, skipFreshDaily: true });
     const snap = engine.getSnapshot(symbol);
@@ -674,6 +676,7 @@ async function handleWorkerRequest(
     const { engine, account } = await createWorkerEngine(env, request, authUsername, {
       skipMarketHydrate,
       skipHeatmapInit: isLease || isStraddle || isSkewbot || isStockReq || url.pathname.startsWith('/api/account/'),
+      existingStore: authStore,
     });
     if (url.pathname === '/api/snapshot' && !isStockReq && url.searchParams.get('provider') !== 'yehangshe') {
       const symbol = parseTrackedSymbol(url.searchParams.get('symbol'));

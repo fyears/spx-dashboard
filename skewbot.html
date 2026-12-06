@@ -62,6 +62,14 @@
                   <option value="0" selected>Full</option>
                 </select>
               </label>
+              <div class="sb-field sb-close-trim" title="忽略绘制 16:00 ET 收盘前尾盘扭曲时段，仅影响图表绘制与读数，不影响原始数据录制">
+                <span>尾盘</span>
+                <div class="sb-seg-group" id="sb-close-trim-group" role="group" aria-label="忽略收盘前绘制时段">
+                  <button type="button" class="sb-seg active" data-close-trim="0" title="绘制完整 RTH（09:30–16:00 ET）">全天</button>
+                  <button type="button" class="sb-seg" data-close-trim="5" title="忽略绘制收盘前 5 分钟（截断至 15:55 ET）">-5m</button>
+                  <button type="button" class="sb-seg" data-close-trim="30" title="忽略绘制收盘前 30 分钟（截断至 15:30 ET）">-30m</button>
+                </div>
+              </div>
               <button type="button" id="sb-clear-btn" class="sb-btn">清本地</button>
             </div>
           </div>
@@ -70,6 +78,7 @@
           <span class="sb-regime-pill" id="kpi-regime-pill">REGIME: --</span>
           <span class="sb-subinfo" id="kpi-term-pill">Term: --</span>
           <span class="sb-subinfo" id="kpi-liq-pill">Liq(压力): --</span>
+          <span class="sb-pill sb-pill-trim hidden" id="sb-close-trim-badge"></span>
           <span class="sb-subinfo" id="sb-mode-note">实时录制中 · 自动落库至 SQLite/D1</span>
         </div>
       </header>
@@ -78,6 +87,14 @@
         <a href="/" class="sb-btn sb-btn-primary">去主看板授权</a>
       </div>
       <div class="sb-workspace">
+        <div id="sb-loading-overlay" class="sb-loading-overlay hidden" role="status" aria-live="polite" aria-busy="true">
+          <div class="sb-loading-card">
+            <div class="sb-spinner" aria-hidden="true"></div>
+            <div class="sb-loading-title" id="sb-loading-title">正在加载数据...</div>
+            <div class="sb-loading-sub" id="sb-loading-sub">正在从数据库拉取当日 5s 隐波曲面与指标序列</div>
+            <div class="sb-loading-bar" aria-hidden="true"><span></span></div>
+          </div>
+        </div>
         <div class="sb-main-col">
           <div class="sb-grid" id="sb-grid">
             <section class="sb-card" data-view="tilt">
