@@ -4,6 +4,44 @@
 
 ---
 
+## 0. TL;DR：Ground Truth 事后消费路径 vs 运行时路径速查
+
+> [!TIP]
+> **一句话消费原则**：
+> - **做历史回测、研究建模、离线复盘或 D1 灾备恢复** → 一律只读 `ARCHIVE_R2` 的 **`_manifests/ground-truth-latest.json` + 9 条 D1 确定性流 + 3 条 `curated/` 按小时高频融合流**（全部经 SHA-256 校验、去重排序、带双时态 `event_ts_ms` + `recv_ts_ms` 与 `finalized` 终态标志）。
+> - **R2 Bronze `raw` 分片、D1/SQLite 在线 12 表、DO `ctx.storage`/内存、本地/浏览器会话及 24h 合成 K 线** → 均属**在线服务/采集/收敛过程中的运行时产物**，事后研究不应直接拼读原始零散分片或运行时控制键。
+
+### 0.1 事后可直接消费的 Ground Truth 路径（全在 `ARCHIVE_R2` / `spx-market-archive`）
+
+| 类别 | R2 对象路径模板 | 更新频率与触发时刻 | 分区粒度 | 数据粒度与存储格式 | 终态（`finalized='true'`）判定 |
+| --- | --- | --- | --- | --- | --- |
+| **真相索引 Manifest** | `_manifests/ground-truth-latest.json` | Cron `*/15 * * * *`（及 Node 15m 后台 / CLI）当 D1、raw 融合或对账任一有更新时重写 | 全局单文件快照 | **明文 JSON**：汇总 9 流导出水位/游标、`curated/` 分区与摘要、`latestReconcile` 全量对账结论 | —（元数据索引快照） |
+| **D1 确定流 · 分钟 K 线** | `bars_1m/{TICKER}/{YYYY-MM-DD}/bars_1m-{TICKER}-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量扫脏分区；有未完结/`deferredPartitions` 积压时每 `15m`（`:30/:45/:00`）续跑；`20:30 ET` EOD 重扫 | 标的 × ET `trade_date`（`SPX/ESMAIN/SPY` 等） | **1 分钟真实 OHLCV**（已剔除 `%-partial` 与未收盘分钟，`ktype=1`）· Gzip NDJSON + `sha256` | 历史日即时标 `true`；当日于 `20:30 ET` EOD 标 `true` |
+| **D1 确定流 · 跨式期权** | `atm_straddle_1m/{TICKER}/{YYYY-MM-DD}/atm_straddle_1m-{TICKER}-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量更新；积压每 `15m` 续跑；`20:30 ET` EOD 终态化 | 标的 × ET `session_date` | **1 分钟 ATM 0DTE 跨式期权价格与 IV**（含 `strike`, `spot`, `call/put price & iv`） | 历史日即时标 `true`；当日于 `20:30 ET` 标 `true` |
+| **D1 确定流 · 交易商热力图** | `heatmap_buckets/{TICKER}/{YYYY-MM-DD}/heatmap_buckets-{TICKER}-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量更新；积压每 `15m` 续跑；`20:30 ET` EOD 终态化 | 标的 × ET `session_date` | **5m / 1m Dealer GEX 分布桶**（已将 D1 二进制编码解码为明文 `cells: [{ strike, gex }]` JSON） | 历史日即时标 `true`；当日于 `20:30 ET` 标 `true` |
+| **D1 确定流 · Skewbot 时序** | `skewbot_points/SPX/{YYYY-MM-DD}/skewbot_points-SPX-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量更新；积压每 `15m` 续跑；`20:30 ET` EOD 终态化 | `SPX` × ET `session_date` | **5 秒级 Skewbot 完整帧**（含 `fdvRaw/Smoothed`, `tilt`, `flex`, `shear`, `liquidity`, `flow` 及每 15s 曲面快照） | 历史日即时标 `true`；当日于 `20:30 ET` 标 `true` |
+| **D1 确定流 · 官方日线** | `bars_1d/{TICKER}/{YYYY}/bars_1d-{TICKER}-{YYYY}.ndjson.gz` | 每小时 `:15` 增量覆盖当年分片（实际主写于 `16:05–16:45 ET` EOD 后） | 标的 × 自然年 `YYYY` | **日级（1D）官方 OHLCV**（`ktype=2`，美东 `00:00 ET` 对齐） | 过往年份标 `true`；当年待跨年后标 `true` |
+| **D1 确定流 · 跨标的映射** | `daily_mappings/{TICKER}/{YYYY}/daily_mappings-{TICKER}-{YYYY}.ndjson.gz` | 每小时 `:15` 增量更新（主写于 `16:05–16:45 ET` EOD） | 指数标的（`SPX`/`NDX`）× 年 `YYYY` | **每日基差与比率**（`basis`, `ratio`, `basis_source`, `ratio_source`） | 过往年份标 `true`；当年跨年后标 `true` |
+| **D1 确定流 · 开收盘 GEX** | `opening_dealer_gex/{TICKER}/{YYYY}/opening_dealer_gex-{TICKER}-{YYYY}.ndjson.gz` | 每小时 `:15` 增量更新（RTH 开盘与 `16:00 ET` 收盘后刷新） | 标的 × 年 `YYYY` | **每日 09:31 开盘与 16:00 收盘 0DTE GEX 汇总**（含 `gamma_flip`, `king_strike`, walls, `regime`） | 过往年份标 `true`；当年跨年后标 `true` |
+| **D1 确定流 · 关键价位** | `key_levels/{TICKER}/{YYYY}/key_levels-{TICKER}-{YYYY}.ndjson.gz` | 每小时 `:15` 增量核对 `COUNT(*):MAX(updated_at)` 摘要；清空则自动 `delete` | 标的 × 年 `YYYY` | **单标的逐日关键价位明细行**（`price`, `role`, `strength`, `direction`, `kind`） | 过往年份标 `true`；当年跨年后标 `true` |
+| **D1 确定流 · 标的元数据** | `instruments/ALL/snapshot/instruments-ALL-snapshot.ndjson.gz` | 每小时 `:15` 比对全表摘要，有新增/变更即整库覆盖 | 全局全库快照 | **单标的静态配置**（`symbol`, `asset_class`, `underlying`, `extended_time`, `tick_size`） | **恒定 `finalized='true'`** |
+| **高频融合 · 0DTE 期权 NBBO** | `curated/nbbo/{TICKER}/{YYYY-MM-DD}/{HH}/nbbo-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz` | 每小时 `:15`（及积压每 `15m`；D1 重度回填轮自动让位错峰）流式/切片去重归并 | 标的 × ET 日期 × **ET 小时 `HH`** | **事件驱动最优买卖报价**（`bid/ask` 变化或 `>= 250ms` 节流；按主键去重保留最早 `recv_ts_ms`，按 `event_ts_ms ASC` 排序） | **该 ET 小时收盘 `+ 10 分钟`（`HH+1:10 ET`）**或历史日即时标 `true` |
+| **高频融合 · 期权订单流** | `curated/flow/{TICKER}/{YYYY-MM-DD}/{HH}/flow-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz` | 同上（`> 2 MiB gz` 自动切 4–24 个时间切片流式合并，保证 `sha256` 一致且安全运行于 128 MiB Worker） | 标的 × ET 日期 × **ET 小时 `HH`** | **逐笔 Taker / Sweep 订单流**（`premium_usd > 0`，保留 `event_ts_ms`, `recv_ts_ms`） | **该 ET 小时收盘 `+ 10 分钟`**或历史日即时标 `true` |
+| **高频融合 · 逐笔行情 Tick** | `curated/ticks/{TICKER}/{YYYY-MM-DD}/{HH}/ticks-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz` | 同上 | 标的 × ET 日期 × **ET 小时 `HH`** | **逐笔成交 Print**（含 Spot / 股票 / 夜盘期货，`outlier_filtered: true` 毛刺留痕审计） | **该 ET 小时收盘 `+ 10 分钟`**或历史日即时标 `true` |
+
+### 0.2 仅用于在线运行与采集缓冲的运行时路径 / 状态清单
+
+| 存储层 | 物理位置 / 键名 / 表名 | 写入与维护周期 | 对应存储信息与用途 | 是否进 Ground Truth / 可重建性 |
+| --- | --- | --- | --- | --- |
+| **R2 Bronze 原始着陆流** | `{nbbo,flow,ticks,heatmap,skewbot}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`（含早期无 ticker 旧前缀只读兼容） | DO 每 **5 分钟**或单流满 **50,000 行 / 8 MB**刷写（失败 15s 退避、上限 100k 行 / 16 MiB） | DO 流式采集第一现场原始批次（`layer='raw'`，只增不删）；其中 `nbbo/flow/ticks` 会被定期融合进 `curated/`；`heatmap/skewbot` 原始片作流式审计备份（完整分析改读 `heatmap_buckets` / `skewbot_points`） | **原始着陆层，非最终收敛查询入口** |
+| **D1 / SQLite 业务热表（8 张表 → 9 条流）** | `DB`: `bars`, `daily_mappings`, `atm_straddle_1m`, `skewbot_points`, `key_levels`, `instruments`<br>`HEATMAP_DB`: `heatmap_buckets`, `opening_dealer_gex`<br>（Node 模式对应本地 `data/market.db` 与 `data/heatmap.db`） | 实时在线低延迟读写（`bars`/`skewbot_points` 30s 刷盘；`atm_straddle` 60s；`heatmap` 5m 边界压缩存储；Futu EOD 日线/映射） | 支撑前端主图、`/skewbot`、Heatmap、Key Levels、跨标的反算实时 API 查询的热数据库 | **可随时通过 [`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 从 R2 9 流强制校 SHA-256 无损重建** |
+| **D1 `kv_store` 运行态控制键** | `r2_d1_archive_state_v1`, `r2_raw_compaction_state_v1`, `r2_ground_truth_reconcile_v1`, `r2_ground_truth_manifest_v1`<br>`futu_oauth_pending:{state}`, `yhs_ws_lease[:<scopeHash>]` | 每次 Cron 导出/融合/对账更新游标、摘要或 OAuth PKCE / YHS WS 租约锁 | 分页游标（`resumeCursor`）、`deferredPartitions`、旧日级已清理记录、最近对账 JSON、临时 OAuth/WS 租约控制状态 | **纯运行时控制态，严禁导出到 R2** |
+| **D1 账号与审计限流表（3 张安全表）** | `DB.accounts`<br>`VISITS_DB.visit_hourly`, `VISITS_DB.auth_rate_limit`<br>（Node 对应 `data/visits.db`） | 登录、改密、绑定凭证、访问 `/visits` 或触发防爆破计数时实时更新 | PBKDF2 密码哈希与 AES-256-GCM 私钥密文、`WITHOUT ROWID` UTC 整点访客统计、IP/全局登录锁定期 | **涉密或运维安全审计表，严禁导出到 R2** |
+| **Durable Object 内部状态** | `ctx.storage`：`dailyStats`, `forceWakeUntilMs`, Alarm<br>内存热态：`WsBarAggregator`, `nbboBook` (180s), `recentFlowEvents` (60s), `flowPulseGenerations` (16m/180 帧), `archiveBuffers`, `tokenRefreshInFlight` | 内存 5s/60s 实时运转；DO 关闭或空闲前将 `dailyStats` 与 Alarm 写入 `ctx.storage` | 24×5 采集引擎状态机、1m 成棒缓冲、5s Skewbot/FlowPulse 窗口、Token 串行刷新互斥锁、R2 重试队列 | **纯内存 + DO 实例状态** |
+| **端侧 / CLI / 纯内存合成瞬态** | 浏览器 `spx_site_auth` HttpOnly Cookie、`localStorage`（仅 UI 偏好，无私钥）；CLI `.futu-dashboard-auth.json`；[`server/synth.ts`](../server/synth.ts) 内存合成 K 线 | 会话期鉴权 / 请求响应时纯内存实时合成 `es-synth` / `spy-synth` / `spx-synth` | 会话校验、离线脚本鉴权缓存与 24h 多标的联动视图 | **不持久化至业务表与 R2** |
+
+---
+
 ## 1. 全链路数据架构图
 
 ```mermaid
@@ -171,7 +209,7 @@ flowchart LR
 | `skewbot` | `SPX` | RTH 每 5s 同步落缓冲 | 完整 `SkewbotSeriesPoint`（含 `fdvRaw/Smoothed`, `tilt`, `flex`, `shear`, `liquidity`, `flow`, 15s 快照） |
 
 #### B. Silver/Gold 确定性业务表收敛层（9 个全业务表确定性流，[`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts)）
-覆盖 D1/SQLite **全部 9 张业务数据表**（彻底消除 `heatmap_buckets` / `skewbot_points` 绕过 DO 写入导致 R2 缺数的分叉），统一写入 `schema_version='2'`, `layer='curated'`, `sha256`, `finalized='true'|'false'`。
+覆盖 D1/SQLite **全部 8 张业务热表（按粒度拆分为 9 条确定性收敛流**，彻底消除 `heatmap_buckets` / `skewbot_points` 绕过 DO 写入导致 R2 缺数的分叉），统一写入 `schema_version='2'`, `layer='curated'`, `sha256`, `finalized='true'|'false'`。
 - **`deferredPartitions` 防漏导机制**：若 `bars_1m` 导出某日分区时因存在 `%-partial` 或当前未收盘分钟（`time_sec >= openMinuteCutoffSec`）跳过了部分行，自动将该分区登记进 `deferredPartitions`，即便水位线已前推、后续无新写操作也会在下一轮强制重导直至完整收口；若有效行与跳过行皆为 `0` 且支持删除，自动调用 `bucket.delete` 清理 R2 残留空分区。
 - **每日 `20:30 ET` EOD 终态化扫描**：美东收盘校准完成后触发重导出近 3 天日级分区，打标 `finalized='true'`。
 

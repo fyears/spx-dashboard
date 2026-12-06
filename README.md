@@ -110,7 +110,7 @@
 
 ## 三、存储架构概览（3 库 12 表 + R2 双时态冷数仓）
 
-系统在 Cloudflare（及本地对应 3 个 SQLite 文件）划分为 **3 套独立数据库共 12 张表**，外加 `ARCHIVE_R2` 冷存储（详见 [03 数据采集存储与成本](./docs/03-data-pipeline-storage-cost.md)）：
+系统在 Cloudflare（及本地对应 3 个 SQLite 文件）划分为 **3 套独立数据库共 12 张表**，外加 `ARCHIVE_R2` 冷存储（Ground Truth 事后消费路径、更新频率/粒度与运行时路径对照速查见 [03 章第 0 节 TL;DR](./docs/03-data-pipeline-storage-cost.md#0-tldrground-truth-事后消费路径-vs-运行时路径速查)）：
 
 | 数据库 / 存储 | DDL / 定义 | 包含对象与核心职责 |
 | :--- | :--- | :--- |

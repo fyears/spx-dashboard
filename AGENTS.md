@@ -16,7 +16,7 @@
 | **文档总览目录** | 快速定位章节与核心表名/接口 | [docs/README.md](./docs/README.md) |
 | **01. 系统现状与架构总览** | 全局拓扑（CF Worker vs Node VPS）、前端三入口、完整 API 清单、架构师审计已知问题 | [docs/01-architecture-overview.md](./docs/01-architecture-overview.md) |
 | **02. 账号、密码与私钥安全** | `accounts` 登录鉴权、PBKDF2/HMAC 会话 Cookie、限流熔断、AES-256-GCM 私钥加密、Futu PKCE & DO 单例 Token 刷新、Yehangshe 防伪造 | [docs/02-auth-crypto-secrets.md](./docs/02-auth-crypto-secrets.md) |
-| **03. 数据采集、数仓与成本** | **（核心数仓）** Futu vs YHS 11 条链路明细、REST/WS 触发时刻表、DO 长期流式 vs CronJob、3 套 D1 12 表 & 11 个 R2 Gzip 流、CF+数据源运行成本与额度模型 | [docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) |
+| **03. 数据采集、数仓与成本** | **（核心数仓 · 含开篇 TL;DR 速查表）** Ground Truth 事后路径 vs 运行时路径粒度/频率总表、Futu vs YHS 11 条链路、REST/WS 触发时刻表、DO 长期流式 vs CronJob、3 套 D1 12 表 & R2 v2 流（`5 raw` + `3 curated` + `9 D1`）、成本额度模型 | [docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) |
 | **04. Skewbot 模块** | DO vs Futu 双路数据源、Put-Call Parity Black-76、FDV / `0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX`、严格因果峰值与回放重建 | [docs/04-skewbot-module.md](./docs/04-skewbot-module.md) |
 | **05. Flow Pulse 模块** | DO 5s 成交流帧、预热与昨收污染清洗、`FULL_TAPE` vs `SAMPLED_SNAPSHOT`、G1–G4 评分、三分支状态机与护栏、OTM 遥测及 DO 传参缺口 | [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) |
 | **06. Ticker 更新与跨标的换算** | 4 种行情更新模式、`WsBarAggregator`、`SPX/ES/SPY` & `NDX/NQ/QQQ` 双向换算、CME 18:00 ET 日历、`daily_mappings`、24h 内存合成、多轴与 Heatmap 对齐 | [docs/06-ticker-updates-and-conversion.md](./docs/06-ticker-updates-and-conversion.md) |
