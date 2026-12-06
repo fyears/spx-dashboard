@@ -20,6 +20,7 @@
 | **04. Skewbot 模块** | DO vs Futu 双路数据源、Put-Call Parity Black-76、FDV / `0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX`、严格因果峰值与回放重建 | [docs/04-skewbot-module.md](./docs/04-skewbot-module.md) |
 | **05. Flow Pulse 模块** | DO 5s 成交流帧、预热与昨收污染清洗、`FULL_TAPE` vs `SAMPLED_SNAPSHOT`、G1–G4 评分、三分支状态机与护栏、OTM 遥测及 DO 传参缺口 | [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) |
 | **06. Ticker 更新与跨标的换算** | 4 种行情更新模式、`WsBarAggregator`、`SPX/ES/SPY` & `NDX/NQ/QQQ` 双向换算、CME 18:00 ET 日历、`daily_mappings`、24h 内存合成、多轴与 Heatmap 对齐 | [docs/06-ticker-updates-and-conversion.md](./docs/06-ticker-updates-and-conversion.md) |
+| **07. Skewbot Playbook 交易手册与图像 OCR** | 官方 Playbook 思路、7 张官网图片完整 OCR、Tilt 四象限 / ATM Vol / Flex 入场法则、仓库字段对齐与可检验假设矩阵 H1–H9 | [docs/07-skewbot-playbook.md](./docs/07-skewbot-playbook.md) |
 
 ---
 
@@ -86,7 +87,7 @@
 | [shared/skewbotMath.ts](./shared/skewbotMath.ts)、[src/skewbot.ts](./src/skewbot.ts)、[skewbot.html](./skewbot.html) | `docs/04` | 隐波求解器边界、`RISK_FREE_RATE`、FDV/`0d Tilt`/`Flex`/`Shear`/脉冲/流动性计算公式、因果峰值阈值或回放数据结构变化 |
 | [shared/flowPulse/](./shared/flowPulse/)、[src/flowPulse/](./src/flowPulse/) | `docs/05` | 校准档案阈值（`FULL_TAPE`/`SAMPLED_SNAPSHOT`）、G1–G4 评分权重与窗口、状态机阈值/护栏、OTM 过滤条件；**若从 DO 打通了 `topGexNodes`/`callWallStrike`/`putWallStrike`/`microstructure` 传参，务必立即更新 `docs/05` 第 5 节已知缺口状态** |
 | [server/synth.ts](./server/synth.ts)、[server/stockFeed.ts](./server/stockFeed.ts)、[shared/wsBarAggregator.ts](./shared/wsBarAggregator.ts)、[shared/resample.ts](./shared/resample.ts)、[src/chartPanel.ts](./src/chartPanel.ts)、[src/keyLevels.ts](./src/keyLevels.ts)、[src/main.ts](./src/main.ts) | `docs/06` | Ticker 更新频率与冷却窗口、支持家族/别名新增、`daily_mappings` 算法或 CME 交易日逻辑、24h 合成层优先级、`esHalted` 阈值、Key Levels/Heatmap 坐标换算公式 |
-| `docs/01`–`06` 增删文档标题或新开 `07+` 章节 | `docs/README.md` + `AGENTS.md` | 同步导航目录表与本文第 1 节“任务启动前必读索引” |
+| `docs/01`–`07` 增删文档标题或新开 `08+` 章节 | `docs/README.md` + `AGENTS.md` | 同步导航目录表与本文第 1 节“任务启动前必读索引” |
 
 ### 4.2 若修复了“已知审计问题”，如何回填
 在 [docs/01-architecture-overview.md](./docs/01-architecture-overview.md)、[docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) 与 [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) 中已明确标注了当前架构审计发现的已知问题（如 DO `pollOpeningDealerGexBatch` `10u` vs `1u`、DO Flow Pulse 缺少 `topGexNodes` 传参、`US_HOLIDAYS` 重复等；其中 `README.md` 同步与 `heatmapSchema.sql` 缺列已解决）。**一旦你在代码 PR 中解决了其中任意一项，请同步将其状态在对应文档中改为“已解决”并写明新行为。**

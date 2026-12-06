@@ -1,6 +1,7 @@
 # 04. Skewbot 模块：期权隐波曲面与结构量化
 
-> **核心代码定位**：[shared/skewbotMath.ts](../shared/skewbotMath.ts) · [server/collectorDo.ts](../server/collectorDo.ts) · [server/apiCore.ts](../server/apiCore.ts) · [server/engine.ts](../server/engine.ts) · [src/skewbot.ts](../src/skewbot.ts) · [src/skewbotCharts.ts](../src/skewbotCharts.ts) · [skewbot.html](../skewbot.html)
+> **核心代码定位**：[shared/skewbotMath.ts](../shared/skewbotMath.ts) · [server/collectorDo.ts](../server/collectorDo.ts) · [server/apiCore.ts](../server/apiCore.ts) · [server/engine.ts](../server/engine.ts) · [src/skewbot.ts](../src/skewbot.ts) · [src/skewbotCharts.ts](../src/skewbotCharts.ts) · [skewbot.html](../skewbot.html)  
+> **官方交易手册与图像 OCR**：[07-skewbot-playbook.md](./07-skewbot-playbook.md)（Playbook 核心策略、7 张官网图逐字 OCR 及字段映射）
 
 Skewbot 是系统的 0DTE（及多到期日）SPX 期权隐含波动率曲面（IV Surface）与微结构监控引擎。它的核心设计原则是**将“双边做市商真实报价曲面（Dealer IV）”与“实际成交价反推曲面（Paper IV）”剥离**，并全部采用**严格因果（Strict Causal）**算法实时计算，杜绝前瞻偏差（Look-ahead Bias）与回测漂移。
 
