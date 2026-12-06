@@ -232,6 +232,9 @@ Playbook 的实盘方法论建立在两项核心处理之上：
 
 ## 4. 可检验量化假设矩阵（H1–H9）
 
+> [!IMPORTANT]
+> **历史数据回测边界**：基于 Yehangshe REST `1m NBBO`（`options.contract_quote_history`）补拉的历史日严格只用于验证 **Dealer 侧假设（`H1–H5`、`H8`、`H9a`）**；**Paper 侧假设（`H6`、`H7`、`H9b`）** 不可通过 1m/5m K 线准确重构，须以 DO RTH WebSocket 实时单腿 Flow 录制数据为准。完整论证与实测对照见 [03-data-pipeline-storage-cost.md](./03-data-pipeline-storage-cost.md) 第 5.3 节。
+
 为便于在 `skewbot_points` 分钟级与 5 秒级 Ground Truth 数据上严格回测（零未来函数、按日拆解并做独立不重叠事件显著性检验），将 Playbook 全部交易命题凝练如下：
 
 | 编号 | Playbook 规则 | 仓库严格因果判定表达式 | 预期对未来 Spot 的影响 |

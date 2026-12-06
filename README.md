@@ -5,7 +5,7 @@
 > [!NOTE]
 > 本文档面向快速上手、功能概览与本地/云端部署指引。关于全局拓扑、鉴权密码学、11 条数仓流水线与成本模型、Skewbot/Flow Pulse 公式推导、跨标的换算细节及代码变更同步规范，请参阅：
 > - **AI Agent 与开发者规范入口**：[`AGENTS.md`](./AGENTS.md)
-> - **架构与数仓深度文档目录**：[`docs/README.md`](./docs/README.md)（涵盖 [01 架构总览](./docs/01-architecture-overview.md) · [02 账号与私钥安全](./docs/02-auth-crypto-secrets.md) · [03 数据采集存储与成本](./docs/03-data-pipeline-storage-cost.md) · [04 Skewbot](./docs/04-skewbot-module.md) · [05 Flow Pulse](./docs/05-flow-pulse-module.md) · [06 Ticker 更新与换算](./docs/06-ticker-updates-and-conversion.md)）
+> - **架构与数仓深度文档目录**：[`docs/README.md`](./docs/README.md)（涵盖 [01 架构总览](./docs/01-architecture-overview.md) · [02 账号与私钥安全](./docs/02-auth-crypto-secrets.md) · [03 数据采集存储与成本（含第 5.3 节历史回测可用性矩阵）](./docs/03-data-pipeline-storage-cost.md) · [04 Skewbot](./docs/04-skewbot-module.md) · [05 Flow Pulse](./docs/05-flow-pulse-module.md) · [06 Ticker 更新与换算](./docs/06-ticker-updates-and-conversion.md) · [07 Skewbot Playbook](./docs/07-skewbot-playbook.md)）
 
 ---
 

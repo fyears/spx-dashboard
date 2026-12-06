@@ -292,3 +292,23 @@ flowchart LR
    - **历史补录**（`POST /api/straddle/fill`）：需按行权价逐个查询历史 0DTE 期权合约的 `history-kline`，**每张期权合约都会消耗 1 个 Futu 历史 K 线唯一标的额度**，且以 `350ms` 节流防 `-12011` 限频（遇限频立即停止本轮并返回 `retryAfterSec: 15`）。前端可通过「自动补跨式」开关控制。
 4. **Skewbot Futu 兜底**：使用 `option-expiration`（缓存 15m）+ `option-chain`（缓存 10m）+ `POST /api/v1.0/quote/snapshot`（每批 180 合约、间隔 250ms），**0 `history-kline` 额度消耗**。
 5. **任意单股切换 (`StockFeed`)**：Futu 模式下每查看 1 只未缓存个股，对 `ext=[1, 2]` 调用 `cur-kline` + `stock-quote` + `market-state` + 10 分钟缓存日线（仅在查日线或历史向左翻页时调用 `history-kline`）。
+
+---
+
+### 5.3 历史回测数据可用性矩阵与注意事项（Yehangshe REST vs DO 实时流）
+
+在开展 Skewbot / 期权微结构历史回测或批量补拉时，必须严格区分**“可低成本保真回测的维度”**与**“REST 历史近似存在失真或财务不可行的维度”**：
+
+| 目标回测维度 | 推荐 / 候选数据源 | 回溯深度与配额单价 | 是否可用于 Skewbot 回测 | 核心机理与实测依据 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Dealer 侧 1m 曲面指标**<br>(`Dealer Tilt`、`Dealer Flex`、`Shear`、`FDV`、`ATM IV`、`repricingImpulse`) | **`options.contract_quote_history`**<br>(`/v1/options/contract-quote-history/{contract}`) | **2 年**（早于两年前报 `404 RANGE_TOO_DEEP`）；固定 `391` 分钟/交易日；**`79 units / 合约·日`** | **完全可行（保真）** | 直接提供每分钟 `bid_usd` / `ask_usd` / `mid_usd`，与实时 `nbboBook` 1m 截面一致；仅缺少盘口挂单量 `bidSize/askSize`（故 `liquidity` 置 `null`）。注意 `options.chain_history` 虽仅 1 unit/次，但按行权价升序受组合预算截断，SPX 1m 整链易在低行权价处截断，**不可替代逐合约拉取**。 |
+| **Paper 侧 1m 指标（近似方案）**<br>(`Paper Tilt`、`Txn Put/Call Flex`、`Call/Put Richness`) | **`options.contract_bars`**<br>(`/v1/options/contract-bars/{contract}`) | **3 年**；无成交分钟省略；每 20 根 K 线 1 unit（上限 **`20 units / 合约·日`**） | **不可用于高精度 Paper 回测**（仅适合单合约自身 OHLC/量能分析） | ① **混杂多腿组合单**：SPX 0DTE 过半成交为多腿 `package`，腿内作价常偏离盘口；② **分钟内时间错位**：K 线 `close` 与整分 `NBBO/spot` 存在秒级漂移；③ **无主动买卖方向**。在 `2026-12-04 15:26–15:55 ET`（766 合约-分钟点）与 R2 **100,123 笔真实单腿 Flow** 剥离 Dealer 基准后同口径对照：纯增量相关性仅 `edge r=0.276`、`ΔCallTilt r=0.370`、`ΔPutTilt r=0.173`、`ΔCallFlex r=0.113`、`ΔPutFlex r=0.213`，噪音被放大 **`1.5× ~ 7.9×`**（`ΔPutFlex` 高达 `7.87×`），且 `50.7%` 点位退化为零溢价。 |
+| **Paper 侧 1m 指标（Flow 柱替代）** | **`flow.contract_bars`**<br>(`/v1/flow/contracts/{contract_symbol}/bars`) | **约 90 天**；`1 unit / 页`（上限 100 行） | **不可用于 1m Skewbot** | 实测返回为 **5 分钟固定桶**（如 `14:30–14:35`），0DTE 在 5 分钟内的标的 Delta 价格漂移远大于盘口微结构溢价，无法适配 [shared/skewbotMath.ts](../shared/skewbotMath.ts) 60s 半衰期 EWMA，且不提供 `kind=order` 过滤参数。 |
+| **Paper 侧（逐笔高精度）** | **`options.contract_prints`** / **`contract_trade_greeks`** | 最长可达 **3 年**（以 `available_dates` 为准）；单次限 `1 小时`；**每 5 笔 1 unit** | **小范围大单研究可行；全天回测财务不可行** | 实测 SPX 0DTE 活跃合约单日合计 `70 万 ~ 83 万` 笔成交，拉 1 个完整交易日需 **`14万 ~ 16.6万 units`**，超过 Pro 月度 `100,000 units` 总配额。 |
+| **Paper 侧（Flow 逐笔聚合）** | **`flow.trades`**<br>(`/v1/flow/trades`) | **约 90 天**；`limit=25`，`1 unit / 页`，`flow` 域并发上限 **1** | **仅限高门槛大单筛选**（全量翻页不可行） | `12-04 15:00` 单小时就有 `10.1 万` 条 0DTE 订单，全天约 `40–60 万` 条；全量翻页需 `1.6万–2.4万 units` 且受 60 RPM 限速耗时数小时。 |
+| **完整双轨实时流（Dealer + Paper）** | **DO WebSocket 长期录制**<br>(`/v1/stream` + `/v1/flow/stream` -> D1 `skewbot_points` & R2 `curated/{nbbo,flow}`) | 随系统运行持续累积；**`0 units`**（仅计 `/v1/stream` 20 GB/日出口流量上限） | **唯一 100% 保真路径** | 毫秒级同步过滤 `kind="order", leg_count=1` 单腿主动成交，自带成交瞬时 `nbbo_bid_usd`/`nbbo_ask_usd` 与 60s 半衰期 EWMA 严格因果推进。 |
+
+> [!CAUTION]
+> **历史回填防污染纪律（对应 `AGENTS.md` 不变量 #6）**：
+> 1. 使用 Yehangshe REST `1m NBBO` 回填历史日（如 `2026-08-31`、`2026-09-23`、`2026-10-05`、`2026-11-03`）构建 `skewbot_points` 时，必须传入 `flowWindow = null`，**严禁**用 `options.contract_bars` 或 `lastPrice` 拼凑/伪造 Paper 指标——所有 Paper 字段（`paperIv`、`tilt.{callPaper,putPaper,callRichness,putRichness}`、`flex.*Paper`、`shear.*Paper`）及无盘口量时的 `liquidity` 均须保持 `null`。
+> 2. 仓库早期于 `2026-12-03` 与 `2026-12-04` 写入的 1m 重构过渡样本（可见 `flow.callBuyUsd == flow.callSellUsd`、`netCallUsd == 0`）包含了 1m K 线重构的 Paper 近似噪音，回测时对其 Paper 侧结果仅作定性线索，正式验证 Paper/Richness 规则须等待 DO RTH WebSocket 实时录制样本累积。
