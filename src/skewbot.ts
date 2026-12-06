@@ -3,6 +3,7 @@ import { CollectorWsClient } from './collectorWs.ts';
 import {
   computeSkewbotFrame,
   createEmptySessionState,
+  findRichStrikes,
   reconstructReplayFrame,
   stabilizeCausalLiquidity,
   type SkewbotComputedFrame,
@@ -93,7 +94,7 @@ function isRthEt(ms = Date.now()): boolean {
 const ctrl: ChartCtrlFlags = {
   tiltQuote: true,
   tiltTxn: true,
-  tiltRichness: false,
+  tiltRichness: true,
   tiltFlip: false,
   tiltSpot: true,
   flexFull: false,
@@ -109,7 +110,7 @@ const ctrl: ChartCtrlFlags = {
   shearPeaks: true,
   shearGex: false,
   shearSpot: true,
-  fdvNorm: true,
+  fdvNorm: false,
   fdvWings: true,
   fdvSpot: true,
   liqOtm: true,
@@ -128,7 +129,7 @@ const ctrl: ChartCtrlFlags = {
   series: createDefaultSeriesVisibility(),
 };
 
-const FDV_WING_KEYS = ['P10', 'P20', 'P25', 'P40', 'C40', 'C25', 'C20', 'C10'] as const;
+const FDV_WING_KEYS = ['P10', 'P20', 'P40', 'C40', 'C20', 'C10'] as const;
 
 type BooleanCtrlKey = Exclude<keyof ChartCtrlFlags, 'series'>;
 
@@ -478,9 +479,17 @@ function updateDiagnostics(
   }`;
   $<HTMLElement>('side-call-tilt').textContent = `${f3(p.tilt.callDealer)} (T ${f3(p.tilt.callPaper)})`;
   $<HTMLElement>('side-put-tilt').textContent = `${f3(p.tilt.putDealer)} (T ${f3(p.tilt.putPaper)})`;
-  $<HTMLElement>('side-call-rich').textContent = f3(p.tilt.callRichness);
-  $<HTMLElement>('side-put-rich').textContent = f3(p.tilt.putRichness);
-  $<HTMLElement>('side-flex').textContent = `${f3(p.flex.callDealer)} / ${f3(p.flex.putDealer)}`;
+  const frontContracts = frameView ? frameView.curvesByExpiry[frameView.frontExpiry] ?? [] : [];
+  const richStrikes = frontContracts.length > 0 ? findRichStrikes(frontContracts, 2) : null;
+  $<HTMLElement>('side-call-rich').textContent =
+    richStrikes && richStrikes.calls.length > 0
+      ? richStrikes.calls.map((r) => `${r.strike}C +${(r.edgeIv * 100).toFixed(1)}%`).join(' · ')
+      : f3(p.tilt.callRichness);
+  $<HTMLElement>('side-put-rich').textContent =
+    richStrikes && richStrikes.puts.length > 0
+      ? richStrikes.puts.map((r) => `${r.strike}P +${(r.edgeIv * 100).toFixed(1)}%`).join(' · ')
+      : f3(p.tilt.putRichness);
+  $<HTMLElement>('side-flex').textContent = `${f2(p.flex.callDealer)} / ${f2(p.flex.putDealer)}`;
   $<HTMLElement>('side-shear').textContent = `${f3(p.shear.fullDealer)}`;
   $<HTMLElement>('side-liq').textContent = `${f2(liq.otmCalls)} / ${f2(liq.otmPuts)}`;
   $<HTMLElement>('side-gex').textContent = formatGex(p.netGexUsd);
@@ -914,6 +923,28 @@ function clearAllHover(): void {
   for (const k of Object.keys(canvases)) hovers[k] = { normX: 0, normY: 0, active: false };
 }
 
+function setSingleHover(
+  activeView: string,
+  lx: number,
+  ly: number,
+  rect: DOMRect,
+  b: RenderedBounds | null | undefined,
+): void {
+  for (const k of Object.keys(canvases)) {
+    if (k !== activeView) hovers[k] = { normX: 0, normY: 0, active: false };
+  }
+  hovers[activeView] = {
+    normX: lx / Math.max(1, rect.width),
+    normY: ly / Math.max(1, rect.height),
+    active: true,
+  };
+  if (TIME_VIEWS.has(activeView) && b) {
+    sharedHoverMs = b.xMin + clamp01((lx - CHART_PAD.l) / Math.max(1, b.pw)) * (b.xMax - b.xMin);
+  } else if (!TIME_VIEWS.has(activeView)) {
+    sharedHoverMs = null;
+  }
+}
+
 function inPlotArea(lx: number, ly: number, b: RenderedBounds): boolean {
   return lx >= CHART_PAD.l && lx <= b.w - CHART_PAD.r && ly >= CHART_PAD.t && ly <= b.h - CHART_PAD.b;
 }
@@ -992,8 +1023,7 @@ for (const [view, canvas] of Object.entries(canvases)) {
       renderAll();
       return;
     }
-    hovers[view] = { normX: lx / Math.max(1, r.width), normY: ly / Math.max(1, r.height), active: true };
-    if (TIME_VIEWS.has(view) && b) sharedHoverMs = b.xMin + clamp01((lx - CHART_PAD.l) / Math.max(1, b.pw)) * (b.xMax - b.xMin);
+    setSingleHover(view, lx, ly, r, b);
     renderAll();
   });
   canvas.addEventListener('mouseleave', () => {
@@ -1006,6 +1036,9 @@ for (const [view, canvas] of Object.entries(canvases)) {
     if (!b) return;
     const r = canvas.getBoundingClientRect();
     const lx = ev.clientX - r.left, ly = ev.clientY - r.top;
+    if (inPlotArea(lx, ly, b)) {
+      setSingleHover(view, lx, ly, r, b);
+    }
     let mode: DragMode = 'box';
     if (ev.button === 1 || ev.button === 2 || ev.altKey) mode = 'pan';
     else if (ev.button !== 0) return;
@@ -1097,8 +1130,7 @@ for (const [view, canvas] of Object.entries(canvases)) {
           if (!inPlotArea(touchDrag.sx, touchDrag.sy, b)) {
             clearAllHover();
           } else {
-            hovers[view] = { normX: touchDrag.sx / Math.max(1, r.width), normY: touchDrag.sy / Math.max(1, r.height), active: true };
-            if (TIME_VIEWS.has(view)) sharedHoverMs = b.xMin + clamp01((touchDrag.sx - CHART_PAD.l) / Math.max(1, b.pw)) * (b.xMax - b.xMin);
+            setSingleHover(view, touchDrag.sx, touchDrag.sy, r, b);
           }
           renderAll();
         }

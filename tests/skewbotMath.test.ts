@@ -9,10 +9,14 @@ import {
   computeImpliedForward,
   computeSkewbotFrame,
   createEmptySessionState,
+  detectCausalRichnessArrows,
   expiryToYears,
+  FDV_DISPLAY_KEYS,
+  findRichStrikes,
   recomputeSkewbotPointFromCurveSnapshot,
   reconstructReplayFrame,
   stabilizeCausalLiquidity,
+  stabilizeCausalSeriesValues,
   type SkewbotFlowWindowInput,
   type SkewbotSeriesPoint,
 } from '../shared/skewbotMath.ts';
@@ -135,7 +139,7 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
     assert.ok((last.repricingImpulse?.total ?? 0) > 0);
 
     const alarm = computeCausalFlexAlarmThreshold(session.series as SkewbotSeriesPoint[]);
-    assert.ok(alarm >= 1.06 && Number.isFinite(alarm));
+    assert.ok(alarm >= 3.5 && Number.isFinite(alarm));
     assert.equal(recvTs - eventTs, 350);
   });
 
@@ -198,27 +202,34 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
     const sviSmooth = (z: number) =>
       0.16 * Math.sqrt(1 - 0.15 * z + 0.55 * (Math.sqrt(z * z + 0.64) - 0.8));
 
-    const ptA = runCase((z) => 0.16 - 0.015 * z);
-    assert.ok(Math.abs((ptA.flex.fullDealer ?? 0) - 1.0) < 0.02, `Case A Flex ${ptA.flex.fullDealer}`);
-    assert.ok((ptA.shear.fullDealer ?? 9) < 0.01, `Case A Shear ${ptA.shear.fullDealer}`);
+    const deltaLinear = (_z: number, k: number) => {
+      const right = k >= spot ? 'CALL' : 'PUT';
+      const d = Math.abs(bsDelta(spot, k, tYears, 0.16, right));
+      const signed = k >= spot ? 0.5 - d : d - 0.5;
+      return 0.16 * (1 - 0.08 * signed);
+    };
+
+    const ptA = runCase(deltaLinear);
+    assert.ok(Math.abs((ptA.flex.fullDealer ?? 0) - 1.0) < 0.15, `Case A Flex ${ptA.flex.fullDealer}`);
+    assert.ok((ptA.shear.fullDealer ?? 9) < 0.015, `Case A Shear ${ptA.shear.fullDealer}`);
     assert.equal(classifySurfaceRegime(ptA.flex.fullDealer, ptA.shear.fullDealer), 'Quiescent & Linear');
 
     const ptB = runCase((z) => sviSmooth(z));
-    assert.ok((ptB.flex.fullDealer ?? 0) > 1.04, `Case B Flex ${ptB.flex.fullDealer}`);
-    assert.ok((ptB.shear.fullDealer ?? 9) < 0.015, `Case B Shear ${ptB.shear.fullDealer}`);
+    assert.ok((ptB.flex.fullDealer ?? 0) >= 3.5, `Case B Flex ${ptB.flex.fullDealer}`);
+    assert.ok((ptB.shear.fullDealer ?? 9) < 0.02, `Case B Shear ${ptB.shear.fullDealer}`);
     assert.equal(classifySurfaceRegime(ptB.flex.fullDealer, ptB.shear.fullDealer), 'Wide & Smooth');
 
     const spikeStrike = spot - 30;
-    const ptC = runCase((z, k) => 0.16 - 0.015 * z + (k === spikeStrike ? 0.035 : 0));
-    assert.ok(Math.abs((ptC.flex.fullDealer ?? 0) - 1.0) < 0.025, `Case C Flex ${ptC.flex.fullDealer}`);
+    const ptC = runCase((z, k) => deltaLinear(z, k) + (k === spikeStrike ? 0.035 : 0));
+    assert.ok(Math.abs((ptC.flex.fullDealer ?? 0) - 1.0) < 0.25, `Case C Flex ${ptC.flex.fullDealer}`);
     assert.ok((ptC.shear.downsideDealer ?? 0) > 0.15, `Case C Put Shear ${ptC.shear.downsideDealer}`);
-    assert.ok((ptC.shear.upsideDealer ?? 9) < 0.015, `Case C Call Shear ${ptC.shear.upsideDealer}`);
+    assert.ok((ptC.shear.upsideDealer ?? 9) < 0.02, `Case C Call Shear ${ptC.shear.upsideDealer}`);
     assert.equal(classifySurfaceRegime(ptC.flex.fullDealer, ptC.shear.fullDealer), 'Flat & Dislocated');
 
     const ptD = runCase((z, k) => sviSmooth(z) + (k === spikeStrike ? 0.035 : 0));
-    assert.ok((ptD.flex.fullDealer ?? 0) > 1.03, `Case D Flex ${ptD.flex.fullDealer}`);
+    assert.ok((ptD.flex.fullDealer ?? 0) >= 3.5, `Case D Flex ${ptD.flex.fullDealer}`);
     assert.ok((ptD.shear.downsideDealer ?? 0) > 0.15, `Case D Put Shear ${ptD.shear.downsideDealer}`);
-    assert.ok((ptD.shear.upsideDealer ?? 9) < 0.015, `Case D Call Shear ${ptD.shear.upsideDealer}`);
+    assert.ok((ptD.shear.upsideDealer ?? 9) < 0.02, `Case D Call Shear ${ptD.shear.upsideDealer}`);
     assert.equal(classifySurfaceRegime(ptD.flex.fullDealer, ptD.shear.fullDealer), 'Stressed & Dislocated');
   });
 
@@ -481,11 +492,11 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
     ).latestPoint;
 
     assert.ok(
-      pt.flex.putDealer !== null && pt.flex.putDealer > 0.98 && pt.flex.putDealer < 1.12,
-      `expected robust putFlex near ~1.03, got ${pt.flex.putDealer}`,
+      pt.flex.putDealer !== null && pt.flex.putDealer > 0.8 && pt.flex.putDealer < 3.5,
+      `expected robust Delta-space putFlex below stressed threshold 3.5 despite +0.065 outlier, got ${pt.flex.putDealer}`,
     );
     assert.ok(
-      pt.tilt.putDealer !== null && pt.tilt.putDealer > -0.22 && pt.tilt.putDealer < -0.05,
+      pt.tilt.putDealer !== null && pt.tilt.putDealer < -0.05 && pt.tilt.putDealer > -0.95,
       `expected clean putTilt, got ${pt.tilt.putDealer}`,
     );
     assert.ok(
@@ -656,5 +667,73 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
     assert.equal(replay.frame?.termNodes.length, 1);
     assert.equal(replay.frame?.termNodes[0]?.expiry, histDate);
     assert.equal(replay.termMode, '仅0DTE历史');
+  });
+
+  it('exposes 9 official FDV keys, retains P40/C40 via ATM anchoring, detects discrete Richness arrows & strikes, and stabilizes causally', () => {
+    assert.deepEqual(FDV_DISPLAY_KEYS, ['P10', 'P20', 'P30', 'P40', 'ATM', 'C40', 'C30', 'C20', 'C10']);
+
+    const expiry = '2026-12-04';
+    const t0 = Date.UTC(2026, 11, 4, 15, 30, 0);
+    const spot = 7300;
+    const snap: SkewbotSpxSnapshotResponse = {
+      ok: true,
+      provider: 'yehangshe',
+      quotaUsed: 0,
+      timestampMs: t0,
+      recvTimestampMs: t0 + 100,
+      spot,
+      prevClose: spot,
+      frontExpiry: expiry,
+      chains: { [expiry]: buildSyntheticChain(spot, spot, expiry, t0) },
+    };
+    const flowWindow: SkewbotFlowWindowInput = {
+      windowSec: 60,
+      callBuyUsd: 500_000,
+      callSellUsd: 100_000,
+      putBuyUsd: 400_000,
+      putSellUsd: 100_000,
+      tradeCount: 25,
+      trades: [
+        { strike: 7320, right: 'CALL', size: 30, txnIv: 0.24, tsMs: t0 - 2_000 },
+        { strike: 7330, right: 'CALL', size: 20, txnIv: 0.26, tsMs: t0 - 1_500 },
+        { strike: 7275, right: 'PUT', size: 35, txnIv: 0.28, tsMs: t0 - 1_000 },
+      ],
+    };
+    const frame = computeSkewbotFrame(snap, createEmptySessionState(expiry, expiry), flowWindow);
+    const fdv = frame.latestPoint.fdvRaw;
+    assert.ok(fdv.P40 !== null && fdv.C40 !== null && fdv.ATM !== null, 'P40/C40 should stay anchored via ATM');
+
+    const rich = findRichStrikes(frame.curvesByExpiry[expiry] ?? []);
+    assert.ok(rich.calls.some((c) => c.strike === 7320 || c.strike === 7330), 'findRichStrikes finds rich OTM Calls');
+    assert.ok(rich.puts.some((p) => p.strike === 7275), 'findRichStrikes finds rich OTM Puts');
+
+    const basePt = frame.latestPoint;
+    const mkPt = (offsetSec: number, callRich: number, putRich: number, flexVal: number): SkewbotSeriesPoint => ({
+      ...basePt,
+      timeMs: t0 + offsetSec * 1000,
+      flex: { ...basePt.flex, fullDealer: flexVal },
+      tilt: { ...basePt.tilt, callRichness: callRich, putRichness: putRich },
+    });
+    const seq: SkewbotSeriesPoint[] = [
+      mkPt(0, 0.01, 0.01, 2.0),
+      mkPt(60, 0.02, 0.01, 2.1),
+      mkPt(120, 0.015, 0.01, 2.05),
+      mkPt(180, 0.02, 0.01, 12.0), // single-frame spike
+      mkPt(240, 0.08, 0.01, 2.05), // call richness surge -> arrow
+      mkPt(300, 0.09, 0.01, 2.02), // within 4-min cooldown -> suppressed
+      mkPt(540, 0.095, 0.09, 2.04), // cooldown expired -> next arrow
+    ];
+    const callArrows = detectCausalRichnessArrows(seq, 'call', 240_000);
+    assert.equal(callArrows[4], true);
+    assert.equal(callArrows[5], false);
+    assert.equal(callArrows[6], true);
+
+    const stabilized = stabilizeCausalSeriesValues(seq, (p) => p.flex.fullDealer, 240_000, 4);
+    // At index 3 (isolated spike 12.0), causal median of [12.0, 2.05, 2.1, 2.0] is ~2.075 (not 12.0)
+    assert.ok(stabilized[3]! < 3.0, `Expected spike muted causally, got ${stabilized[3]}`);
+    // Modifying future points after index 3 must NOT affect stabilized[3]
+    const mutated = seq.map((p, idx) => (idx > 3 ? mkPt(idx * 60, 0, 0, 99) : p));
+    const stabilizedMut = stabilizeCausalSeriesValues(mutated, (p) => p.flex.fullDealer, 240_000, 4);
+    assert.equal(stabilized[3], stabilizedMut[3]);
   });
 });

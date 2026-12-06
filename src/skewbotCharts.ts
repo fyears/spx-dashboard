@@ -1,8 +1,11 @@
 import {
-  FDV_KEYS,
+  FDV_DISPLAY_KEYS,
   computeCausalFlexAlarmThreshold,
   detectCausalPeakSeries,
+  detectCausalRichnessArrows,
+  findRichStrikes,
   stabilizeCausalLiquidity,
+  stabilizeCausalSeriesValues,
   type CurveErrorStat,
   type FdvKey,
   type SkewbotComputedFrame,
@@ -70,24 +73,22 @@ export const SUBCURVE_DEFS: Record<SubcurveView, readonly SubcurveDef[]> = {
     { key: 'tilt:quoteP', label: 'Quote P', color: '#a855f7', defaultOn: true },
     { key: 'tilt:txnC', label: 'Txn C', color: '#06b6d4', defaultOn: true },
     { key: 'tilt:txnP', label: 'Txn P', color: '#ec4899', defaultOn: true },
-    { key: 'tilt:richC', label: 'Rich C', color: '#60a5fa', defaultOn: false },
-    { key: 'tilt:richP', label: 'Rich P', color: '#f59e0b', defaultOn: false },
+    { key: 'tilt:richC', label: '▲ Rich C', color: '#38bdf8', defaultOn: true },
+    { key: 'tilt:richP', label: '▼ Rich P', color: '#f59e0b', defaultOn: true },
     { key: 'tilt:spot', label: 'Spot', color: '#f8fafc', defaultOn: true },
   ],
   fdv: [
-    ...FDV_KEYS.map((k) => ({
+    ...FDV_DISPLAY_KEYS.map((k) => ({
       key: `fdv:${k}`,
       label: k,
       color:
         k === 'P10' ? '#ef4444'
         : k === 'P20' ? '#f87171'
-        : k === 'P25' ? '#fb7185'
         : k === 'P30' ? '#fb923c'
         : k === 'P40' ? '#facc15'
         : k === 'ATM' ? '#38bdf8'
         : k === 'C40' ? '#a3e635'
         : k === 'C30' ? '#22c55e'
-        : k === 'C25' ? '#4ade80'
         : k === 'C20' ? '#34d399'
         : '#10b981',
       defaultOn: true,
@@ -126,19 +127,17 @@ export const SUBCURVE_DEFS: Record<SubcurveView, readonly SubcurveDef[]> = {
     { key: 'curve:paperP', label: 'Paper P', color: '#ec4899', defaultOn: true },
     { key: 'curve:atmAvg', label: 'ATM Avg', color: '#eab308', defaultOn: true },
   ],
-  term: FDV_KEYS.map((k) => ({
+  term: FDV_DISPLAY_KEYS.map((k) => ({
     key: `term:${k}`,
     label: k,
     color:
       k === 'P10' ? '#ef4444'
       : k === 'P20' ? '#f87171'
-      : k === 'P25' ? '#fb7185'
       : k === 'P30' ? '#fb923c'
       : k === 'P40' ? '#facc15'
       : k === 'ATM' ? '#38bdf8'
       : k === 'C40' ? '#a3e635'
       : k === 'C30' ? '#22c55e'
-      : k === 'C25' ? '#4ade80'
       : k === 'C20' ? '#34d399'
       : '#10b981',
     defaultOn: true,
@@ -220,6 +219,52 @@ function formatEtHm(ms: number): string {
     minute: '2-digit',
     hour12: false,
   }).format(new Date(ms));
+}
+
+function formatEtHms(ms: number): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'America/New_York',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+function fmtCompactUsd(v: number): string {
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${(v / 1e3).toFixed(0)}K`;
+  return v.toFixed(0);
+}
+
+function drawFilledTriangle(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  dir: 'up' | 'down',
+  color: string,
+  size = 4.2,
+): void {
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.strokeStyle = '#060911';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  if (dir === 'up') {
+    ctx.moveTo(x, y - size);
+    ctx.lineTo(x - size * 0.85, y + size * 0.65);
+    ctx.lineTo(x + size * 0.85, y + size * 0.65);
+  } else {
+    ctx.moveTo(x, y + size);
+    ctx.lineTo(x - size * 0.85, y - size * 0.65);
+    ctx.lineTo(x + size * 0.85, y - size * 0.65);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
 }
 
 function setupCanvas(canvas: HTMLCanvasElement) {
@@ -396,49 +441,74 @@ function drawSpotRightAxis(
   return { min: minS, max: maxS };
 }
 
-function drawFloatingTooltip(
+interface TooltipRow {
+  label: string;
+  value: string;
+  color: string;
+  rightLabel?: string;
+  rightValue?: string;
+  rightColor?: string;
+}
+
+interface ChartTooltipData {
+  header: string;
+  rows: TooltipRow[];
+}
+
+function drawIsolatedTooltip(
   ctx: CanvasRenderingContext2D,
   w: number,
   ph: number,
   hx: number,
-  p: SkewbotSeriesPoint,
-  liq: SkewbotSeriesPoint['liquidity'],
-  regime: string,
+  data: ChartTooltipData,
 ): void {
-  const boxW = 230;
-  const boxH = p.flow ? 88 : 74;
-  const bx = hx + 12 + boxW > w - PAD.r ? Math.max(PAD.l + 4, hx - boxW - 12) : hx + 12;
-  const by = PAD.t + Math.max(8, ph * 0.25);
-  const f3 = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(3) : '--');
-  const f2 = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(2) : '--');
-  const fUsd = (v: number) => {
-    const abs = Math.abs(v);
-    if (abs >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
-    if (abs >= 1e3) return `${(v / 1e3).toFixed(0)}K`;
-    return `${v.toFixed(0)}`;
-  };
+  if (data.rows.length === 0) return;
   ctx.save();
-  ctx.fillStyle = 'rgba(11, 16, 27, 0.92)';
+  ctx.font = '10px ui-monospace, monospace';
+  const hasTwoCols = data.rows.some((r) => r.rightLabel !== undefined);
+  let leftColW = 0;
+  let rightColW = 0;
+  let maxSingleW = ctx.measureText(data.header).width;
+  for (const r of data.rows) {
+    const lt = `${r.label} ${r.value}`;
+    const lw = ctx.measureText(lt).width;
+    if (lw > leftColW) leftColW = lw;
+    if (r.rightLabel !== undefined) {
+      const rt = `${r.rightLabel} ${r.rightValue ?? '--'}`;
+      const rw = ctx.measureText(rt).width;
+      if (rw > rightColW) rightColW = rw;
+    } else if (lw > maxSingleW) {
+      maxSingleW = lw;
+    }
+  }
+  const colGap = hasTwoCols ? 14 : 0;
+  const twoColW = leftColW + colGap + rightColW;
+  const contentW = Math.max(maxSingleW, hasTwoCols ? twoColW : 0);
+  const boxW = Math.min(w - PAD.l - PAD.r - 8, Math.max(168, Math.ceil(contentW) + 16));
+  const rowH = 13;
+  const boxH = 22 + data.rows.length * rowH;
+  const bx = hx + 12 + boxW > w - PAD.r ? Math.max(PAD.l + 4, hx - boxW - 12) : Math.max(PAD.l + 4, hx + 12);
+  const by = Math.max(PAD.t + 4, Math.min(PAD.t + ph - boxH - 4, PAD.t + 10));
+
+  ctx.fillStyle = 'rgba(11, 16, 27, 0.94)';
   ctx.strokeStyle = '#334155';
   ctx.lineWidth = 1;
   ctx.fillRect(bx, by, boxW, boxH);
   ctx.strokeRect(bx, by, boxW, boxH);
-  ctx.font = '10px ui-monospace, monospace';
   ctx.textAlign = 'left';
   ctx.fillStyle = '#f8fafc';
-  ctx.fillText(`${formatEtHm(p.timeMs)} ET · SPX ${p.spot.toFixed(2)} · ${regime}`, bx + 7, by + 14);
-  ctx.fillStyle = '#4ade80';
-  ctx.fillText(`Call Tilt ${f3(p.tilt.callDealer)} (T ${f3(p.tilt.callPaper)})`, bx + 7, by + 29);
-  ctx.fillStyle = '#c084fc';
-  ctx.fillText(`Put  Tilt ${f3(p.tilt.putDealer)} (T ${f3(p.tilt.putPaper)})`, bx + 7, by + 43);
-  ctx.fillStyle = '#38bdf8';
-  ctx.fillText(`Flex ${f3(p.flex.fullDealer)} · Txn ${f3(p.flex.callPaper)}/${f3(p.flex.putPaper)} · Sh ${f3(p.shear.fullDealer)}`, bx + 7, by + 56);
-  ctx.fillStyle = '#94a3b8';
-  ctx.fillText(`Liq(压力) C ${f2(liq.otmCalls)} · P ${f2(liq.otmPuts)}`, bx + 7, by + 68);
-  if (p.flow) {
-    ctx.fillStyle = '#fbbf24';
-    ctx.fillText(`Taker Net C $${fUsd(p.flow.netCallUsd)} · P $${fUsd(p.flow.netPutUsd)} (${p.flow.tradeCount})`, bx + 7, by + 81);
-  }
+  ctx.fillText(data.header, bx + 7, by + 14);
+
+  const rightX = bx + 7 + leftColW + colGap;
+  data.rows.forEach((r, idx) => {
+    const ry = by + 28 + idx * rowH;
+    ctx.fillStyle = r.color;
+    ctx.fillText(`${r.label} ${r.value}`, bx + 7, ry);
+    if (r.rightLabel !== undefined) {
+      ctx.fillStyle = r.rightColor ?? r.color;
+      ctx.fillText(`${r.rightLabel} ${r.rightValue ?? '--'}`, rightX, ry);
+    }
+  });
   ctx.restore();
 }
 
@@ -462,6 +532,13 @@ function renderTimeChartCore(
     boxSelect?: BoxSelectOverlay | null;
     sharedHoverMs?: number | null;
     hover?: ChartHoverState;
+    arrowOverlay?: (
+      ctx: CanvasRenderingContext2D,
+      toX: (ms: number) => number,
+      toY: (v: number) => number,
+      splitIdx: number,
+    ) => void;
+    buildTooltip?: (p: SkewbotSeriesPoint, idx: number) => ChartTooltipData | null;
   },
 ): RenderedBounds | null {
   const geom = setupCanvas(canvas);
@@ -624,25 +701,27 @@ function renderTimeChartCore(
     if (isReplay) strokeSeriesSeg(s, splitIdx, n - 1, 'rgba(148, 163, 184, 0.22)', 1.1);
   }
 
+  if (opts.arrowOverlay) {
+    opts.arrowOverlay(ctx, toX, toY, splitIdx);
+  }
+
   if (opts.peakKind) {
     const peaks = detectCausalPeakSeries(pts, opts.peakKind);
+    const peakLineCol = opts.peakKind === 'flex' ? 'rgba(56, 189, 248, 0.72)' : 'rgba(245, 158, 11, 0.72)';
+    const peakTagCol = opts.peakKind === 'flex' ? '#38bdf8' : '#f59e0b';
     for (let i = 0; i <= splitIdx; i++) {
       if (!peaks[i]) continue;
       const x = toX(pts[i]!.timeMs);
       ctx.save();
-      ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+      ctx.strokeStyle = peakLineCol;
+      ctx.lineWidth = 1.1;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(x, PAD.t);
       ctx.lineTo(x, PAD.t + ph);
       ctx.stroke();
-      ctx.fillStyle = '#f59e0b';
-      ctx.fillRect(x - 21, PAD.t + 16, 42, 13);
-      ctx.fillStyle = '#090d16';
-      ctx.font = 'bold 9px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('⚡重定价', x, PAD.t + 26);
       ctx.restore();
+      drawFilledTriangle(ctx, x, PAD.t + 6, 'down', peakTagCol, 3.8);
     }
   }
   ctx.restore(); // end plot clip
@@ -700,7 +779,6 @@ function renderTimeChartCore(
       if (d < bestDist) { bestDist = d; bestIdx = idx; }
     }
     const bestPt = pts[bestIdx]!;
-    const liqSmoothed = stabilizeCausalLiquidity(pts);
     const hx = toX(bestPt.timeMs);
     ctx.save();
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.38)';
@@ -710,7 +788,10 @@ function renderTimeChartCore(
     ctx.lineTo(hx, PAD.t + ph);
     ctx.stroke();
     ctx.restore();
-    drawFloatingTooltip(ctx, w, ph, hx, bestPt, liqSmoothed[bestIdx] ?? bestPt.liquidity, opts.regime ?? 'NEUTRAL');
+    if (opts.hover?.active && opts.buildTooltip) {
+      const tip = opts.buildTooltip(bestPt, bestIdx);
+      if (tip) drawIsolatedTooltip(ctx, w, ph, hx, tip);
+    }
   }
 
   drawBoxSelectOverlay(ctx, opts.boxSelect);
@@ -738,6 +819,18 @@ export interface TimeRenderOpts {
   hover?: ChartHoverState;
 }
 
+function buildRunningCausalAvg(vals: Array<number | null>): Array<number | null> {
+  let sum = 0;
+  let cnt = 0;
+  return vals.map((v) => {
+    if (v !== null && Number.isFinite(v)) {
+      sum += v;
+      cnt += 1;
+    }
+    return cnt > 0 ? sum / cnt : null;
+  });
+}
+
 export function renderTiltChart(
   canvas: HTMLCanvasElement,
   pts: SkewbotSeriesPoint[],
@@ -746,38 +839,131 @@ export function renderTiltChart(
 ): RenderedBounds | null {
   const s: SeriesDef[] = [];
   const flip = ctrl.tiltFlip ? -1 : 1;
-  if (isSeriesVisible(ctrl, 'tilt:quoteC', ctrl.tiltQuote)) {
-    s.push({ label: 'Quote C', color: '#22c55e', width: 1.7, getValue: (p) => p.tilt.callDealer });
-  }
-  if (isSeriesVisible(ctrl, 'tilt:quoteP', ctrl.tiltQuote)) {
-    s.push({
-      label: 'Quote P',
-      color: '#a855f7',
-      width: 1.7,
-      getValue: (p) => (p.tilt.putDealer !== null ? p.tilt.putDealer * flip : null),
-    });
-  }
-  if (isSeriesVisible(ctrl, 'tilt:txnC', ctrl.tiltTxn)) {
-    s.push({ label: 'Txn C', color: '#06b6d4', width: 1.25, getValue: (p) => p.tilt.callPaper });
-  }
-  if (isSeriesVisible(ctrl, 'tilt:txnP', ctrl.tiltTxn)) {
-    s.push({
-      label: 'Txn P',
-      color: '#ec4899',
-      width: 1.25,
-      getValue: (p) => (p.tilt.putPaper !== null ? p.tilt.putPaper * flip : null),
-    });
-  }
-  if (isSeriesVisible(ctrl, 'tilt:richC', ctrl.tiltRichness)) {
-    s.push({ label: 'Rich C', color: '#60a5fa', width: 1.25, getValue: (p) => p.tilt.callRichness });
-  }
-  if (isSeriesVisible(ctrl, 'tilt:richP', ctrl.tiltRichness)) {
-    s.push({ label: 'Rich P', color: '#f59e0b', width: 1.25, getValue: (p) => p.tilt.putRichness });
-  }
+  const showQC = isSeriesVisible(ctrl, 'tilt:quoteC', ctrl.tiltQuote);
+  const showQP = isSeriesVisible(ctrl, 'tilt:quoteP', ctrl.tiltQuote);
+  const showTC = isSeriesVisible(ctrl, 'tilt:txnC', ctrl.tiltTxn);
+  const showTP = isSeriesVisible(ctrl, 'tilt:txnP', ctrl.tiltTxn);
+  const showRichC = isSeriesVisible(ctrl, 'tilt:richC', ctrl.tiltRichness);
+  const showRichP = isSeriesVisible(ctrl, 'tilt:richP', ctrl.tiltRichness);
+  const showSpot = isSeriesVisible(ctrl, 'tilt:spot', ctrl.tiltSpot);
+
+  const qC = stabilizeCausalSeriesValues(pts, (p) => p.tilt.callDealer);
+  const qP = stabilizeCausalSeriesValues(pts, (p) => (p.tilt.putDealer !== null ? p.tilt.putDealer * flip : null));
+  const tC = stabilizeCausalSeriesValues(pts, (p) => p.tilt.callPaper);
+  const tP = stabilizeCausalSeriesValues(pts, (p) => (p.tilt.putPaper !== null ? p.tilt.putPaper * flip : null));
+
+  if (showQC) s.push({ label: 'Quote C', color: '#22c55e', width: 1.7, getValue: (_p, idx) => qC[idx] ?? null });
+  if (showQP) s.push({ label: 'Quote P', color: '#a855f7', width: 1.7, getValue: (_p, idx) => qP[idx] ?? null });
+  if (showTC) s.push({ label: 'Txn C', color: '#06b6d4', width: 1.25, getValue: (_p, idx) => tC[idx] ?? null });
+  if (showTP) s.push({ label: 'Txn P', color: '#ec4899', width: 1.25, getValue: (_p, idx) => tP[idx] ?? null });
+
+  const avgC = showQC ? buildRunningCausalAvg(qC) : [];
+  const avgP = showQP ? buildRunningCausalAvg(qP) : [];
+  const richArrowsC = showRichC ? detectCausalRichnessArrows(pts, 'call') : [];
+  const richArrowsP = showRichP ? detectCausalRichnessArrows(pts, 'put') : [];
+
+  const f3 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(3) : '--');
+  const fS3 = (v: number | null | undefined) =>
+    v !== null && v !== undefined && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(3)}` : '--';
+
   return renderTimeChartCore(canvas, pts, s, {
-    fmtY: (v) => v.toFixed(3),
+    fmtY: (v) => v.toFixed(2),
     refLine: 0,
-    showSpot: isSeriesVisible(ctrl, 'tilt:spot', ctrl.tiltSpot),
+    showSpot,
+    arrowOverlay: (ctx, toX, toY, splitIdx) => {
+      const strokeAvg = (arr: Array<number | null>, col: string) => {
+        if (arr.length < 2) return;
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        let open = false;
+        for (let i = 0; i <= splitIdx; i++) {
+          const v = arr[i];
+          if (v === null || v === undefined || !Number.isFinite(v)) { open = false; continue; }
+          const x = toX(pts[i]!.timeMs), y = toY(v);
+          if (!open) { ctx.moveTo(x, y); open = true; } else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      };
+      if (showQC) strokeAvg(avgC, 'rgba(34, 197, 94, 0.45)');
+      if (showQP) strokeAvg(avgP, 'rgba(168, 85, 247, 0.45)');
+
+      if (showRichC) {
+        for (let i = 0; i <= splitIdx; i++) {
+          if (!richArrowsC[i]) continue;
+          const qv = qC[i] ?? null;
+          const tv = tC[i] ?? null;
+          const anchor = tv ?? qv;
+          if (anchor === null) continue;
+          const x = toX(pts[i]!.timeMs);
+          if (qv !== null && tv !== null) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(x, toY(qv));
+            ctx.lineTo(x, toY(tv));
+            ctx.stroke();
+            ctx.restore();
+          }
+          drawFilledTriangle(ctx, x, toY(anchor) - 4, 'up', '#38bdf8', 4.4);
+        }
+      }
+      if (showRichP) {
+        for (let i = 0; i <= splitIdx; i++) {
+          if (!richArrowsP[i]) continue;
+          const qv = qP[i] ?? null;
+          const tv = tP[i] ?? null;
+          const anchor = tv ?? qv;
+          if (anchor === null) continue;
+          const x = toX(pts[i]!.timeMs);
+          if (qv !== null && tv !== null) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(x, toY(qv));
+            ctx.lineTo(x, toY(tv));
+            ctx.stroke();
+            ctx.restore();
+          }
+          drawFilledTriangle(
+            ctx,
+            x,
+            toY(anchor) + (ctrl.tiltFlip ? -4 : 4),
+            ctrl.tiltFlip ? 'up' : 'down',
+            '#f59e0b',
+            4.4,
+          );
+        }
+      }
+    },
+    buildTooltip: (p, idx) => {
+      const rows: TooltipRow[] = [];
+      if (showQC) rows.push({ label: 'Quote C', value: f3(qC[idx] ?? p.tilt.callDealer), color: '#22c55e' });
+      if (showQP) {
+        const qp = qP[idx] ?? (p.tilt.putDealer !== null ? p.tilt.putDealer * flip : null);
+        rows.push({ label: 'Quote P', value: f3(qp), color: '#a855f7' });
+      }
+      if (showTC) rows.push({ label: 'Txn C  ', value: f3(tC[idx] ?? p.tilt.callPaper), color: '#06b6d4' });
+      if (showTP) {
+        const tp = tP[idx] ?? (p.tilt.putPaper !== null ? p.tilt.putPaper * flip : null);
+        rows.push({ label: 'Txn P  ', value: f3(tp), color: '#ec4899' });
+      }
+      if (showRichC && p.tilt.callRichness !== null) {
+        rows.push({ label: 'Rich C (T−Q)', value: fS3(p.tilt.callRichness), color: '#38bdf8' });
+      }
+      if (showRichP && p.tilt.putRichness !== null) {
+        rows.push({ label: 'Rich P (Q−T)', value: fS3(p.tilt.putRichness), color: '#f59e0b' });
+      }
+      return {
+        header: `${formatEtHms(p.timeMs)} ET${showSpot ? ` · SPX ${p.spot.toFixed(2)}` : ''}`,
+        rows,
+      };
+    },
     ...opts,
   });
 }
@@ -789,34 +975,53 @@ export function renderFlexChart(
   opts: TimeRenderOpts = {},
 ): RenderedBounds | null {
   const s: SeriesDef[] = [];
-  if (isSeriesVisible(ctrl, 'flex:quoteC', ctrl.flexQuote && !ctrl.flexFull)) {
-    s.push({ label: 'Quote C', color: '#22c55e', fillArea: true, width: 1.7, getValue: (p) => p.flex.callDealer });
-  }
-  if (isSeriesVisible(ctrl, 'flex:quoteP', ctrl.flexQuote && !ctrl.flexFull)) {
-    s.push({ label: 'Quote P', color: '#a855f7', fillArea: true, width: 1.7, getValue: (p) => p.flex.putDealer });
-  }
-  if (isSeriesVisible(ctrl, 'flex:quoteFull', ctrl.flexQuote && ctrl.flexFull)) {
-    s.push({ label: 'Quote Full', color: '#c084fc', fillArea: true, width: 1.8, getValue: (p) => p.flex.fullDealer });
-  }
-  if (isSeriesVisible(ctrl, 'flex:txnC', ctrl.flexTxn && !ctrl.flexFull)) {
-    s.push({ label: 'Txn C', color: '#06b6d4', width: 1.25, getValue: (p) => p.flex.callPaper });
-  }
-  if (isSeriesVisible(ctrl, 'flex:txnP', ctrl.flexTxn && !ctrl.flexFull)) {
-    s.push({ label: 'Txn P', color: '#ec4899', width: 1.25, getValue: (p) => p.flex.putPaper });
-  }
-  if (isSeriesVisible(ctrl, 'flex:txnFull', ctrl.flexTxn && ctrl.flexFull)) {
-    s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (p) => p.flex.fullPaper });
-  }
+  const showQC = isSeriesVisible(ctrl, 'flex:quoteC', ctrl.flexQuote && !ctrl.flexFull);
+  const showQP = isSeriesVisible(ctrl, 'flex:quoteP', ctrl.flexQuote && !ctrl.flexFull);
+  const showQF = isSeriesVisible(ctrl, 'flex:quoteFull', ctrl.flexQuote && ctrl.flexFull);
+  const showTC = isSeriesVisible(ctrl, 'flex:txnC', ctrl.flexTxn && !ctrl.flexFull);
+  const showTP = isSeriesVisible(ctrl, 'flex:txnP', ctrl.flexTxn && !ctrl.flexFull);
+  const showTF = isSeriesVisible(ctrl, 'flex:txnFull', ctrl.flexTxn && ctrl.flexFull);
+  const showSpot = isSeriesVisible(ctrl, 'flex:spot', ctrl.flexSpot);
+
+  const qC = stabilizeCausalSeriesValues(pts, (p) => p.flex.callDealer);
+  const qP = stabilizeCausalSeriesValues(pts, (p) => p.flex.putDealer);
+  const qF = stabilizeCausalSeriesValues(pts, (p) => p.flex.fullDealer);
+  const tC = stabilizeCausalSeriesValues(pts, (p) => p.flex.callPaper);
+  const tP = stabilizeCausalSeriesValues(pts, (p) => p.flex.putPaper);
+  const tF = stabilizeCausalSeriesValues(pts, (p) => p.flex.fullPaper);
+
+  if (showQC) s.push({ label: 'Quote C', color: '#22c55e', fillArea: true, width: 1.7, getValue: (_p, idx) => qC[idx] ?? null });
+  if (showQP) s.push({ label: 'Quote P', color: '#a855f7', fillArea: true, width: 1.7, getValue: (_p, idx) => qP[idx] ?? null });
+  if (showQF) s.push({ label: 'Quote Full', color: '#c084fc', fillArea: true, width: 1.8, getValue: (_p, idx) => qF[idx] ?? null });
+  if (showTC) s.push({ label: 'Txn C', color: '#06b6d4', width: 1.25, getValue: (_p, idx) => tC[idx] ?? null });
+  if (showTP) s.push({ label: 'Txn P', color: '#ec4899', width: 1.25, getValue: (_p, idx) => tP[idx] ?? null });
+  if (showTF) s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (_p, idx) => tF[idx] ?? null });
+
   const alarmVal = ctrl.flexPeaks ? computeCausalFlexAlarmThreshold(pts) : undefined;
+  const f2 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(2) : '--');
   return renderTimeChartCore(canvas, pts, s, {
-    fmtY: (v) => v.toFixed(3),
+    fmtY: (v) => v.toFixed(2),
     refLine: 1.0,
     areaBaseline: 1.0,
     alarmLine: alarmVal,
     impulseBars: ctrl.flexBars,
-    showSpot: isSeriesVisible(ctrl, 'flex:spot', ctrl.flexSpot),
+    showSpot,
     showGex: ctrl.flexGex,
     peakKind: ctrl.flexPeaks ? 'flex' : undefined,
+    buildTooltip: (p, idx) => {
+      const rows: TooltipRow[] = [];
+      if (showQC) rows.push({ label: 'Quote C', value: f2(qC[idx] ?? p.flex.callDealer), color: '#22c55e' });
+      if (showQP) rows.push({ label: 'Quote P', value: f2(qP[idx] ?? p.flex.putDealer), color: '#a855f7' });
+      if (showQF) rows.push({ label: 'Quote Full', value: f2(qF[idx] ?? p.flex.fullDealer), color: '#c084fc' });
+      if (showTC) rows.push({ label: 'Txn C  ', value: f2(tC[idx] ?? p.flex.callPaper), color: '#06b6d4' });
+      if (showTP) rows.push({ label: 'Txn P  ', value: f2(tP[idx] ?? p.flex.putPaper), color: '#ec4899' });
+      if (showTF) rows.push({ label: 'Txn Full', value: f2(tF[idx] ?? p.flex.fullPaper), color: '#f472b6' });
+      if (ctrl.flexGex) rows.push({ label: 'Net GEX', value: `$${fmtCompactUsd(p.netGexUsd)}`, color: '#94a3b8' });
+      return {
+        header: `${formatEtHms(p.timeMs)} ET${showSpot ? ` · SPX ${p.spot.toFixed(2)}` : ''}`,
+        rows,
+      };
+    },
     ...opts,
   });
 }
@@ -828,30 +1033,49 @@ export function renderShearChart(
   opts: TimeRenderOpts = {},
 ): RenderedBounds | null {
   const s: SeriesDef[] = [];
-  if (isSeriesVisible(ctrl, 'shear:quoteUp', ctrl.shearQuote && !ctrl.shearFull)) {
-    s.push({ label: 'Quote Up', color: '#22c55e', width: 1.7, getValue: (p) => p.shear.upsideDealer });
-  }
-  if (isSeriesVisible(ctrl, 'shear:quoteDn', ctrl.shearQuote && !ctrl.shearFull)) {
-    s.push({ label: 'Quote Dn', color: '#a855f7', width: 1.7, getValue: (p) => p.shear.downsideDealer });
-  }
-  if (isSeriesVisible(ctrl, 'shear:quoteFull', ctrl.shearQuote && ctrl.shearFull)) {
-    s.push({ label: 'Quote Full', color: '#c084fc', width: 1.8, getValue: (p) => p.shear.fullDealer });
-  }
-  if (isSeriesVisible(ctrl, 'shear:txnUp', ctrl.shearTxn && !ctrl.shearFull)) {
-    s.push({ label: 'Txn Up', color: '#06b6d4', width: 1.25, getValue: (p) => p.shear.upsidePaper });
-  }
-  if (isSeriesVisible(ctrl, 'shear:txnDn', ctrl.shearTxn && !ctrl.shearFull)) {
-    s.push({ label: 'Txn Dn', color: '#ec4899', width: 1.25, getValue: (p) => p.shear.downsidePaper });
-  }
-  if (isSeriesVisible(ctrl, 'shear:txnFull', ctrl.shearTxn && ctrl.shearFull)) {
-    s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (p) => p.shear.fullPaper });
-  }
+  const showQU = isSeriesVisible(ctrl, 'shear:quoteUp', ctrl.shearQuote && !ctrl.shearFull);
+  const showQD = isSeriesVisible(ctrl, 'shear:quoteDn', ctrl.shearQuote && !ctrl.shearFull);
+  const showQF = isSeriesVisible(ctrl, 'shear:quoteFull', ctrl.shearQuote && ctrl.shearFull);
+  const showTU = isSeriesVisible(ctrl, 'shear:txnUp', ctrl.shearTxn && !ctrl.shearFull);
+  const showTD = isSeriesVisible(ctrl, 'shear:txnDn', ctrl.shearTxn && !ctrl.shearFull);
+  const showTF = isSeriesVisible(ctrl, 'shear:txnFull', ctrl.shearTxn && ctrl.shearFull);
+  const showSpot = isSeriesVisible(ctrl, 'shear:spot', ctrl.shearSpot);
+
+  const qU = stabilizeCausalSeriesValues(pts, (p) => p.shear.upsideDealer);
+  const qD = stabilizeCausalSeriesValues(pts, (p) => p.shear.downsideDealer);
+  const qF = stabilizeCausalSeriesValues(pts, (p) => p.shear.fullDealer);
+  const tU = stabilizeCausalSeriesValues(pts, (p) => p.shear.upsidePaper);
+  const tD = stabilizeCausalSeriesValues(pts, (p) => p.shear.downsidePaper);
+  const tF = stabilizeCausalSeriesValues(pts, (p) => p.shear.fullPaper);
+
+  if (showQU) s.push({ label: 'Quote Up', color: '#22c55e', width: 1.7, getValue: (_p, idx) => qU[idx] ?? null });
+  if (showQD) s.push({ label: 'Quote Dn', color: '#a855f7', width: 1.7, getValue: (_p, idx) => qD[idx] ?? null });
+  if (showQF) s.push({ label: 'Quote Full', color: '#c084fc', width: 1.8, getValue: (_p, idx) => qF[idx] ?? null });
+  if (showTU) s.push({ label: 'Txn Up', color: '#06b6d4', width: 1.25, getValue: (_p, idx) => tU[idx] ?? null });
+  if (showTD) s.push({ label: 'Txn Dn', color: '#ec4899', width: 1.25, getValue: (_p, idx) => tD[idx] ?? null });
+  if (showTF) s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (_p, idx) => tF[idx] ?? null });
+
+  const f3 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(3) : '--');
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(3),
     refLine: 0,
-    showSpot: isSeriesVisible(ctrl, 'shear:spot', ctrl.shearSpot),
+    showSpot,
     showGex: ctrl.shearGex,
     peakKind: ctrl.shearPeaks ? 'shear' : undefined,
+    buildTooltip: (p, idx) => {
+      const rows: TooltipRow[] = [];
+      if (showQU) rows.push({ label: 'Quote Up', value: f3(qU[idx] ?? p.shear.upsideDealer), color: '#22c55e' });
+      if (showQD) rows.push({ label: 'Quote Dn', value: f3(qD[idx] ?? p.shear.downsideDealer), color: '#a855f7' });
+      if (showQF) rows.push({ label: 'Quote Full', value: f3(qF[idx] ?? p.shear.fullDealer), color: '#c084fc' });
+      if (showTU) rows.push({ label: 'Txn Up  ', value: f3(tU[idx] ?? p.shear.upsidePaper), color: '#06b6d4' });
+      if (showTD) rows.push({ label: 'Txn Dn  ', value: f3(tD[idx] ?? p.shear.downsidePaper), color: '#ec4899' });
+      if (showTF) rows.push({ label: 'Txn Full', value: f3(tF[idx] ?? p.shear.fullPaper), color: '#f472b6' });
+      if (ctrl.shearGex) rows.push({ label: 'Net GEX', value: `$${fmtCompactUsd(p.netGexUsd)}`, color: '#94a3b8' });
+      return {
+        header: `${formatEtHms(p.timeMs)} ET${showSpot ? ` · SPX ${p.spot.toFixed(2)}` : ''}`,
+        rows,
+      };
+    },
     ...opts,
   });
 }
@@ -862,9 +1086,11 @@ export function renderFdvChart(
   ctrl: ChartCtrlFlags,
   opts: TimeRenderOpts = {},
 ): RenderedBounds | null {
-  const keys = FDV_KEYS.filter((k) =>
+  const keys = FDV_DISPLAY_KEYS.filter((k) =>
     isSeriesVisible(ctrl, `fdv:${k}`, ctrl.fdvWings || k === 'P30' || k === 'ATM' || k === 'C30'),
   );
+  const keySet = new Set<FdvKey>(keys);
+  const showSpot = isSeriesVisible(ctrl, 'fdv:spot', ctrl.fdvSpot);
   const s: SeriesDef[] = keys.map((k) => ({
     label: k,
     color: FDV_COLORS[k],
@@ -877,10 +1103,51 @@ export function renderFdvChart(
       return atm && atm > 0 ? v / atm : null;
     },
   }));
+  const fmtNode = (p: SkewbotSeriesPoint, k: FdvKey): string => {
+    const v = p.fdvSmoothed[k] ?? null;
+    if (v === null || !Number.isFinite(v)) return '--';
+    if (!ctrl.fdvNorm) return `${(v * 100).toFixed(2)}%`;
+    const atm = p.fdvSmoothed.ATM ?? null;
+    return atm && atm > 0 ? `${(v / atm).toFixed(3)} (${(v * 100).toFixed(1)}%)` : `${(v * 100).toFixed(1)}%`;
+  };
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => (ctrl.fdvNorm ? v.toFixed(3) : `${v.toFixed(1)}%`),
     refLine: ctrl.fdvNorm ? 1.0 : undefined,
-    showSpot: isSeriesVisible(ctrl, 'fdv:spot', ctrl.fdvSpot),
+    showSpot,
+    buildTooltip: (p) => {
+      const rows: TooltipRow[] = [];
+      if (keySet.has('ATM')) {
+        rows.push({ label: 'ATM', value: fmtNode(p, 'ATM'), color: FDV_COLORS.ATM });
+      }
+      const pairs: Array<[FdvKey, FdvKey]> = [
+        ['P40', 'C40'],
+        ['P30', 'C30'],
+        ['P20', 'C20'],
+        ['P10', 'C10'],
+      ];
+      for (const [pk, ck] of pairs) {
+        const hasP = keySet.has(pk);
+        const hasC = keySet.has(ck);
+        if (hasP && hasC) {
+          rows.push({
+            label: pk,
+            value: fmtNode(p, pk),
+            color: FDV_COLORS[pk],
+            rightLabel: ck,
+            rightValue: fmtNode(p, ck),
+            rightColor: FDV_COLORS[ck],
+          });
+        } else if (hasP) {
+          rows.push({ label: pk, value: fmtNode(p, pk), color: FDV_COLORS[pk] });
+        } else if (hasC) {
+          rows.push({ label: ck, value: fmtNode(p, ck), color: FDV_COLORS[ck] });
+        }
+      }
+      return {
+        header: `${formatEtHms(p.timeMs)} ET${showSpot ? ` · SPX ${p.spot.toFixed(2)}` : ''}${ctrl.fdvNorm ? ' · ATM norm' : ''}`,
+        rows,
+      };
+    },
     ...opts,
   });
 }
@@ -893,22 +1160,41 @@ export function renderLiquidityChart(
 ): RenderedBounds | null {
   const liqSmoothed = stabilizeCausalLiquidity(pts);
   const s: SeriesDef[] = [];
-  if (isSeriesVisible(ctrl, 'liquidity:otmC', ctrl.liqOtm && ctrl.liqCalls)) {
+  const showOtmC = isSeriesVisible(ctrl, 'liquidity:otmC', ctrl.liqOtm && ctrl.liqCalls);
+  const showOtmP = isSeriesVisible(ctrl, 'liquidity:otmP', ctrl.liqOtm && ctrl.liqPuts);
+  const showItmC = isSeriesVisible(ctrl, 'liquidity:itmC', ctrl.liqItm && ctrl.liqCalls);
+  const showItmP = isSeriesVisible(ctrl, 'liquidity:itmP', ctrl.liqItm && ctrl.liqPuts);
+  const showSpot = isSeriesVisible(ctrl, 'liquidity:spot', ctrl.liqSpot);
+
+  if (showOtmC) {
     s.push({ label: 'OTM C', color: '#22c55e', width: 1.65, getValue: (_p, idx) => liqSmoothed[idx]?.otmCalls ?? null });
   }
-  if (isSeriesVisible(ctrl, 'liquidity:otmP', ctrl.liqOtm && ctrl.liqPuts)) {
+  if (showOtmP) {
     s.push({ label: 'OTM P', color: '#a855f7', width: 1.65, getValue: (_p, idx) => liqSmoothed[idx]?.otmPuts ?? null });
   }
-  if (isSeriesVisible(ctrl, 'liquidity:itmC', ctrl.liqItm && ctrl.liqCalls)) {
+  if (showItmC) {
     s.push({ label: 'ITM C', color: '#06b6d4', width: 1.3, getValue: (_p, idx) => liqSmoothed[idx]?.itmCalls ?? null });
   }
-  if (isSeriesVisible(ctrl, 'liquidity:itmP', ctrl.liqItm && ctrl.liqPuts)) {
+  if (showItmP) {
     s.push({ label: 'ITM P', color: '#ec4899', width: 1.3, getValue: (_p, idx) => liqSmoothed[idx]?.itmPuts ?? null });
   }
+  const f2 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(2) : '--');
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(2),
     refLine: 0,
-    showSpot: isSeriesVisible(ctrl, 'liquidity:spot', ctrl.liqSpot),
+    showSpot,
+    buildTooltip: (p, idx) => {
+      const lq = liqSmoothed[idx] ?? p.liquidity;
+      const rows: TooltipRow[] = [];
+      if (showOtmC) rows.push({ label: 'OTM C', value: f2(lq.otmCalls), color: '#22c55e' });
+      if (showOtmP) rows.push({ label: 'OTM P', value: f2(lq.otmPuts), color: '#a855f7' });
+      if (showItmC) rows.push({ label: 'ITM C', value: f2(lq.itmCalls), color: '#06b6d4' });
+      if (showItmP) rows.push({ label: 'ITM P', value: f2(lq.itmPuts), color: '#ec4899' });
+      return {
+        header: `${formatEtHms(p.timeMs)} ET${showSpot ? ` · SPX ${p.spot.toFixed(2)}` : ''}`,
+        rows,
+      };
+    },
     ...opts,
   });
 }
@@ -1076,6 +1362,25 @@ export function renderCurveChart(
       ctx.fill();
     }
   }
+
+  const richStrikes = findRichStrikes(contracts, 6);
+  for (const r of [...richStrikes.calls, ...richStrikes.puts]) {
+    const isC = r.right === 'CALL';
+    if (!(isC ? showDealerC && showPaperC : showDealerP && showPaperP)) continue;
+    const rx = toX(r.strike);
+    const y0 = toY(r.dealerIv * 100);
+    const y1 = toY(r.paperIv * 100);
+    const col = isC ? '#38bdf8' : '#f59e0b';
+    ctx.save();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(rx, y0);
+    ctx.lineTo(rx, y1);
+    ctx.stroke();
+    ctx.restore();
+    drawFilledTriangle(ctx, rx, y1 - 3, 'up', col, 4);
+  }
   ctx.restore(); // end Curve plot clip
 
   ctx.fillStyle = '#64748b';
@@ -1092,6 +1397,9 @@ export function renderCurveChart(
   for (const c of scaleList) {
     if (Math.abs(c.strike - targetK) < Math.abs(nearest.strike - targetK)) nearest = c;
   }
+  const cAt = contracts.find((c) => c.strike === nearest.strike && c.right === 'CALL');
+  const pAt = contracts.find((c) => c.strike === nearest.strike && c.right === 'PUT');
+  const f = (v: number | null | undefined) => (v !== null && v !== undefined ? `${(v * 100).toFixed(2)}%` : '--');
   if (hover?.active) {
     const hx = toX(nearest.strike);
     ctx.save();
@@ -1102,11 +1410,31 @@ export function renderCurveChart(
     ctx.lineTo(hx, PAD.t + ph);
     ctx.stroke();
     ctx.restore();
+    const rows: TooltipRow[] = [];
+    if (showDealerC && cAt) {
+      rows.push({ label: 'Dealer C', value: f(cAt.dealerIv), color: '#22c55e' });
+      if (ctrl.curveArrows && (cAt.bidIv !== null || cAt.askIv !== null)) {
+        rows.push({ label: 'B/A C   ', value: `${f(cAt.bidIv)} / ${f(cAt.askIv)}`, color: '#86efac' });
+      }
+    }
+    if (showPaperC && cAt?.paperIv !== null && cAt?.paperIv !== undefined) {
+      rows.push({ label: 'Paper C ', value: f(cAt.paperIv), color: '#06b6d4' });
+    }
+    if (showDealerP && pAt) {
+      rows.push({ label: 'Dealer P', value: f(pAt.dealerIv), color: '#a855f7' });
+      if (ctrl.curveArrows && (pAt.bidIv !== null || pAt.askIv !== null)) {
+        rows.push({ label: 'B/A P   ', value: `${f(pAt.bidIv)} / ${f(pAt.askIv)}`, color: '#d8b4fe' });
+      }
+    }
+    if (showPaperP && pAt?.paperIv !== null && pAt?.paperIv !== undefined) {
+      rows.push({ label: 'Paper P ', value: f(pAt.paperIv), color: '#ec4899' });
+    }
+    drawIsolatedTooltip(ctx, w, ph, hx, {
+      header: `K=${nearest.strike} · ${nearest.strike >= fwdRef ? 'Call OTM' : 'Put OTM'}`,
+      rows,
+    });
   }
   drawBoxSelectOverlay(ctx, boxSelect);
-  const f = (v: number | null | undefined) => (v !== null && v !== undefined ? `${(v * 100).toFixed(2)}%` : '--');
-  const cAt = contracts.find((c) => c.strike === nearest.strike && c.right === 'CALL');
-  const pAt = contracts.find((c) => c.strike === nearest.strike && c.right === 'PUT');
   return {
     readout: `K=${nearest.strike} · C ${f(cAt?.dealerIv)}/${f(cAt?.paperIv)} · P ${f(pAt?.dealerIv)}/${f(pAt?.paperIv)}`,
     bounds: { w, h, pw, ph, xMin: minK, xMax: maxK, yMin: minIv, yMax: maxIv },
@@ -1141,7 +1469,7 @@ export function renderTermChart(
     return { readout: '--', dots: [], bounds: null };
   }
 
-  const keys = FDV_KEYS.filter((k) =>
+  const keys = FDV_DISPLAY_KEYS.filter((k) =>
     isSeriesVisible(ctrl, `term:${k}`, ctrl.termWings || k === 'P30' || k === 'ATM' || k === 'C30'),
   );
   const vals: number[] = [];
@@ -1256,15 +1584,51 @@ export function renderTermChart(
 
   drawBoxSelectOverlay(ctx, boxSelect);
   let active = nodes[0]!;
+  let activeIdx = 0;
   if (hover?.active) {
     const hx = hover.normX * w;
     let bestDist = Infinity;
     nodes.forEach((n, i) => {
       const d = Math.abs(toX(nodeXs[i]!) - hx);
-      if (d < bestDist) { bestDist = d; active = n; }
+      if (d < bestDist) { bestDist = d; active = n; activeIdx = i; }
     });
   }
   const f = (v: number | null) => (v !== null ? `${(v * 100).toFixed(2)}%` : '--');
+  if (hover?.active) {
+    const keySet = new Set<FdvKey>(keys);
+    const rows: TooltipRow[] = [];
+    if (keySet.has('ATM')) {
+      rows.push({ label: 'ATM', value: f(active.deltas.ATM), color: FDV_COLORS.ATM });
+    }
+    const pairs: Array<[FdvKey, FdvKey]> = [
+      ['P40', 'C40'],
+      ['P30', 'C30'],
+      ['P20', 'C20'],
+      ['P10', 'C10'],
+    ];
+    for (const [pk, ck] of pairs) {
+      const hasP = keySet.has(pk);
+      const hasC = keySet.has(ck);
+      if (hasP && hasC) {
+        rows.push({
+          label: pk,
+          value: f(active.deltas[pk]),
+          color: FDV_COLORS[pk],
+          rightLabel: ck,
+          rightValue: f(active.deltas[ck]),
+          rightColor: FDV_COLORS[ck],
+        });
+      } else if (hasP) {
+        rows.push({ label: pk, value: f(active.deltas[pk]), color: FDV_COLORS[pk] });
+      } else if (hasC) {
+        rows.push({ label: ck, value: f(active.deltas[ck]), color: FDV_COLORS[ck] });
+      }
+    }
+    drawIsolatedTooltip(ctx, w, ph, toX(nodeXs[activeIdx]!), {
+      header: `${active.expiry} (${active.dteDays}d)`,
+      rows,
+    });
+  }
   return {
     readout: `${active.expiry} (${active.dteDays}d) · P30 ${f(active.deltas.P30)} · ATM ${f(active.deltas.ATM)} · C30 ${f(active.deltas.C30)}`,
     dots,

@@ -185,8 +185,12 @@ export function computeNextCollectorWakeMs(nowMs: number, hasFutuOAuth: boolean)
 
 /**
  * Builds SPXW OCC option contract codes WITHOUT the `O:` prefix (required by Yehangshe `option-quotes` channel).
+ * Subscribes paired Call+Put strikes in `[-15..+15]` (for Put-Call Parity + ITM Liquidity) and dense OTM wings
+ * (`-85..-20` Puts, `+20..+70` Calls) for clean P10..C10 coverage without wasting slots on deep ITM quotes.
  */
-const SMART_0DTE_STRIKE_OFFSETS = [-65, -40, -25, -15, -10, -5, 0, 5, 10, 15, 25, 40, 65] as const;
+const PAIRED_ATM_STRIKE_OFFSETS = [-15, -10, -5, 0, 5, 10, 15] as const;
+const OTM_PUT_WING_OFFSETS = [-85, -70, -55, -45, -35, -30, -25, -20] as const;
+const OTM_CALL_WING_OFFSETS = [20, 25, 30, 35, 45, 55, 70] as const;
 
 export function buildSpxw0dteContracts(
   expiryDate: string,
@@ -198,12 +202,23 @@ export function buildSpxw0dteContracts(
   const yymmdd = `${m[1]!.slice(2)}${m[2]!}${m[3]!}`;
   const centerStrike = Math.round(centerSpot / 5) * 5;
   const contracts: string[] = [];
-  for (const offset of SMART_0DTE_STRIKE_OFFSETS) {
+  const encodeOcc = (k: number, right: 'C' | 'P') =>
+    `SPXW${yymmdd}${right}${String(Math.round(k * 1000)).padStart(8, '0')}`;
+
+  for (const offset of OTM_PUT_WING_OFFSETS) {
     const k = centerStrike + offset;
-    if (k <= 0) continue;
-    const strikePad = String(Math.round(k * 1000)).padStart(8, '0');
-    contracts.push(`SPXW${yymmdd}C${strikePad}`);
-    contracts.push(`SPXW${yymmdd}P${strikePad}`);
+    if (k > 0) contracts.push(encodeOcc(k, 'P'));
+  }
+  for (const offset of PAIRED_ATM_STRIKE_OFFSETS) {
+    const k = centerStrike + offset;
+    if (k > 0) {
+      contracts.push(encodeOcc(k, 'C'));
+      contracts.push(encodeOcc(k, 'P'));
+    }
+  }
+  for (const offset of OTM_CALL_WING_OFFSETS) {
+    const k = centerStrike + offset;
+    if (k > 0) contracts.push(encodeOcc(k, 'C'));
   }
   return contracts;
 }

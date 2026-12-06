@@ -124,6 +124,7 @@ interface NbboQuote {
   askSize: number;
   eventTsMs: number;
   recvTsMs: number;
+  spotAtRecv?: number;
 }
 
 interface FlowRecentEvent {
@@ -1112,6 +1113,7 @@ export class MarketCollectorDO {
         this.subscribedContracts = [];
         this.subscribedCenterStrike = null;
       }
+      this.nbboBook.clear();
       return;
     }
 
@@ -1121,7 +1123,7 @@ export class MarketCollectorDO {
     if (
       this.frontExpiry === etDate &&
       this.subscribedCenterStrike !== null &&
-      Math.abs(center - this.subscribedCenterStrike) < 15 &&
+      Math.abs(center - this.subscribedCenterStrike) < 10 &&
       this.subscribedContracts.length > 0
     ) {
       return;
@@ -1143,6 +1145,10 @@ export class MarketCollectorDO {
             contracts: toUnsub,
           }),
         );
+        for (const occ of toUnsub) {
+          this.nbboBook.delete(occ);
+          this.nbboLastArchived.delete(occ);
+        }
       }
       if (toSub.length > 0) {
         ws.send(
@@ -1281,6 +1287,7 @@ export class MarketCollectorDO {
           askSize,
           eventTsMs,
           recvTsMs,
+          spotAtRecv: this.latestSpot ?? undefined,
         });
         const prevArch = this.nbboLastArchived.get(parsed.occNoPrefix);
         const priceChanged = !prevArch || prevArch.bid !== bid || prevArch.ask !== ask;
@@ -1874,9 +1881,21 @@ export class MarketCollectorDO {
     let latestNbboEventMs = now;
     let latestNbboRecvMs = now;
 
+    const activeSubSet =
+      this.subscribedContracts.length > 0 ? new Set(this.subscribedContracts) : null;
+
     for (const q of this.nbboBook.values()) {
       if (q.expiry !== expiry) continue;
-      if (now - q.recvTsMs > 180_000) continue;
+      if (activeSubSet && !activeSubSet.has(q.occNoPrefix)) continue;
+      const quoteAgeMs = now - q.recvTsMs;
+      if (quoteAgeMs > 45_000) continue;
+      if (
+        q.spotAtRecv !== undefined &&
+        quoteAgeMs > 8_000 &&
+        Math.abs(spot - q.spotAtRecv) > 4
+      ) {
+        continue;
+      }
       if (!(q.bid > 0 && q.ask > 0 && q.ask > q.bid)) continue;
       if (q.eventTsMs > latestNbboEventMs) latestNbboEventMs = q.eventTsMs;
       if (q.recvTsMs > latestNbboRecvMs) latestNbboRecvMs = q.recvTsMs;
