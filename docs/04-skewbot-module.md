@@ -89,7 +89,7 @@ flowchart LR
   1. **`dealerIv`（做市商中间价 IV）**：**严格要求严格双边报价**（`bidPrice > 0 && askPrice > bidPrice`），取 `(bid + ask) / 2` 反解；零买价（Zero-Bid）或倒挂/锁盘合约一律记为 `null`。
   2. **`bidIv` / `askIv`**：分别按 `bidPrice`（> 0 时）和 `askPrice`（`> bidPrice` 时）反解买卖边界 IV。
   3. **`paperIv`（严格因果单腿 EWMA 成交流 IV）**：
-     - DO 入流阶段过滤 `kind === 'package'`、`leg_count > 1`、`strategy != null` 或 `contains_stock_leg` 的多腿/跨期脏成交。
+     - DO 通过 `filter: { tickers }` 订阅 `SPX/SPXW/SPXO/VIX/VIXW/QQQ` 与 `spotWatchlist` 全到期日及单/多腿（`order`+`package`）全量归档至 R2；在进入 Skewbot 消费端时通过 `classifyYehangsheFlowRow` 精确按 OCC `root === 'SPXW'` 与当日 0DTE 校验（排除月期权 `SPX`/`SPXO` 与 `SPXL`/`SPXS`/`SPXT`/`SPXU` 等杠杆 ETF 误匹配），并过滤 `kind === 'package'`、`leg_count > 1`、非 `'single'` 的 `strategy` 及 `contains_stock_leg` 多腿脏成交。
      - 每笔净单腿成交到达时，用当时同步 `effSpot` 反解成交隐含波动率，计算相对报价让利溢价 $\text{edge}_0 = \sigma_{\text{txn}} - \sigma_{\text{dealer}}$，按 **半衰期 60 秒（`PAPER_HALF_LIFE_MS = 60_000`）** 衰减更新每合约账本 `(W_k, S_k)`：
        $$\text{edge}_{\text{ewma}} = \frac{S_k}{W_k + w_{\text{prior}}}, \quad w_{\text{prior}} = 8,\quad \sigma_{\text{paper}}(K,t) = \sigma_{\text{dealer}}(K,t) + \text{edge}_{\text{ewma}}(K,t)$$
      - **严禁无流回退**：若当日无有效单腿成交或账本权重衰减至可忽略（`< 1e-6`），所有 `paperIv` 与下游 `Paper Tilt` / `Richness` / `Paper Flex` 一律返回 **`null`**（绝不退化用 `lastPrice` 或 Dealer 中价伪造）。

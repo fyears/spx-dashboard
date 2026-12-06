@@ -10,7 +10,7 @@ Flow Pulse 是专用于 SPX 0DTE 盘中主动买盘/卖盘脉冲检测与趋势/
 
 ```mermaid
 flowchart LR
-  STREAM["YHS /v1/flow/stream\n0DTE 逐笔成交流"] --> AGG["DO onFast5sTick（每 5s）\n生成 FlowGeneration 帧\n滚动保留 16m / 最多 180 帧"]
+  STREAM["YHS /v1/flow/stream\nfilter.tickers 全到期/单多腿入 R2\nDO 过滤 SPXW 0DTE 单腿"] --> AGG["DO onFast5sTick（每 5s）\n生成 FlowGeneration 帧\n滚动保留 16m / 最多 180 帧"]
   AGG --> SAN["sanitizeCausalGenerations\n剔除昨收价污染首帧\n+ 预热门限校验"]
   SAN --> GATES["四门评分引擎 calculate_flow_pulse\nG1(30) + G2(25) + G3(25) + G4(20)"]
   GATES --> SM["三分支状态机\nBranch A（逆势反转）\nBranch B（顺势点火）\nBranch C（微结构共振评级）"]
@@ -91,7 +91,7 @@ flowchart LR
 
 ### 4.2 追踪器、UI 组件与回放（[shared/flowPulse/tracker.ts](../shared/flowPulse/tracker.ts) & `src/flowPulse/*`）
 - **`FlowEventTracker` 与分发持久化机制**：
-  - `server/collectorDo.ts` 每 5s 在内存中计算 `calculate_flow_pulse` 结果，直接通过 WebSocket `'flow'` 通道向客户端广播 `{ type: 'flow_pulse', result, eventTsMs, recvTsMs }`（当前架构下 Flow Pulse 信号结果**不单独写入专用 D1 表**，而是借助 **`ARCHIVE_R2` 流式归档 `flow/` 前缀**保存完整上游期权成交流原始字段，用于离线精确重演验证）。
+  - `server/collectorDo.ts` 通过 `/v1/flow/stream` `filter.tickers` 订阅 `SPX/SPXW/SPXO/VIX/VIXW/QQQ` 与 `spotWatchlist` 全到期日及单/多腿订单流归档至 **`ARCHIVE_R2` `flow/` 前缀**（保留完整上游原始字段用于离线重演）；进入 Flow Pulse 内存状态前经 `classifyYehangsheFlowRow` 严格筛选 `root === 'SPXW'` 当日 0DTE 单腿成交（排除月期权、多腿 `package` 与杠杆 ETF），每 5s 计算 `calculate_flow_pulse` 并通过 WS `'flow'` 通道广播 `{ type: 'flow_pulse', result, eventTsMs, recvTsMs }`（信号结果不单独写 D1）。
   - `FlowEventTracker` 在内存与前端视图侧维护信号状态切换生命周期、5 分钟同桶去重与实时事件列表。
 - **前端可视化与交互**：
   - [src/flowPulse/panelUi.ts](../src/flowPulse/panelUi.ts)：左侧/侧边 Flow Pulse 实时仪表盘与 G1–G4 评分明细卡片。

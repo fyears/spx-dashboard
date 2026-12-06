@@ -223,6 +223,124 @@ export function isNonOhlcStockTradeRow(row: Record<string, unknown>): boolean {
   return false;
 }
 
+export const FLOW_CORE_TICKERS = ['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'QQQ'] as const;
+const MAX_FLOW_FILTER_TICKERS = 50;
+const FLOW_TICKER_RE = /^[A-Z][A-Z0-9.-]{0,9}$/;
+
+/**
+ * Builds the deduplicated `filter.tickers` list for Yehangshe `/v1/flow/stream`
+ * (core index/volatility/ETF roots plus account `spotWatchlist`, capped at 50 items).
+ */
+export function buildYehangsheFlowFilterTickers(spotWatchlist: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const clean = raw.trim().toUpperCase();
+    if (!clean || !FLOW_TICKER_RE.test(clean) || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  for (const core of FLOW_CORE_TICKERS) add(core);
+  for (const tk of spotWatchlist) add(tk);
+  return out.slice(0, MAX_FLOW_FILTER_TICKERS);
+}
+
+/**
+ * Builds the Yehangshe `/v1/flow/stream` subscription message using `filter: { tickers }`
+ * (without `expirations` or `kind` filters so all expirations and multi-leg packages are archived).
+ */
+export function buildYehangsheFlowSubscribeMessage(
+  spotWatchlist: readonly string[],
+  id = 'do-flow',
+): {
+  type: 'subscribe';
+  id: string;
+  channel: 'flow';
+  filter: { tickers: string[] };
+} {
+  return {
+    type: 'subscribe',
+    id,
+    channel: 'flow',
+    filter: {
+      tickers: buildYehangsheFlowFilterTickers(spotWatchlist),
+    },
+  };
+}
+
+/**
+ * Expands subscribed filter tickers into the upstream `row.ticker` / OCC root lookup set
+ * (e.g. `SPXW` flow rows report `ticker: "SPX"` and `VIXW` rows report `ticker: "VIX"`).
+ */
+export function buildYehangsheFlowWatchedSet(filterTickers: readonly string[]): Set<string> {
+  const set = new Set<string>();
+  for (const raw of filterTickers) {
+    const clean = raw.trim().toUpperCase();
+    if (clean) set.add(clean);
+  }
+  if (set.has('SPXW')) set.add('SPX');
+  if (set.has('VIXW')) set.add('VIX');
+  return set;
+}
+
+export interface ClassifiedYehangsheFlowRow {
+  watched: boolean;
+  archiveTicker: string;
+  occParsed: ReturnType<typeof parseOccContract>;
+  entersSpx0dteAnalytics: boolean;
+}
+
+/**
+ * Classifies an incoming `/v1/flow/stream` row using exact ticker and OCC root matching
+ * (avoiding substring matches such as `SPXL`/`SPXS`/`SPXT`/`SPXU`) and gates Skewbot /
+ * Flow Pulse accumulation strictly to clean single-leg `SPXW` 0DTE orders.
+ */
+export function classifyYehangsheFlowRow(
+  row: Record<string, unknown>,
+  activeDate: string,
+  watchedSet: ReadonlySet<string>,
+): ClassifiedYehangsheFlowRow {
+  const rowTicker = String(row.ticker ?? '').trim().toUpperCase();
+  const contractSym = String(row.contract_symbol ?? '').trim().toUpperCase();
+  const occParsed = contractSym ? parseOccContract(contractSym) : null;
+  const occRoot = occParsed?.root ?? '';
+
+  const watched =
+    (rowTicker !== '' && watchedSet.has(rowTicker)) ||
+    (occRoot !== '' && watchedSet.has(occRoot));
+
+  let archiveTicker: string;
+  if (rowTicker === 'SPX' || rowTicker === 'SPXW' || occRoot === 'SPX' || occRoot === 'SPXW') {
+    archiveTicker = 'SPX';
+  } else if (rowTicker === 'SPXO' || occRoot === 'SPXO') {
+    archiveTicker = 'SPXO';
+  } else if (rowTicker === 'VIX' || rowTicker === 'VIXW' || occRoot === 'VIX' || occRoot === 'VIXW') {
+    archiveTicker = 'VIX';
+  } else {
+    archiveTicker = rowTicker || occRoot || 'ALL';
+  }
+
+  const isSpxwRoot = occParsed ? occParsed.root === 'SPXW' : rowTicker === 'SPXW';
+  const rowExp = String(row.expiration ?? occParsed?.expiry ?? '').trim();
+  const kindLower = String(row.kind ?? '').trim().toLowerCase();
+  const stratLower = String(row.strategy ?? '').trim().toLowerCase();
+  const isDirtyMultileg =
+    kindLower === 'package' ||
+    Number(row.leg_count ?? 0) > 1 ||
+    (stratLower !== '' && stratLower !== 'single') ||
+    Boolean(row.contains_stock_leg);
+
+  const entersSpx0dteAnalytics =
+    watched && isSpxwRoot && rowExp !== '' && rowExp === activeDate && !isDirtyMultileg;
+
+  return {
+    watched,
+    archiveTicker,
+    occParsed,
+    entersSpx0dteAnalytics,
+  };
+}
+
 function emptyDailyStats(date: string): DailyCollectorStats {
   return {
     date,
@@ -420,6 +538,10 @@ export class MarketCollectorDO {
   private flowPulseGenerations: FlowGeneration[] = [];
   private flowEventsSinceLastGen = 0;
   private latestFlowPulseResult: FlowPulseResult | null = null;
+  private subscribedFlowTickers: string[] = buildYehangsheFlowFilterTickers(DEFAULT_SPOT_WATCHLIST);
+  private subscribedFlowWatchedSet: Set<string> = buildYehangsheFlowWatchedSet(
+    this.subscribedFlowTickers,
+  );
 
   // 1m Straddle & Heatmap & GEX state
   private lastStraddleMinuteSec = 0;
@@ -569,6 +691,11 @@ export class MarketCollectorDO {
     return best;
   }
 
+  private refreshFlowSubscriptionSets(): void {
+    this.subscribedFlowTickers = buildYehangsheFlowFilterTickers(this.spotWatchlist);
+    this.subscribedFlowWatchedSet = buildYehangsheFlowWatchedSet(this.subscribedFlowTickers);
+  }
+
   private async reloadAccountConfig(force = false): Promise<void> {
     const now = Date.now();
     if (!force && now - this.accountLoadedAtMs < 60_000) return;
@@ -587,6 +714,7 @@ export class MarketCollectorDO {
       this.futuRestSyncDetail = 'Futu OAuth 未授权';
       this.spotWatchlist = [...DEFAULT_SPOT_WATCHLIST];
       this.heatmapWatchlist = [...DEFAULT_HEATMAP_WATCHLIST];
+      this.refreshFlowSubscriptionSets();
       return;
     }
     const secret = this.getMasterSecret();
@@ -631,6 +759,7 @@ export class MarketCollectorDO {
       this.spotWatchlist = [...DEFAULT_SPOT_WATCHLIST];
       this.heatmapWatchlist = [...DEFAULT_HEATMAP_WATCHLIST];
     }
+    this.refreshFlowSubscriptionSets();
   }
 
   private async ensurePrevCloseAndSkewbotHydrated(etDate: string): Promise<void> {
@@ -1399,7 +1528,8 @@ export class MarketCollectorDO {
             : raw instanceof ArrayBuffer
               ? raw.byteLength
               : 0;
-        this.dailyStats.estEgressBytes += byteLen;
+        // Yehangshe's 20 GB/day (4009) egress cap applies only to /v1/stream, not /v1/flow/stream.
+        // Keep flowEgressBytes separate so flow traffic does not falsely trip DAILY_LIMITS.estEgressLimitBytes.
         this.flowEgressBytes += byteLen;
         if (typeof raw === 'string') {
           this.handleYehangsheFlowMessage(raw, recvTsMs);
@@ -1453,24 +1583,22 @@ export class MarketCollectorDO {
       const targetDate = formatEtDate(recvTsMs) || this.flowSubEtDate;
       this.flowSubEtDate = targetDate;
       this.flowWsState = 'connected';
-      this.flowWsDetail = `Subscribed SPX/SPXW ${targetDate}`;
+      const subMsg = buildYehangsheFlowSubscribeMessage(this.spotWatchlist, 'do-flow');
+      this.subscribedFlowTickers = subMsg.filter.tickers;
+      this.subscribedFlowWatchedSet = buildYehangsheFlowWatchedSet(this.subscribedFlowTickers);
+      this.flowWsDetail = `Subscribed flow (${this.subscribedFlowTickers.length} tickers, all exp/kinds)`;
       try {
-        ws.send(
-          JSON.stringify({
-            type: 'subscribe',
-            id: 'do-flow',
-            channel: 'flow',
-            tickers: ['SPX'],
-            expirations: [targetDate],
-            kind: 'order',
-          }),
-        );
+        ws.send(JSON.stringify(subMsg));
       } catch {
         // ignore send error
       }
       return;
     }
-    if (typeStr === 'subscribed' || typeStr === 'unsubscribed' || typeStr === 'pong') {
+    if (typeStr === 'subscribed' || typeStr === 'unsubscribed' || typeStr === 'pong' || typeStr === 'resync') {
+      return;
+    }
+    if (typeStr === 'subscribe_rejected') {
+      this.flowWsDetail = `Subscribe rejected: ${String(msg.reason ?? 'unknown')}`.slice(0, 140);
       return;
     }
     if (typeStr === 'ping') {
@@ -1500,16 +1628,8 @@ export class MarketCollectorDO {
     const activeDate = this.flowSubEtDate || formatEtDate(recvTsMs);
     for (const row of rows) {
       if (!row || typeof row !== 'object') continue;
-      const rowTicker = String(row.ticker ?? '').toUpperCase();
-      const contractSym = String(row.contract_symbol ?? '').toUpperCase();
-      const isSpxFlow =
-        rowTicker === 'SPX' ||
-        rowTicker === 'SPXW' ||
-        contractSym.includes('SPXW') ||
-        contractSym.includes('SPX');
-      const isWatched =
-        isSpxFlow || this.spotWatchlist.some((t) => t.trim().toUpperCase() === rowTicker);
-      if (!isWatched) continue;
+      const classified = classifyYehangsheFlowRow(row, activeDate, this.subscribedFlowWatchedSet);
+      if (!classified.watched) continue;
 
       const prem = Number(row.premium_usd ?? 0);
       if (!Number.isFinite(prem) || prem <= 0) continue;
@@ -1524,7 +1644,7 @@ export class MarketCollectorDO {
       this.dailyStats.flowRowsArchived += 1;
       this.pushArchiveEntry(
         'flow',
-        isSpxFlow ? 'SPX' : rowTicker,
+        classified.archiveTicker,
         {
           ...row,
           event_ts_ms: eventTsMs,
@@ -1534,18 +1654,8 @@ export class MarketCollectorDO {
         recvTsMs,
       );
 
-      // Only clean single-leg SPX 0DTE flow enters Skewbot Taker/Txn Flex and SPX Flow Pulse accumulators
-      const occParsed = contractSym ? parseOccContract(contractSym) : null;
-      const rowExp = String(row.expiration ?? occParsed?.expiry ?? '');
-      if (!isSpxFlow || (rowExp && rowExp !== activeDate)) {
-        continue;
-      }
-      const isDirtyMultileg =
-        String(row.kind ?? '').toLowerCase() === 'package' ||
-        Number(row.leg_count ?? 0) > 1 ||
-        Boolean(row.strategy) ||
-        Boolean(row.contains_stock_leg);
-      if (isDirtyMultileg) {
+      // Only clean single-leg SPXW 0DTE flow enters Skewbot Taker/Txn Flex and SPX Flow Pulse accumulators
+      if (!classified.entersSpx0dteAnalytics) {
         continue;
       }
 
@@ -1555,8 +1665,8 @@ export class MarketCollectorDO {
       const contracts = Math.max(0, Number(row.contracts ?? 0) || 0);
 
       let strike = Number(row.max_strike_usd ?? row.min_strike_usd ?? 0);
-      if (!(strike > 0) && occParsed) {
-        strike = occParsed.strike;
+      if (!(strike > 0) && classified.occParsed) {
+        strike = classified.occParsed.strike;
       }
       if (!Number.isFinite(strike) || strike <= 0) continue;
 

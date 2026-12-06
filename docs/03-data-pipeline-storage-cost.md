@@ -76,7 +76,7 @@ flowchart LR
     R2Curated["Silver/Gold curated: 9 D1 确定性流 + curated/{nbbo,flow,ticks} + _manifests/"]
   end
 
-  YHS_WS -->|"04:00-20:05 ET: SPX/股票/29合约NBBO/0DTE Flow"| DO
+  YHS_WS -->|"04:00-20:05 ET: SPX/股票/29合约NBBO/多标的·全到期 Flow"| DO
   YHS_REST -->|"09:31-16:15 ET: 5m Heatmap + 开收盘 GEX"| DO
   FUTU_WS -->|"19:58-04:02 ET: 夜盘 SPY/QQQ/ES/NQ/个股"| DO
   FUTU_REST -->|"5m 增量 ES/NQ/SPX/NDX + 16:05 EOD 日线/映射"| DO
@@ -108,7 +108,7 @@ flowchart LR
 | **ETF & 个股 1m**（`SPY/QQQ` + Watchlist + 任意个股） | **双源协同** | YHS WS `stock-trades` & REST `ohlc`/`bars`；Futu WS `quote`/`ticker` & REST `ext=[1,2]` | DO / `/api/futu/ws` / `StockFeed` | **YHS 覆盖 04:00–20:05 ET**（盘前+常规+盘后，0 credits WS）；**Futu `ext=2` 独占 20:00–04:00 ET 美股夜盘** |
 | **官方日线**（`ktype=2`） | **Futu（6 标的）+ YHS（SPX/SPY/QQQ/个股）** | REST | DO EOD (`16:05–16:45 ET`) / `/api/daily` | 双源共享 `bars (ktype=2)`；均统一对齐至美东零点（`etDateToMidnightEpochSec`）以主键去重 |
 | **SPXW 0DTE 29 合约实时 NBBO** | **Yehangshe 独占** | WS (`/v1/stream` 频道 `option-quotes`) | DO RTH (`09:28–16:02 ET`) | 0 credits 实时推流驱动 DO Skewbot（5s 帧）与 DO 1m ATM Straddle；**全量原始 NBBO 仅入 R2** |
-| **SPX 0DTE 期权订单流**（Taker / Sweep） | **Yehangshe 独占** | WS (`/v1/flow/stream` 频道 `flow`) | DO RTH (`09:28–16:02 ET`) | 0 credits `kind="order"` 推流驱动 Flow Pulse 四门评分与 Skewbot `paperIv`/`Taker`；**全量订单流仅入 R2** |
+| **多标的·全到期期权订单流**（单腿 + 多腿） | **Yehangshe 独占** | WS (`/v1/flow/stream` 频道 `flow`, `filter.tickers`) | DO RTH (`09:28–16:02 ET`) | 0 credits 订阅 `SPX/SPXW/SPXO/VIX/VIXW/QQQ` + `spotWatchlist` 全到期日及 `order`+`package` 全量落 R2；DO 内存仅取 `SPXW` 0DTE 单腿驱动 Flow Pulse 与 Skewbot `paperIv` |
 | **Dealer Heatmap 5m Top-20** | **Yehangshe 独占** | REST (`/v1/derived/heatmap/{ticker}/snapshot` & `/history`) | DO 60s 轮询（每 5m 边界）/ 手动或脚本回填 | 1 credit/snapshot（`ETag` 304 与 503 为 0 credit）；10 credits/非空历史页 |
 | **开盘/收盘 1m Dealer GEX** | **Yehangshe 独占** | REST (`dealer-gex/{ticker}/history-1m` & `/live`) | DO `09:32–16:15` & `16:00–16:08 ET` / 手动接口 | 开盘 GEX DO 调 `history-1m`（10 credits），收盘 GEX 调 `/live`（1 credit） |
 | **1m ATM 0DTE Straddle 历史补录 & Node 录制** | **Futu（补录/Node）+ YHS NBBO（DO 实时）** | Futu REST (`history-kline`, `stock-quote`)；DO NBBO 内存聚合 | DO 60s（SPX）/ `/api/straddle/{fill,live,record-live}` | Futu 实时录制走 `stock-quote`（不扣 `history-kline` 唯一标的额度）；历史补录走期权合约 `history-kline` |
@@ -131,7 +131,7 @@ flowchart LR
 | 窗口 / 状态函数 | 美东时间范围（ET） | 适用日 | 触发动作 |
 | --- | --- | --- | --- |
 | `isYehangsheHours` (`EXTENDED`/`RTH`) | `04:00:00 – 20:05:59` | 交易日 | DO 唤醒；直连 YHS `/v1/stream`（`index-price` + `stock-trades`）；断开 Futu Overnight WS |
-| `isRth` (`RTH`) | `09:28:00 – 16:02:59` | 交易日 | 叠加订阅 YHS `option-quotes`（29 个 SPXW 0DTE 合约）+ 开启 YHS `/v1/flow/stream` + 每分钟写 SPX ATM Straddle + 5s 计算 Skewbot/FlowPulse |
+| `isRth` (`RTH`) | `09:28:00 – 16:02:59` | 交易日 | 叠加订阅 YHS `option-quotes`（29 个 SPXW 0DTE 合约）+ 开启 YHS `/v1/flow/stream`（`filter.tickers` 含 `SPX/SPXW/SPXO/VIX/VIXW/QQQ`+Watchlist 全到期单/多腿）+ 每分钟写 SPX ATM Straddle + 5s 计算 Skewbot/FlowPulse |
 | `isHeatmapWindow` | `09:31:00 – 16:15:59` | 交易日 | DO 按 5m 边界错峰抓取 `heatmapWatchlist` 12 标的快照（带 15s 归档偏移 `nowMs - 15_000`） |
 | 开盘 / 收盘 Dealer GEX | `09:32 – 16:15`（开）<br>`16:00 – 16:08`（收） | 交易日 | DO 每 60s 批量补全当日尚无记录的标（开盘每批最多 3 标，收盘最多 4 标） |
 | `isFutuOvernight` (`OVERNIGHT`) | `00:00 – 04:02`（早）<br>`19:58 – 23:59`（次日为交易日） | 美股交易夜 | 若已授权 Futu OAuth：DO 保持唤醒并连 Futu WS（`SPY/QQQ/ES/NQ`+个股）；否则 DO 休眠 |
@@ -143,7 +143,7 @@ flowchart LR
 ### 3.2 长期流式连接（Durable Object）
 [`server/collectorDo.ts`](../server/collectorDo.ts) 在活跃期维持以下长连：
 1. **Yehangshe `/v1/stream`**：优先用 `fetch` 携带 `Authorization: Bearer <key>` + `Sec-WebSocket-Extensions: permessage-deflate` 发起 101 升级；失败则回退 `POST /v1/stream/token` 换取 10 分钟短期令牌以子协议 `['dataplus-v1', token]` 连接。对 `stock-trades` 频道执行 `isNonOhlcStockTradeRow` 前置过滤（丢弃 `canceled`/`cancelled` 及非 OHLC 合规的 SIP 字符串成交条件如 `W`/`P`/`Z`/`U`/`4`/`7`/`V`/`B`/`G`/`H`/`C`/`N`/`R`/`M`/`Q`/`6`/`9`，保留数值条件 `1`/`115`），再经 `WsBarAggregator` 严格因果待确认门控（`ingestTickWithStatus`）拦截孤立异常坏点并阻止未确认坏点向前端 `/api/ws/live` 广播。RTH 内按当前 `latestSpot` 选取非对称核心平值双边 `[-15, -10, -5, 0, +5, +10, +15]`（14 档）+ OTM Put 翅膀 `[-85, -70, -55, -45, -35, -30, -25, -20]`（8 档）+ OTM Call 翅膀 `[+20, +25, +30, +35, +45, +55, +70]`（7 档）= **29 个 SPXW 0DTE 合约**；当现货偏离中心行权价 `>= 10 pt` 时增量退订旧合约并从 `nbboBook`/`nbboLastArchived` 立即清除退订键，同时在 `onFast5sTick` 中剔除非活跃集合、超过 `45s` 未更新或现货已偏移 `> 4 pt && > 8s` 的过期滞留报价，并在非 RTH 自动清空 `nbboBook`。
-2. **Yehangshe `/v1/flow/stream`**：仅 RTH 连接，订阅 `channel: 'flow', tickers: ['SPX'], expirations: [today], kind: 'order'`。
+2. **Yehangshe `/v1/flow/stream`**：仅 RTH 连接，通过 `filter: { tickers }`（上限 50 个标的）订阅 `['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'QQQ']` + `spotWatchlist`（不设 `expirations` 与 `kind` 过滤，覆盖全部到期日与 `order` 单腿/`package` 多腿）。接收端按精确 `row.ticker` 与 OCC `parseOccContract` 根代码分类校验（杜绝 `SPXL`/`SPXS`/`SPXT`/`SPXU` 子串误匹配），分别归档至 R2 `flow/{SPX,SPXO,VIX,...}/`；DO 内存侧仅放行 `root === 'SPXW'` 且当日到期（0DTE）的非多腿单笔（`strategy` 为空或 `'single'`）进入 Skewbot 与 Flow Pulse 引擎。
 3. **Futu Overnight WS**：仅在 `isFutuOvernight && hasFutuOAuth` 时开启，订阅 `['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain']` 及 `spotWatchlist` 中全部个股的 `quote` 与 `ticker`。
 4. **DO Hibernation WS Hub (`/api/ws/live`)**：面向浏览器提供 `ticks`, `skewbot`, `flow`, `heatmap`, `status` 五频道广播。配置 `WebSocketRequestResponsePair('ping', 'pong')` 使浏览器保活心跳完全不唤醒 DO JS 线程。
 
@@ -203,7 +203,7 @@ flowchart LR
 | 流名称 | 涵盖标的 | 采集频率与过滤规则 | 最终落地内容（JSON 行） |
 | --- | --- | --- | --- |
 | `nbbo` | `SPX`（由 `SPXW` 归一） | RTH 实时流，仅当 `bid/ask` 变化或距上次归档 `>= 250ms` 时落缓冲 | 29 合约精确 `c` (OCC), `b`, `a`, `m`, `bs`, `as`, `event_ts_ms`, `recv_ts_ms` |
-| `flow` | `SPX` + Watchlist | RTH `/v1/flow/stream` 全量 `premium_usd > 0` 订单流逐条落缓冲 | 完整上游订单流原始字段 + `event_ts_ms`, `recv_ts_ms` |
+| `flow` | `SPX`（含 `SPXW`）、`SPXO`、`VIX`（含 `VIXW`）、`QQQ` + Watchlist | RTH `/v1/flow/stream` 经 `filter.tickers` 订阅全到期单/多腿（`order`+`package`）并按精确 OCC 根归类后逐条落缓冲 | 完整上游订单流原始字段（单腿与多腿组合）+ `event_ts_ms`, `recv_ts_ms` |
 | `ticks` | `SPX` + Watchlist + 夜盘期货 | 逐笔 Spot / Stock / Future Tick 全量入缓冲（孤立毛刺标 `outlier_filtered: true` 留痕审计） | `ticker`, `symbol`, `price`, `size`, `outlier_filtered?`, `event_ts_ms`, `recv_ts_ms` |
 | `heatmap` | `heatmapWatchlist`（12 标的） | 每 5m 抓取到新快照时全量落缓冲 | 原始 `{ strike, gex }[]` 明文明细 + `spot_usd` + 双时态 |
 | `skewbot` | `SPX` | RTH 每 5s 同步落缓冲 | 完整 `SkewbotSeriesPoint`（含 `fdvRaw/Smoothed`, `tilt`, `flex`, `shear`, `liquidity`, `flow`, 15s 快照） |
@@ -262,7 +262,7 @@ flowchart LR
 
 1. **WebSocket 流式通道（`0 credits`）**：
    - DO 连接 `/v1/stream`（`index-price` + `stock-trades` + RTH 29 个 `option-quotes`）与 `/v1/flow/stream` 均 **消耗 0 credits**。
-   - **唯一硬约束是出口带宽**：夜航社上游存在每日 **20 GB** 出口流量限制（超限返回错误码 `4009`）；DO 侧在 [`server/collectorDo.ts`](../server/collectorDo.ts) 主动设置了 `estEgressLimitBytes = 15 GB / 日`（15 × 1024³）安全熔断线，并统计精确消息字节数（含 `streamEgressBytes` / `flowEgressBytes`）。遇到 `4409`（连接限流）自动退避 `30s`。
+   - **出口带宽上限与隔离**：夜航社上游每日 **20 GB** 出口流量限制（关闭码 `4009`）仅适用于 `/v1/stream`，`/v1/flow/stream` 不受 `4009` 字节封顶；DO 侧 [`server/collectorDo.ts`](../server/collectorDo.ts) 仅将 `/v1/stream` 消息计入 `dailyStats.estEgressBytes`（安全熔断线 `estEgressLimitBytes = 15 GB / 日`，15 × 1024³），`flowEgressBytes` 单独观测统计以免 Flow 高峰流量误触发整日休眠熔断。遇到 `4409`（连接限流）自动退避 `30s`。
 2. **DO 后台自动 REST 轮询（默认 12 标的 vs 精简 3 标的）**：
    - **5m Heatmap Snapshot**：RTH `09:35–16:00 ET` 共 `78` 个 5m 桶 × `1 credit`（有 `ETag` 保护，未更新 `304` 与 `503` 为 `0 credit`）= **`78 units / 标的·日`**。
      - 12 标的：`12 × 78 = 936 units / 日`（约 `19,656 units / 月`）。
@@ -306,7 +306,7 @@ flowchart LR
 | **Paper 侧 1m 指标（Flow 柱替代）** | **`flow.contract_bars`**<br>(`/v1/flow/contracts/{contract_symbol}/bars`) | **约 90 天**；`1 unit / 页`（上限 100 行） | **不可用于 1m Skewbot** | 实测返回为 **5 分钟固定桶**（如 `14:30–14:35`），0DTE 在 5 分钟内的标的 Delta 价格漂移远大于盘口微结构溢价，无法适配 [shared/skewbotMath.ts](../shared/skewbotMath.ts) 60s 半衰期 EWMA，且不提供 `kind=order` 过滤参数。 |
 | **Paper 侧（逐笔高精度）** | **`options.contract_prints`** / **`contract_trade_greeks`** | 最长可达 **3 年**（以 `available_dates` 为准）；单次限 `1 小时`；**每 5 笔 1 unit** | **小范围大单研究可行；全天回测财务不可行** | 实测 SPX 0DTE 活跃合约单日合计 `70 万 ~ 83 万` 笔成交，拉 1 个完整交易日需 **`14万 ~ 16.6万 units`**，超过 Pro 月度 `100,000 units` 总配额。 |
 | **Paper 侧（Flow 逐笔聚合）** | **`flow.trades`**<br>(`/v1/flow/trades`) | **约 90 天**；`limit=25`，`1 unit / 页`，`flow` 域并发上限 **1** | **仅限高门槛大单筛选**（全量翻页不可行） | `12-04 15:00` 单小时就有 `10.1 万` 条 0DTE 订单，全天约 `40–60 万` 条；全量翻页需 `1.6万–2.4万 units` 且受 60 RPM 限速耗时数小时。 |
-| **完整双轨实时流（Dealer + Paper）** | **DO WebSocket 长期录制**<br>(`/v1/stream` + `/v1/flow/stream` -> D1 `skewbot_points` & R2 `curated/{nbbo,flow}`) | 随系统运行持续累积；**`0 units`**（仅计 `/v1/stream` 20 GB/日出口流量上限） | **唯一 100% 保真路径** | 毫秒级同步过滤 `kind="order", leg_count=1` 单腿主动成交，自带成交瞬时 `nbbo_bid_usd`/`nbbo_ask_usd` 与 60s 半衰期 EWMA 严格因果推进。 |
+| **完整双轨实时流（Dealer + Paper）** | **DO WebSocket 长期录制**<br>(`/v1/stream` + `/v1/flow/stream` -> D1 `skewbot_points` & R2 `curated/{nbbo,flow}`) | 随系统运行持续累积；**`0 units`**（仅 `/v1/stream` 计 20 GB/日出口流量上限） | **唯一 100% 保真路径** | 上游全到期/单多腿入 R2 归档，DO 内存毫秒级严格过滤 `root === 'SPXW'` 0DTE 单腿（排除 `package`/多腿及杠杆 ETF），自带成交瞬时 `nbbo_bid_usd`/`nbbo_ask_usd` 与 60s 半衰期 EWMA 严格因果推进。 |
 
 > [!CAUTION]
 > **历史回填防污染纪律（对应 `AGENTS.md` 不变量 #6）**：
