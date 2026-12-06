@@ -20,7 +20,7 @@
 | **04. Skewbot 模块** | DO vs Futu 双路数据源、Put-Call Parity Black-76、FDV / `0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX`、严格因果峰值与回放重建 | [docs/04-skewbot-module.md](./docs/04-skewbot-module.md) |
 | **05. Flow Pulse 模块** | DO 5s 成交流帧、预热与昨收污染清洗、`FULL_TAPE` vs `SAMPLED_SNAPSHOT`、G1–G4 评分、三分支状态机与护栏、OTM 遥测及 DO 传参缺口 | [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) |
 | **06. Ticker 更新与跨标的换算** | 4 种行情更新模式、`WsBarAggregator`、`SPX/ES/SPY` & `NDX/NQ/QQQ` 双向换算、CME 18:00 ET 日历、`daily_mappings`、24h 内存合成、多轴与 Heatmap 对齐 | [docs/06-ticker-updates-and-conversion.md](./docs/06-ticker-updates-and-conversion.md) |
-| **07. Skewbot Playbook 交易手册与图像 OCR** | 官方 Playbook 思路、7 张官网图片完整 OCR、Tilt 四象限 / ATM Vol / Flex 入场法则、仓库字段对齐与可检验假设矩阵 H1–H9 | [docs/07-skewbot-playbook.md](./docs/07-skewbot-playbook.md) |
+| **07. Skewbot Playbook 交易手册与图像 OCR** | 官方 Playbook 思路、7 张官网图片完整 OCR、Tilt 四象限 / ATM Vol / Flex 入场法则、仓库字段对齐、可检验假设矩阵 H1–H9 与 **6 日严格因果实证回测方法与结论（第 5 节）** | [docs/07-skewbot-playbook.md](./docs/07-skewbot-playbook.md) |
 
 ---
 
