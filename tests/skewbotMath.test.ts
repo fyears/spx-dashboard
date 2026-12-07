@@ -5,6 +5,7 @@ import {
   bsGamma,
   bsPrice,
   classifySurfaceRegime,
+  computeCausalCallFlexTopSignals,
   computeCausalFlexAlarmThreshold,
   computeImpliedForward,
   computeSkewbotFrame,
@@ -828,5 +829,84 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
       filterSkewbotDisplaySeries(edtSeries, { closeTrimMinutes: 30 }).map((p) => p.timeMs),
       [edt152955],
     );
+  });
+
+  it('computes causal 30m +2s QuoteCallFlex top-picking signals with Tilt filter, 15m cooldown, and 1m bucket consistency', () => {
+    const mkPt = (
+      timeMs: number,
+      callFlex: number,
+      callTilt: number,
+      netGexUsd = -2_000_000,
+    ): SkewbotSeriesPoint => ({
+      timeMs,
+      spot: 7500,
+      impliedForward: 7500,
+      atmStraddleIv: 0.14,
+      netGexUsd,
+      fdvRaw: { P10: null, P20: null, P25: null, P30: null, P40: null, ATM: 0.14, C40: null, C30: null, C25: null, C20: null, C10: null },
+      fdvSmoothed: { P10: null, P20: null, P25: null, P30: null, P40: null, ATM: 0.14, C40: null, C30: null, C25: null, C20: null, C10: null },
+      tilt: { callDealer: callTilt, putDealer: -0.3, callPaper: null, putPaper: null, callRichness: null, putRichness: null },
+      flex: { callDealer: callFlex, putDealer: 2.0, fullDealer: callFlex, callPaper: null, putPaper: null, fullPaper: null },
+      shear: { upsideDealer: 0.01, downsideDealer: 0.01, fullDealer: 0.01 },
+      liquidity: { otmCalls: 1.0, otmPuts: 1.0, itmCalls: 1.0, itmPuts: 1.0 },
+    });
+
+    // EST 2026-11-03 13:00 ET = 18:00 UTC (DST ended 2026-11-01)
+    const t0 = Date.UTC(2026, 10, 3, 18, 0, 0);
+    const baseSeries: SkewbotSeriesPoint[] = [];
+    for (let m = 0; m < 20; m++) {
+      baseSeries.push(mkPt(t0 + m * 60_000, 2.0 + (m % 2 === 0 ? 0.1 : -0.1), -0.10, -2_000_000));
+    }
+    // Index 20 (13:20 ET): spike without Tilt filter (callDealer <= avgA) -> blocked
+    baseSeries.push(mkPt(t0 + 20 * 60_000, 2.9, -0.12, -2_000_000));
+    // Index 21 (13:21 ET): spike with callDealer > avgA and negative GEX -> rawTriggered & episodeStart
+    baseSeries.push(mkPt(t0 + 21 * 60_000, 3.2, -0.02, -2_000_000));
+    // Index 22 (13:22 ET): still spiked inside 15m cooldown -> rawTriggered true, episodeStart false
+    baseSeries.push(mkPt(t0 + 22 * 60_000, 3.4, -0.01, -2_000_000));
+    // Index 23 (13:37 ET, >=15m later): positive GEX spike -> episodeStart & isPositiveGex
+    baseSeries.push(mkPt(t0 + 37 * 60_000, 4.1, 0.05, 5_000_000));
+    // Index 24 (15:35 ET, late close): extreme spike > 15:30 ET -> suppressed
+    const lateCloseMs = Date.UTC(2026, 10, 3, 20, 35, 0);
+    baseSeries.push(mkPt(lateCloseMs, 6.0, 0.25, -2_000_000));
+
+    const sigs = computeCausalCallFlexTopSignals(baseSeries);
+    assert.equal(sigs[10]!.upper2s, null); // < 15 prior completed minutes
+    assert.equal(sigs[20]!.zScore! >= 2.0, true);
+    assert.equal(sigs[20]!.tiltAligned, false);
+    assert.equal(sigs[20]!.rawTriggered, false);
+
+    assert.equal(sigs[21]!.tiltAligned, true);
+    assert.equal(sigs[21]!.rawTriggered, true);
+    assert.equal(sigs[21]!.episodeStart, true);
+    assert.equal(sigs[21]!.isPositiveGex, false);
+
+    assert.equal(sigs[22]!.rawTriggered, true);
+    assert.equal(sigs[22]!.episodeStart, false);
+
+    assert.equal(sigs[23]!.rawTriggered, true);
+    assert.equal(sigs[23]!.episodeStart, true);
+    assert.equal(sigs[23]!.isPositiveGex, true);
+
+    assert.equal(sigs[24]!.rawTriggered, false);
+
+    // Strict causality: appending a massive future spike at t+39m leaves indices 0..22 bit-identical
+    const prefixSigs = computeCausalCallFlexTopSignals(baseSeries.slice(0, 23));
+    for (let i = 0; i < 23; i++) {
+      assert.deepEqual(sigs[i], prefixSigs[i]);
+    }
+
+    // 5-second cadence stability: earlier intra-minute ticks inside [t, t+60s) preserve exact 1m bucket count & upper2s
+    const dense5s = [
+      ...baseSeries.slice(0, 20).flatMap((p) => [
+        mkPt(p.timeMs + 5_000, 9.9, 9.9), // intra-minute earlier tick overridden by minute close (+55s)
+        mkPt(p.timeMs + 55_000, p.flex.callDealer!, p.tilt.callDealer!, p.netGexUsd),
+      ]),
+      baseSeries[20]!,
+      baseSeries[21]!,
+    ];
+    const denseSigs = computeCausalCallFlexTopSignals(dense5s);
+    const sigAt21Dense = denseSigs[denseSigs.length - 1]!;
+    assert.ok(Math.abs(sigAt21Dense.upper2s! - sigs[21]!.upper2s!) < 1e-9);
+    assert.ok(Math.abs(sigAt21Dense.zScore! - sigs[21]!.zScore!) < 1e-9);
   });
 });

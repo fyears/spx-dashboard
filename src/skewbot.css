@@ -125,6 +125,18 @@ html, body {
   color: #93c5fd;
   border: 1px solid rgba(59, 130, 246, 0.35);
 }
+.sb-badge-short {
+  background: rgba(234, 88, 12, 0.24);
+  color: #fdba74;
+  border-color: rgba(249, 115, 22, 0.65);
+  font-weight: 700;
+}
+.sb-badge-short-caution {
+  background: rgba(202, 138, 4, 0.22);
+  color: #fde047;
+  border-color: rgba(234, 179, 8, 0.6);
+  font-weight: 700;
+}
 .sb-banner {
   display: flex;
   align-items: center;

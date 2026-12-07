@@ -836,10 +836,18 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
         .bind(encExpiredAgain, 'trader')
         .run();
 
+      // Fresh DO instance reloads expired-token-2 without running ensureScheduleState(true)
+      const { ctx: brokerCtx, waitReady: waitBrokerReady } = makeFakeDoCtx({});
+      const doBroker = new MarketCollectorDO(brokerCtx, {
+        DB: d1,
+        ACCOUNT_SECRET: masterSecret,
+      });
+      await waitBrokerReady();
+
       tokenRefreshCalls = 0;
       const responses = await Promise.all(
         [1, 2, 3, 4].map(() =>
-          doInstance
+          doBroker
             .fetch(
               new Request('https://collector/internal/futu-token', {
                 method: 'POST',

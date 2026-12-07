@@ -1,6 +1,7 @@
 import { installApiAuthFetchInterceptor } from './apiAuth.ts';
 import { CollectorWsClient } from './collectorWs.ts';
 import {
+  computeCausalCallFlexTopSignals,
   computeSkewbotFrame,
   createEmptySessionState,
   filterSkewbotDisplaySeries,
@@ -87,6 +88,7 @@ const ctrl: ChartCtrlFlags = {
   flexQuote: true,
   flexTxn: true,
   flexPeaks: true,
+  flexTopShort: true,
   flexGex: false,
   flexBars: false,
   flexSpot: true,
@@ -125,6 +127,7 @@ const CTRL_MAP: Record<string, BooleanCtrlKey> = {
   'tilt-spot': 'tiltSpot',
   'flex-full': 'flexFull',
   'flex-peaks': 'flexPeaks',
+  'flex-top': 'flexTopShort',
   'flex-gex': 'flexGex',
   'flex-bars': 'flexBars',
   'flex-spot': 'flexSpot',
@@ -573,6 +576,12 @@ function resetDiagnosticsUi(modeNote: string): void {
   clearText('sb-mode-note', modeNote);
   clearText('sub-tilt');
   clearText('sub-flex');
+  const flexTopBadge = document.getElementById('badge-flex-top');
+  if (flexTopBadge) {
+    flexTopBadge.textContent = '▼ 摸顶做空';
+    flexTopBadge.classList.remove('sb-badge-short-caution');
+    flexTopBadge.classList.add('hidden');
+  }
   clearText('badge-shear', 'Shear --');
   clearText('sub-shear');
   clearText('sub-fdv');
@@ -596,6 +605,7 @@ function updateDiagnostics(
   pts: SkewbotSeriesPoint[],
   activeIdx: number,
   frameView: SkewbotComputedFrame | null = latestFrame,
+  fullRthPts: SkewbotSeriesPoint[] = pts,
 ): void {
   const p = pts[activeIdx];
   const f3 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(3) : '--');
@@ -655,6 +665,48 @@ function updateDiagnostics(
 
   $<HTMLElement>('sub-tilt').textContent = `${tStr} ET · QC ${f3(p.tilt.callDealer)} / QP ${f3(p.tilt.putDealer)}`;
   $<HTMLElement>('sub-flex').textContent = `${tStr} ET · quote ${f3(p.flex.fullDealer)} · txn C ${f3(p.flex.callPaper)} / P ${f3(p.flex.putPaper)}`;
+  const flexTopBadge = document.getElementById('badge-flex-top');
+  if (flexTopBadge) {
+    const showTopShort = Boolean(ctrl.series?.['flex:top2s'] ?? ctrl.flexTopShort) && Boolean(ctrl.flexQuote);
+    let badgeText: string | null = null;
+    let badgeTitle = '';
+    let cautionGex = p.netGexUsd > 1e-6;
+    if (showTopShort && fullRthPts.length > 0) {
+      const topSigs = computeCausalCallFlexTopSignals(fullRthPts);
+      let activeSigIdx = topSigs.findIndex((s) => s.timeMs === p.timeMs);
+      if (activeSigIdx === -1) activeSigIdx = topSigs.length - 1;
+      const curSig = activeSigIdx >= 0 ? topSigs[activeSigIdx] : undefined;
+      if (curSig?.rawTriggered) {
+        cautionGex = curSig.isPositiveGex;
+        badgeText = cautionGex ? '▼ 摸顶做空(正GEX)' : '▼ 摸顶做空';
+        badgeTitle = `QuoteCallFlex Z=${curSig.zScore?.toFixed(2) ?? '--'} (30m +2σ=${f2(curSig.upper2s)}) 且 callDealer>${f3(curSig.callDealerAvg)}；${
+          cautionGex ? '当前正GEX，建议仅作多单止盈或5m超短参考' : '负/中性GEX，确认1m收线可考虑15m短空(硬止损5pt)'
+        }`;
+      } else {
+        for (let k = activeSigIdx - 1; k >= 0; k--) {
+          const prevSig = topSigs[k]!;
+          const ageMs = p.timeMs - prevSig.timeMs;
+          if (ageMs > 15 * 60_000) break;
+          if (prevSig.episodeStart) {
+            const remMin = Math.max(1, Math.ceil((15 * 60_000 - ageMs) / 60_000));
+            cautionGex = prevSig.isPositiveGex;
+            badgeText = cautionGex ? `▼ 摸顶(正GEX · 剩${remMin}m)` : `▼ 摸顶做空 · 剩${remMin}m`;
+            badgeTitle = `最近一次「摸顶做空」信号于 ${etHmsFmt.format(new Date(prevSig.timeMs))} ET 触发（Z=${prevSig.zScore?.toFixed(2) ?? '--'}），距15m时间止盈还剩约 ${remMin} 分钟`;
+            break;
+          }
+        }
+      }
+    }
+    if (badgeText) {
+      flexTopBadge.textContent = badgeText;
+      flexTopBadge.title = badgeTitle;
+      flexTopBadge.classList.toggle('sb-badge-short-caution', cautionGex);
+      flexTopBadge.classList.remove('hidden');
+    } else {
+      flexTopBadge.classList.add('hidden');
+      flexTopBadge.removeAttribute('title');
+    }
+  }
   $<HTMLElement>('badge-shear').textContent = `Shear ${f3(p.shear.fullDealer)}`;
   $<HTMLElement>('sub-shear').textContent = `${tStr} ET · Up ${f3(p.shear.upsideDealer)} / Dn ${f3(p.shear.downsideDealer)}`;
   $<HTMLElement>('sub-fdv').textContent = `${tStr} ET · ATM ${p.fdvSmoothed.ATM !== null ? (p.fdvSmoothed.ATM * 100).toFixed(2) + '%' : '--'}`;
@@ -730,8 +782,13 @@ function renderAll(): void {
   const activeFrame = replay ? replay.frame : viewingHistorical || liveTrimmed ? null : latestFrame;
   const errStats = isReplay || viewingHistorical ? {} : session.errorStats;
   const regime = activeFrame?.surfaceRegime ?? 'NEUTRAL';
+  const fullRthPts = filterSkewbotDisplaySeries(session.series, {
+    closeTrimMinutes: closeTrimMin,
+    timespanMs: 0,
+  });
   const opts = (view: string) => ({
     regime,
+    fullSessionPts: view === 'flex' ? fullRthPts : undefined,
     scrubberIdx: scrubberCursor,
     timeRange: sharedTimeRange,
     zoom: zooms[view],
@@ -774,7 +831,7 @@ function renderAll(): void {
   const termTs = termMs > 0 ? `${etHmsFmt.format(new Date(termMs))} ET · ${termPrefix}` : '';
   $<HTMLElement>('sub-term').textContent = `${termTs}${termRes.readout}`;
   lastTermDots = termRes.dots;
-  updateDiagnostics(pts, scrubberCursor, activeFrame);
+  updateDiagnostics(pts, scrubberCursor, activeFrame, fullRthPts);
 }
 
 function pickTermExpiries(list: SkewbotExpirationInfo[], front: string): string[] {
@@ -937,6 +994,7 @@ function syncGroupControlsFromSeries(): void {
   ctrl.flexFull = flexFullOn && !flexSplitOn;
   ctrl.flexQuote = Boolean(m['flex:quoteC'] || m['flex:quoteP'] || m['flex:quoteFull']);
   ctrl.flexTxn = Boolean(m['flex:txnC'] || m['flex:txnP'] || m['flex:txnFull']);
+  ctrl.flexTopShort = Boolean(m['flex:top2s']);
   ctrl.flexSpot = Boolean(m['flex:spot']);
 
   const shearSplitOn = Boolean(m['shear:quoteUp'] || m['shear:quoteDn'] || m['shear:txnUp'] || m['shear:txnDn']);
@@ -1062,6 +1120,8 @@ document.querySelectorAll<HTMLButtonElement>('.sb-tog[data-ctrl]').forEach((btn)
       m['flex:txnC'] = ctrl.flexTxn && !ctrl.flexFull;
       m['flex:txnP'] = ctrl.flexTxn && !ctrl.flexFull;
       m['flex:txnFull'] = ctrl.flexTxn && ctrl.flexFull;
+    } else if (ctrlName === 'flex-top') {
+      m['flex:top2s'] = ctrl.flexTopShort;
     } else if (ctrlName === 'flex-spot') {
       m['flex:spot'] = ctrl.flexSpot;
     } else if (ctrlName === 'shear-full') {

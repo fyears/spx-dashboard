@@ -1688,6 +1688,122 @@ export function detectCausalPeakSeries(pts: SkewbotSeriesPoint[], kind: 'flex' |
   return out;
 }
 
+export interface CausalCallFlexTopPoint {
+  timeMs: number;
+  mean30m: number | null;
+  upper2s: number | null;
+  zScore: number | null;
+  callDealerAvg: number | null;
+  tiltAligned: boolean;
+  rawTriggered: boolean;
+  episodeStart: boolean;
+  isPositiveGex: boolean;
+}
+
+/**
+ * Strictly causal 1m-bucketed detector for the validated top-picking exhaustion setup:
+ * `flex.callDealer` exceeding trailing 30m `mean + 2*std` while `tilt.callDealer > causal intraday avg`
+ * (pre-15:30 ET only, 15m cooldown between `episodeStart` markers).
+ */
+export function computeCausalCallFlexTopSignals(
+  pts: readonly SkewbotSeriesPoint[],
+): CausalCallFlexTopPoint[] {
+  const out: CausalCallFlexTopPoint[] = [];
+  const completedMins: Array<{ minuteKey: number; flexCall: number | null; callDealer: number | null }> = [];
+  let activeMinKey: number | null = null;
+  let activeFlexCall: number | null = null;
+  let activeCallDealer: number | null = null;
+  let completedCdSum = 0;
+  let completedCdCount = 0;
+  let lastEpisodeMs = -Infinity;
+  const lateCloseCutoffSec = RTH_CLOSE_SEC - 30 * 60;
+
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i]!;
+    const curMin = Math.floor(p.timeMs / 60_000);
+    if (activeMinKey !== null && curMin !== activeMinKey) {
+      completedMins.push({
+        minuteKey: activeMinKey,
+        flexCall: activeFlexCall,
+        callDealer: activeCallDealer,
+      });
+      if (activeCallDealer !== null && Number.isFinite(activeCallDealer)) {
+        completedCdSum += activeCallDealer;
+        completedCdCount += 1;
+      }
+      activeFlexCall = null;
+      activeCallDealer = null;
+    }
+
+    const curFlex =
+      p.flex.callDealer !== null && Number.isFinite(p.flex.callDealer) ? p.flex.callDealer : null;
+    const curCd =
+      p.tilt.callDealer !== null && Number.isFinite(p.tilt.callDealer) ? p.tilt.callDealer : null;
+
+    const minWinStart = curMin - 30;
+    const flexHist: number[] = [];
+    for (let j = completedMins.length - 1; j >= 0; j--) {
+      const b = completedMins[j]!;
+      if (b.minuteKey < minWinStart) break;
+      if (b.flexCall !== null && Number.isFinite(b.flexCall)) {
+        flexHist.push(b.flexCall);
+      }
+    }
+
+    let mean30m: number | null = null;
+    let upper2s: number | null = null;
+    let zScore: number | null = null;
+    if (flexHist.length > 0) {
+      let sum = 0;
+      for (const v of flexHist) sum += v;
+      mean30m = sum / flexHist.length;
+      if (flexHist.length >= 15) {
+        let sq = 0;
+        for (const v of flexHist) {
+          const d = v - mean30m;
+          sq += d * d;
+        }
+        const sd = Math.sqrt(sq / (flexHist.length - 1));
+        if (sd > 1e-9) {
+          upper2s = mean30m + 2.0 * sd;
+          if (curFlex !== null) {
+            zScore = (curFlex - mean30m) / sd;
+          }
+        }
+      }
+    }
+
+    const totalCdCount = completedCdCount + (curCd !== null ? 1 : 0);
+    const totalCdSum = completedCdSum + (curCd !== null ? curCd : 0);
+    const callDealerAvg = totalCdCount >= 15 ? totalCdSum / totalCdCount : null;
+    const tiltAligned = curCd !== null && callDealerAvg !== null && curCd > callDealerAvg;
+
+    const { isWeekday, secOfDay } = getEtClockSec(p.timeMs);
+    const isLateClose = isWeekday && secOfDay > lateCloseCutoffSec;
+    const rawTriggered = zScore !== null && zScore >= 2.0 && tiltAligned && !isLateClose;
+    const episodeStart = rawTriggered && p.timeMs - lastEpisodeMs >= 15 * 60_000;
+    if (episodeStart) lastEpisodeMs = p.timeMs;
+
+    out.push({
+      timeMs: p.timeMs,
+      mean30m,
+      upper2s,
+      zScore,
+      callDealerAvg,
+      tiltAligned,
+      rawTriggered,
+      episodeStart,
+      isPositiveGex: p.netGexUsd > 1e-6,
+    });
+
+    activeMinKey = curMin;
+    if (curFlex !== null) activeFlexCall = curFlex;
+    if (curCd !== null) activeCallDealer = curCd;
+  }
+
+  return out;
+}
+
 function classifyTermState(termNodes: TermExpiryNode[]): TermState {
   const withAtm = termNodes.filter((n) => n.deltas.ATM !== null);
   if (withAtm.length < 2) return 'Unknown';

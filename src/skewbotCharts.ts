@@ -1,5 +1,7 @@
 import {
   FDV_DISPLAY_KEYS,
+  type CausalCallFlexTopPoint,
+  computeCausalCallFlexTopSignals,
   computeCausalFlexAlarmThreshold,
   detectCausalPeakSeries,
   detectCausalRichnessArrows,
@@ -30,6 +32,7 @@ export interface ChartCtrlFlags {
   flexQuote: boolean;
   flexTxn: boolean;
   flexPeaks: boolean;
+  flexTopShort: boolean;
   flexGex: boolean;
   flexBars: boolean;
   flexSpot: boolean;
@@ -97,6 +100,7 @@ export const SUBCURVE_DEFS: Record<SubcurveView, readonly SubcurveDef[]> = {
   ],
   flex: [
     { key: 'flex:quoteC', label: 'Quote C', color: '#22c55e', defaultOn: true },
+    { key: 'flex:top2s', label: '30m +2σ', color: '#f97316', defaultOn: true },
     { key: 'flex:quoteP', label: 'Quote P', color: '#a855f7', defaultOn: true },
     { key: 'flex:quoteFull', label: 'Quote Full', color: '#c084fc', defaultOn: false },
     { key: 'flex:txnC', label: 'Txn C', color: '#06b6d4', defaultOn: true },
@@ -525,6 +529,7 @@ function renderTimeChartCore(
     showSpot: boolean;
     showGex?: boolean;
     peakKind?: 'flex' | 'shear';
+    extraScaleValues?: Array<number | null>;
     regime?: string;
     scrubberIdx?: number;
     timeRange?: AxisRange | null;
@@ -537,6 +542,7 @@ function renderTimeChartCore(
       toX: (ms: number) => number,
       toY: (v: number) => number,
       splitIdx: number,
+      plotBox: { left: number; right: number; top: number; bottom: number },
     ) => void;
     buildTooltip?: (p: SkewbotSeriesPoint, idx: number) => ChartTooltipData | null;
   },
@@ -570,6 +576,12 @@ function renderTimeChartCore(
     for (const idx of scaleIdx) {
       const v = s.getValue(pts[idx]!, idx);
       if (v !== null && Number.isFinite(v)) vals.push(v);
+    }
+  }
+  if (opts.extraScaleValues) {
+    for (const idx of scaleIdx) {
+      const ev = opts.extraScaleValues[idx];
+      if (ev !== null && ev !== undefined && Number.isFinite(ev)) vals.push(ev);
     }
   }
   let minY = opts.zoom?.yRange ? opts.zoom.yRange.min : vals.length > 0 ? Math.min(...vals) : 0;
@@ -702,7 +714,12 @@ function renderTimeChartCore(
   }
 
   if (opts.arrowOverlay) {
-    opts.arrowOverlay(ctx, toX, toY, splitIdx);
+    opts.arrowOverlay(ctx, toX, toY, splitIdx, {
+      left: PAD.l,
+      right: PAD.l + pw,
+      top: PAD.t,
+      bottom: PAD.t + ph,
+    });
   }
 
   if (opts.peakKind) {
@@ -811,6 +828,7 @@ function renderTimeChartCore(
 
 export interface TimeRenderOpts {
   regime?: string;
+  fullSessionPts?: SkewbotSeriesPoint[];
   scrubberIdx?: number;
   timeRange?: AxisRange | null;
   zoom?: ChartZoomState;
@@ -982,6 +1000,7 @@ export function renderFlexChart(
   const showTP = isSeriesVisible(ctrl, 'flex:txnP', ctrl.flexTxn && !ctrl.flexFull);
   const showTF = isSeriesVisible(ctrl, 'flex:txnFull', ctrl.flexTxn && ctrl.flexFull);
   const showSpot = isSeriesVisible(ctrl, 'flex:spot', ctrl.flexSpot);
+  const showTopShort = isSeriesVisible(ctrl, 'flex:top2s', ctrl.flexTopShort) && showQC;
 
   const qC = stabilizeCausalSeriesValues(pts, (p) => p.flex.callDealer);
   const qP = stabilizeCausalSeriesValues(pts, (p) => p.flex.putDealer);
@@ -997,8 +1016,19 @@ export function renderFlexChart(
   if (showTP) s.push({ label: 'Txn P', color: '#ec4899', width: 1.25, getValue: (_p, idx) => tP[idx] ?? null });
   if (showTF) s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (_p, idx) => tF[idx] ?? null });
 
+  const topSigs: Array<CausalCallFlexTopPoint | null> = (() => {
+    if (!showTopShort || pts.length === 0) return pts.map(() => null);
+    const basePts = opts.fullSessionPts && opts.fullSessionPts.length > 0 ? opts.fullSessionPts : pts;
+    const computed = computeCausalCallFlexTopSignals(basePts);
+    if (basePts === pts) return computed;
+    const byMs = new Map<number, CausalCallFlexTopPoint>();
+    for (const sig of computed) byMs.set(sig.timeMs, sig);
+    return pts.map((p) => byMs.get(p.timeMs) ?? null);
+  })();
+
   const alarmVal = ctrl.flexPeaks ? computeCausalFlexAlarmThreshold(pts) : undefined;
   const f2 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(2) : '--');
+  const f3 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(3) : '--');
   return renderTimeChartCore(canvas, pts, s, {
     fmtY: (v) => v.toFixed(2),
     refLine: 1.0,
@@ -1008,9 +1038,104 @@ export function renderFlexChart(
     showSpot,
     showGex: ctrl.flexGex,
     peakKind: ctrl.flexPeaks ? 'flex' : undefined,
+    extraScaleValues: showTopShort ? topSigs.map((x) => x?.upper2s ?? null) : undefined,
+    arrowOverlay: (ctx, toX, toY, splitIdx, plotBox) => {
+      if (!showTopShort || pts.length === 0) return;
+      const strokeUpper = (from: number, to: number, color: string) => {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.35;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        let prevMs: number | null = null;
+        for (let i = from; i <= to; i++) {
+          const p = pts[i]!;
+          const v = topSigs[i]?.upper2s ?? null;
+          if (v === null || !Number.isFinite(v)) { prevMs = null; continue; }
+          const x = toX(p.timeMs), y = toY(v);
+          if (prevMs === null || p.timeMs - prevMs > GAP_BREAK_MS) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+          prevMs = p.timeMs;
+        }
+        ctx.stroke();
+        ctx.restore();
+      };
+      strokeUpper(0, splitIdx, 'rgba(249, 115, 22, 0.88)');
+      if (splitIdx < pts.length - 1) strokeUpper(splitIdx, pts.length - 1, 'rgba(148, 163, 184, 0.25)');
+
+      const rowRightX = [-Infinity, -Infinity, -Infinity];
+      ctx.save();
+      ctx.font = 'bold 10px system-ui, -apple-system, sans-serif';
+      for (let i = 0; i <= splitIdx; i++) {
+        const sig = topSigs[i];
+        if (!sig?.episodeStart) continue;
+        const x = toX(pts[i]!.timeMs);
+        const lineCol = sig.isPositiveGex ? 'rgba(234, 179, 8, 0.72)' : 'rgba(249, 115, 22, 0.76)';
+        ctx.strokeStyle = lineCol;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x, plotBox.top);
+        ctx.lineTo(x, plotBox.bottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const fv = qC[i] ?? pts[i]!.flex.callDealer;
+        if (fv !== null && Number.isFinite(fv)) {
+          ctx.fillStyle = sig.isPositiveGex ? '#facc15' : '#f97316';
+          ctx.strokeStyle = '#060911';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(x, toY(fv), 3.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        const label = sig.isPositiveGex ? '▼ 摸顶(正GEX)' : '▼ 摸顶做空';
+        const pillW = Math.ceil(ctx.measureText(label).width) + 10;
+        const pillH = 16;
+        const px = Math.max(plotBox.left + 4, Math.min(plotBox.right - pillW - 4, x - pillW * 0.5));
+        let row = rowRightX.findIndex((rx) => px >= rx + 6);
+        if (row === -1) row = 0;
+        const py = Math.min(plotBox.bottom - pillH - 4, plotBox.top + 8 + row * (pillH + 3));
+        rowRightX[row] = px + pillW;
+
+        ctx.fillStyle = sig.isPositiveGex ? 'rgba(113, 63, 18, 0.92)' : 'rgba(124, 45, 18, 0.92)';
+        ctx.strokeStyle = sig.isPositiveGex ? '#eab308' : '#f97316';
+        ctx.lineWidth = 1;
+        ctx.fillRect(px, py, pillW, pillH);
+        ctx.strokeRect(px, py, pillW, pillH);
+        ctx.fillStyle = sig.isPositiveGex ? '#fef08a' : '#fed7aa';
+        ctx.textAlign = 'left';
+        ctx.fillText(label, px + 5, py + 11.5);
+      }
+      ctx.restore();
+    },
     buildTooltip: (p, idx) => {
       const rows: TooltipRow[] = [];
       if (showQC) rows.push({ label: 'Quote C', value: f2(qC[idx] ?? p.flex.callDealer), color: '#22c55e' });
+      const sig = topSigs[idx];
+      if (showTopShort && sig) {
+        const zStr = sig.zScore !== null ? `Z${sig.zScore >= 0 ? '+' : ''}${sig.zScore.toFixed(2)}` : 'Z --';
+        rows.push({ label: '30m +2σ', value: `${f2(sig.upper2s)} (${zStr})`, color: '#f97316' });
+        rows.push({
+          label: 'Tilt C ',
+          value:
+            sig.callDealerAvg === null
+              ? '均值预热中'
+              : sig.tiltAligned
+                ? `高于均值 ✓ (${f3(sig.callDealerAvg)})`
+                : `未超均值 ✕ (${f3(sig.callDealerAvg)})`,
+          color: sig.tiltAligned ? '#4ade80' : '#94a3b8',
+        });
+        if (sig.rawTriggered) {
+          rows.push({
+            label: '提示   ',
+            value: sig.isPositiveGex ? '▼ 摸顶做空 (正GEX慎空/多单止盈)' : '▼ 摸顶做空 (等1m收线 · 15m平)',
+            color: sig.isPositiveGex ? '#fbbf24' : '#fb923c',
+          });
+        }
+      }
       if (showQP) rows.push({ label: 'Quote P', value: f2(qP[idx] ?? p.flex.putDealer), color: '#a855f7' });
       if (showQF) rows.push({ label: 'Quote Full', value: f2(qF[idx] ?? p.flex.fullDealer), color: '#c084fc' });
       if (showTC) rows.push({ label: 'Txn C  ', value: f2(tC[idx] ?? p.flex.callPaper), color: '#06b6d4' });
