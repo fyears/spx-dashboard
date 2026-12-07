@@ -89,7 +89,7 @@ flowchart LR
   1. **`dealerIv`（做市商中间价 IV）**：**严格要求严格双边报价**（`bidPrice > 0 && askPrice > bidPrice`），取 `(bid + ask) / 2` 反解；零买价（Zero-Bid）或倒挂/锁盘合约一律记为 `null`。
   2. **`bidIv` / `askIv`**：分别按 `bidPrice`（> 0 时）和 `askPrice`（`> bidPrice` 时）反解买卖边界 IV。
   3. **`paperIv`（严格因果单腿 EWMA 成交流 IV）**：
-     - DO 通过 `filter: { tickers }` 订阅 `SPX/SPXW/SPXO/VIX/VIXW/QQQ` 与 `spotWatchlist` 全到期日及单/多腿（`order`+`package`）全量归档至 R2；在进入 Skewbot 消费端时通过 `classifyYehangsheFlowRow` 精确按 OCC `root === 'SPXW'` 与当日 0DTE 校验（排除月期权 `SPX`/`SPXO` 与 `SPXL`/`SPXS`/`SPXT`/`SPXU` 等杠杆 ETF 误匹配），并过滤 `kind === 'package'`、`leg_count > 1`、非 `'single'` 的 `strategy` 及 `contains_stock_leg` 多腿脏成交。
+     - DO 通过 `filter: { tickers }` 订阅 `SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ` 与 `spotWatchlist` 全到期日及单/多腿（`order`+`package`）全量归档至 R2；在进入 Skewbot 消费端时通过 `classifyYehangsheFlowRow` 精确按 OCC `root === 'SPXW'` 与当日 0DTE 校验（排除月期权 `SPX`/`SPXO` 与 `SPXL`/`SPXS`/`SPXT`/`SPXU` 等杠杆 ETF 误匹配），并过滤 `kind === 'package'`、`leg_count > 1`、非 `'single'` 的 `strategy` 及 `contains_stock_leg` 多腿脏成交，同时以 `seenSpx0dteFlowByAggId`（5 分钟 TTL）按 `aggregate_id` 对上游累进重推快照做增量差额去重（忽略老版本退回），避免同一多笔聚合单被重复累加。
      - 每笔净单腿成交到达时，用当时同步 `effSpot` 反解成交隐含波动率，计算相对报价让利溢价 $\text{edge}_0 = \sigma_{\text{txn}} - \sigma_{\text{dealer}}$，按 **半衰期 60 秒（`PAPER_HALF_LIFE_MS = 60_000`）** 衰减更新每合约账本 `(W_k, S_k)`：
        $$\text{edge}_{\text{ewma}} = \frac{S_k}{W_k + w_{\text{prior}}}, \quad w_{\text{prior}} = 8,\quad \sigma_{\text{paper}}(K,t) = \sigma_{\text{dealer}}(K,t) + \text{edge}_{\text{ewma}}(K,t)$$
      - **严禁无流回退**：若当日无有效单腿成交或账本权重衰减至可忽略（`< 1e-6`），所有 `paperIv` 与下游 `Paper Tilt` / `Richness` / `Paper Flex` 一律返回 **`null`**（绝不退化用 `lastPrice` 或 Dealer 中价伪造）。
@@ -152,6 +152,9 @@ Skewbot 所有突刺报警和图上峰值标注均**仅回望当前时刻及以�
     $$\text{scale}_{\text{flex}} = \max\left(1.4826 \cdot \text{MAD},\ 0.75 \cdot \sigma,\ 0.12 \cdot |\text{median} - 1.0|,\ 0.25\right)$$
   - **Flex 峰值门控**：当前值同时满足 $\ge 1.0 + \max(2.5, 2.2 \cdot \text{medExcess})$，且 $> \text{median} + 2.2 \cdot \text{scale}$，且超额曲率 $(\text{cur}-1) > (\text{prev}-1) \times 1.1$。
   - **Shear 峰值门控**：当前值同时满足 $\ge \max(0.035, 1.6 \cdot \text{median})$，且 $> \text{median} + 2.8 \cdot \text{scale}$，且 $> \text{prev} \times 1.15$。
+- **8 日实证摸顶预警线与提示（`computeCausalCallFlexTopSignals`）**：
+  - 按 **1 分钟严格因果桶**（以先前已闭合分钟构建过去 30 分钟至少 15 点的 `flex.callDealer` 均值与样本标准差，5s 实时流与 1m 历史口径一致）计算 **`30m +2σ` 橙色虚线**（`upper2s = mean30m + 2 * std`），并叠加当日累计因果均值 `callDealerAvg`（至少 15 分钟有效点）过滤。
+  - 仅在美东 `<= 15:30:00 ET`、满足 `Z >= 2.0` 且 `tilt.callDealer > callDealerAvg` 时判定 `rawTriggered = true`（15 分钟冷却期内首次标记 `episodeStart`）：在 `0d Flex` 主图右上/时间线标注 `▼ 摸顶做空`（正 GEX 时标注 `▼ 摸顶(正GEX)` 作谨空/多单止盈警示），同时在 Hover Tooltip（含实时 `Z` 值、Tilt 过滤状态与操作提示）及卡片标题徽标 `#badge-flex-top`（`▼ 摸顶做空` / 剩余 `15m` 窗口倒计时）同步提示；可通过顶部 `摸顶+2σ` 开关（`flex-top`）与系列胶囊 `30m +2σ`（`flex:top2s`）切换显隐。
 
 ### 4.2 期限结构与曲面 Regime 分类
 

@@ -61,7 +61,7 @@ import {
 } from './oauth.ts';
 import {
   sanitizeArchiveTicker,
-  writePartitionedArchiveBatch,
+  writeArchiveBatch,
   type ArchiveStreamName,
   type BiTemporalArchiveEntry,
   type R2BucketLike,
@@ -128,6 +128,7 @@ interface NbboQuote {
 }
 
 interface FlowRecentEvent {
+  aggregateId?: string;
   strike: number;
   right: 'CALL' | 'PUT';
   buyUsd: number;
@@ -136,6 +137,22 @@ interface FlowRecentEvent {
   ivDecimal: number | null;
   eventTsMs: number;
   recvTsMs: number;
+}
+
+interface SeenSpx0dteFlowAgg {
+  contractKey: string;
+  buyUsd: number;
+  sellUsd: number;
+  buyVol: number;
+  sellVol: number;
+  contracts: number;
+  printCount: number;
+  recvTsMs: number;
+}
+
+interface TickerArchiveQueue {
+  entries: BiTemporalArchiveEntry[];
+  bytes: number;
 }
 
 interface CumFlowStrikeState {
@@ -182,6 +199,13 @@ const FUTU_REST_SYNC_INTERVAL_MS = 5 * 60_000;
 const R2_RETRY_BACKOFF_MS = 15_000;
 const MAX_R2_RETRY_ENTRIES = 100_000;
 const MAX_R2_RETRY_BYTES = 16 * 1024 * 1024;
+const R2_EARLY_FLUSH_STREAM_ENTRIES = 50_000;
+const R2_EARLY_FLUSH_STREAM_BYTES = 10 * 1024 * 1024;
+const R2_EARLY_FLUSH_TICKER_ENTRIES = 12_000;
+const R2_EARLY_FLUSH_TICKER_BYTES = 3 * 1024 * 1024;
+const R2_EARLY_FLUSH_TARGET_STREAM_BYTES = 6 * 1024 * 1024;
+const SPX0DTE_FLOW_DEDUPE_TTL_MS = 5 * 60_000;
+const SPX0DTE_FLOW_DEDUPE_MAX_ENTRIES = 15_000;
 const NON_OHLC_SIP_CONDITIONS = new Set([
   'W',
   'P',
@@ -223,7 +247,7 @@ export function isNonOhlcStockTradeRow(row: Record<string, unknown>): boolean {
   return false;
 }
 
-export const FLOW_CORE_TICKERS = ['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'QQQ'] as const;
+export const FLOW_CORE_TICKERS = ['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'SPY', 'QQQ'] as const;
 const MAX_FLOW_FILTER_TICKERS = 50;
 const FLOW_TICKER_RE = /^[A-Z][A-Z0-9.-]{0,9}$/;
 
@@ -492,18 +516,21 @@ export class MarketCollectorDO {
   private streamWsDetail = 'Idle';
   private streamConnectAttempt = 0;
   private streamRetryAfterMs = 0;
+  private streamConnecting = false;
 
   private flowWs: WebSocket | null = null;
   private flowWsState: CollectorWsStatus = 'sleeping';
   private flowWsDetail = 'Idle';
   private flowConnectAttempt = 0;
   private flowRetryAfterMs = 0;
+  private flowConnecting = false;
 
   private futuWs: WebSocket | null = null;
   private futuWsState: CollectorWsStatus = 'sleeping';
   private futuWsDetail = 'Idle';
   private futuAuthed = false;
   private futuRetryAfterMs = 0;
+  private futuConnecting = false;
 
   private streamReadyForSub = false;
   private streamSubIsRth = false;
@@ -535,6 +562,7 @@ export class MarketCollectorDO {
 
   private recentFlowEvents: FlowRecentEvent[] = [];
   private readonly cumFlowByContract = new Map<string, CumFlowStrikeState>();
+  private readonly seenSpx0dteFlowByAggId = new Map<string, SeenSpx0dteFlowAgg>();
   private flowPulseGenerations: FlowGeneration[] = [];
   private flowEventsSinceLastGen = 0;
   private latestFlowPulseResult: FlowPulseResult | null = null;
@@ -551,13 +579,20 @@ export class MarketCollectorDO {
   private readonly openingGexChecked = new Set<string>();
   private readonly closingGexChecked = new Set<string>();
 
-  // Bi-temporal R2 archive buffers
-  private readonly archiveBuffers: Record<ArchiveStreamName, BiTemporalArchiveEntry[]> = {
-    nbbo: [],
-    flow: [],
-    ticks: [],
-    heatmap: [],
-    skewbot: [],
+  // Bi-temporal R2 archive buffers (per-ticker queues allow selective early flush without fragmenting quiet tickers)
+  private readonly archiveQueues: Record<ArchiveStreamName, Map<string, TickerArchiveQueue>> = {
+    nbbo: new Map(),
+    flow: new Map(),
+    ticks: new Map(),
+    heatmap: new Map(),
+    skewbot: new Map(),
+  };
+  private readonly archiveBufferCounts: Record<ArchiveStreamName, number> = {
+    nbbo: 0,
+    flow: 0,
+    ticks: 0,
+    heatmap: 0,
+    skewbot: 0,
   };
   private readonly archiveBufferBytes: Record<ArchiveStreamName, number> = {
     nbbo: 0,
@@ -569,7 +604,7 @@ export class MarketCollectorDO {
   private lastFlushAtMs: number | null = null;
   private lastArchiveFlushAtMs = 0;
   private flushInFlight: Promise<void> | null = null;
-  private readonly streamFlushInFlight = new Set<ArchiveStreamName>();
+  private readonly streamFlushPromises: Partial<Record<ArchiveStreamName, Promise<void>>> = {};
   private readonly streamFlushRetryAfterMs: Record<ArchiveStreamName, number> = {
     nbbo: 0,
     flow: 0,
@@ -647,10 +682,12 @@ export class MarketCollectorDO {
     if (this.dailyStats.date === etDate) return;
     this.dailyStats = emptyDailyStats(etDate);
     this.nbboBook.clear();
+    this.nbboLastArchived.clear();
     this.subscribedContracts = [];
     this.subscribedCenterStrike = null;
     this.recentFlowEvents = [];
     this.cumFlowByContract.clear();
+    this.seenSpx0dteFlowByAggId.clear();
     this.flowPulseGenerations = [];
     this.latestSkewbotFrame = null;
     this.skewbotSession = null;
@@ -880,11 +917,11 @@ export class MarketCollectorDO {
       lastHeatmapAtMs: this.lastHeatmapAtMs,
       lastFlushAtMs: this.lastFlushAtMs,
       buffered: {
-        nbbo: this.archiveBuffers.nbbo.length,
-        flow: this.archiveBuffers.flow.length,
-        ticks: this.archiveBuffers.ticks.length,
-        heatmap: this.archiveBuffers.heatmap.length,
-        skewbot: this.archiveBuffers.skewbot.length,
+        nbbo: this.archiveBufferCounts.nbbo,
+        flow: this.archiveBufferCounts.flow,
+        ticks: this.archiveBufferCounts.ticks,
+        heatmap: this.archiveBufferCounts.heatmap,
+        skewbot: this.archiveBufferCounts.skewbot,
         d1Skewbot: this.pendingD1Skewbot.length,
       },
       dailyStats: {
@@ -934,13 +971,24 @@ export class MarketCollectorDO {
   ): void {
     const line = JSON.stringify(obj);
     const cleanTicker = sanitizeArchiveTicker(ticker);
-    this.archiveBuffers[stream].push({ line, eventTsMs, recvTsMs, ticker: cleanTicker });
-    this.archiveBufferBytes[stream] += line.length + 1;
+    const entryBytes = line.length + 1;
+    const streamQueues = this.archiveQueues[stream];
+    let q = streamQueues.get(cleanTicker);
+    if (!q) {
+      q = { entries: [], bytes: 0 };
+      streamQueues.set(cleanTicker, q);
+    }
+    q.entries.push({ line, eventTsMs, recvTsMs, ticker: cleanTicker });
+    q.bytes += entryBytes;
+    this.archiveBufferCounts[stream] += 1;
+    this.archiveBufferBytes[stream] += entryBytes;
     if (
-      this.archiveBuffers[stream].length >= 50_000 ||
-      this.archiveBufferBytes[stream] >= 8 * 1024 * 1024
+      q.entries.length >= R2_EARLY_FLUSH_TICKER_ENTRIES ||
+      q.bytes >= R2_EARLY_FLUSH_TICKER_BYTES ||
+      this.archiveBufferCounts[stream] >= R2_EARLY_FLUSH_STREAM_ENTRIES ||
+      this.archiveBufferBytes[stream] >= R2_EARLY_FLUSH_STREAM_BYTES
     ) {
-      void this.flushArchiveStream(stream);
+      void this.flushArchiveStream(stream, false, true);
     }
   }
 
@@ -1069,6 +1117,44 @@ export class MarketCollectorDO {
     await this.ensureScheduleState(true);
   }
 
+  private reconnectActiveStreamsIfDue(now: number, win: UsMarketWindowState): void {
+    const useYehangshe = win.isYehangsheHours || now < this.forceWakeUntilMs;
+    const useFutuOvernight = !useYehangshe && win.isFutuOvernight && this.hasFutuOAuth;
+
+    if (useYehangshe) {
+      if (!this.yehangsheApiKey) return;
+      if (
+        !this.streamWs &&
+        !this.streamConnecting &&
+        this.streamWsState !== 'paused-cap' &&
+        this.streamWsState !== 'paused-auth' &&
+        now >= this.streamRetryAfterMs
+      ) {
+        void this.connectYehangsheStream(win.isRth, win.clock.dateStr);
+      }
+      if (
+        win.isRth &&
+        !this.flowWs &&
+        !this.flowConnecting &&
+        this.flowWsState !== 'paused-cap' &&
+        this.flowWsState !== 'paused-auth' &&
+        now >= this.flowRetryAfterMs
+      ) {
+        void this.connectYehangsheFlow(win.clock.dateStr);
+      }
+    } else if (useFutuOvernight) {
+      if (
+        !this.futuWs &&
+        !this.futuConnecting &&
+        this.futuWsState !== 'paused-cap' &&
+        this.futuWsState !== 'paused-auth' &&
+        now >= this.futuRetryAfterMs
+      ) {
+        void this.connectFutuOvernightWs();
+      }
+    }
+  }
+
   // ==================== YEHANGSHE OUTBOUND WS ====================
 
   private async openAuthorizedOrTokenWs(
@@ -1117,7 +1203,8 @@ export class MarketCollectorDO {
   }
 
   private async connectYehangsheStream(isRth: boolean, etDate: string): Promise<void> {
-    if (!this.yehangsheApiKey || this.streamWs) return;
+    if (!this.yehangsheApiKey || this.streamWs || this.streamConnecting) return;
+    this.streamConnecting = true;
     this.streamWsState = 'connecting';
     this.streamWsDetail = 'Connecting /v1/stream...';
     this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
@@ -1198,6 +1285,8 @@ export class MarketCollectorDO {
       this.streamWsDetail = err instanceof Error ? err.message : String(err);
       const backoffMs = Math.min(60_000, 3000 * Math.pow(2, this.streamConnectAttempt++));
       this.streamRetryAfterMs = Date.now() + backoffMs;
+    } finally {
+      this.streamConnecting = false;
     }
   }
 
@@ -1503,7 +1592,8 @@ export class MarketCollectorDO {
   }
 
   private async connectYehangsheFlow(etDate: string): Promise<void> {
-    if (!this.yehangsheApiKey || this.flowWs) return;
+    if (!this.yehangsheApiKey || this.flowWs || this.flowConnecting) return;
+    this.flowConnecting = true;
     this.flowWsState = 'connecting';
     this.flowWsDetail = 'Connecting /v1/flow/stream...';
 
@@ -1565,6 +1655,8 @@ export class MarketCollectorDO {
       this.flowWsDetail = err instanceof Error ? err.message : String(err);
       const backoffMs = Math.min(60_000, 3000 * Math.pow(2, this.flowConnectAttempt++));
       this.flowRetryAfterMs = Date.now() + backoffMs;
+    } finally {
+      this.flowConnecting = false;
     }
   }
 
@@ -1686,7 +1778,38 @@ export class MarketCollectorDO {
         if (!(ivDecimal > 0.01 && ivDecimal < 3)) ivDecimal = null;
       }
 
-      this.recentFlowEvents.push({
+      const rawAggId = typeof row.aggregate_id === 'string' ? row.aggregate_id.trim() : '';
+      const aggId = rawAggId.length > 0 ? rawAggId : null;
+      const printCountRaw = Number(row.print_count ?? 0);
+      const printCount =
+        Number.isFinite(printCountRaw) && printCountRaw > 0 ? Math.floor(printCountRaw) : 0;
+      const buyVol = isBuy ? contracts : 0;
+      const sellVol = isSell ? contracts : 0;
+      const key = `${strike}_${rightRaw}`;
+
+      // Upstream /v1/flow/stream emits cumulative replacement snapshots for the same aggregate_id;
+      // subtract any earlier snapshot before applying the newer cumulative state so Skewbot/FlowPulse do not double-count.
+      const prevAgg = aggId ? this.seenSpx0dteFlowByAggId.get(aggId) : undefined;
+      if (prevAgg) {
+        if (
+          (printCount > 0 && prevAgg.printCount > 0 && printCount < prevAgg.printCount) ||
+          (printCount === prevAgg.printCount &&
+            contracts < prevAgg.contracts &&
+            buyUsd + sellUsd < prevAgg.buyUsd + prevAgg.sellUsd)
+        ) {
+          continue;
+        }
+        const prevCur = this.cumFlowByContract.get(prevAgg.contractKey);
+        if (prevCur) {
+          prevCur.cumBuyUsd = Math.max(0, prevCur.cumBuyUsd - prevAgg.buyUsd);
+          prevCur.cumSellUsd = Math.max(0, prevCur.cumSellUsd - prevAgg.sellUsd);
+          prevCur.cumBuyVol = Math.max(0, prevCur.cumBuyVol - prevAgg.buyVol);
+          prevCur.cumSellVol = Math.max(0, prevCur.cumSellVol - prevAgg.sellVol);
+        }
+      }
+
+      const nextRecentEvent: FlowRecentEvent = {
+        ...(aggId ? { aggregateId: aggId } : {}),
         strike,
         right,
         buyUsd,
@@ -1695,9 +1818,23 @@ export class MarketCollectorDO {
         ivDecimal,
         eventTsMs,
         recvTsMs,
-      });
+      };
+      if (aggId && prevAgg) {
+        let replaced = false;
+        for (let i = this.recentFlowEvents.length - 1; i >= 0; i--) {
+          if (this.recentFlowEvents[i]!.aggregateId === aggId) {
+            this.recentFlowEvents[i] = nextRecentEvent;
+            replaced = true;
+            break;
+          }
+        }
+        if (!replaced) {
+          this.recentFlowEvents.push(nextRecentEvent);
+        }
+      } else {
+        this.recentFlowEvents.push(nextRecentEvent);
+      }
 
-      const key = `${strike}_${rightRaw}`;
       const cur = this.cumFlowByContract.get(key) ?? {
         strike,
         right: rightRaw as 'C' | 'P',
@@ -1718,6 +1855,20 @@ export class MarketCollectorDO {
         if (row.has_sweep) cur.bidSweep = true;
       }
       this.cumFlowByContract.set(key, cur);
+
+      if (aggId) {
+        this.seenSpx0dteFlowByAggId.delete(aggId);
+        this.seenSpx0dteFlowByAggId.set(aggId, {
+          contractKey: key,
+          buyUsd,
+          sellUsd,
+          buyVol,
+          sellVol,
+          contracts,
+          printCount,
+          recvTsMs,
+        });
+      }
       this.flowEventsSinceLastGen += 1;
     }
   }
@@ -1725,103 +1876,108 @@ export class MarketCollectorDO {
   // ==================== FUTU OVERNIGHT WS ====================
 
   private async connectFutuOvernightWs(): Promise<void> {
-    if (!this.hasFutuOAuth || this.futuWs) return;
-    const token = await this.futuOAuth.getValidAccessToken().catch(() => null);
-    if (!token) {
-      const status = this.futuOAuth.getLastRefreshStatus();
-      const errMsg = this.futuOAuth.getLastRefreshError() || 'Futu OAuth unavailable';
-      const isPermanent = status === 400 || status === 401 || !this.futuOAuth.getState().authorized;
-      this.futuWsState = 'paused-auth';
-      this.futuWsDetail = errMsg;
-      this.futuRetryAfterMs = Date.now() + (isPermanent ? 15 * 60_000 : 60_000);
-      if (!this.futuOAuth.getState().authorized) {
-        this.hasFutuOAuth = false;
-      }
-      return;
-    }
-
-    this.futuWsState = 'connecting';
-    this.futuWsDetail = 'Connecting Futu overnight WS...';
-    this.futuAuthed = false;
-
-    const overnightSyms: string[] = ['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain'];
-    for (const tk of this.spotWatchlist) {
-      const sym = toChartSymbolFromTicker(tk);
-      if (sym && isStockSymbol(sym) && !overnightSyms.includes(sym)) {
-        overnightSyms.push(sym);
-      }
-    }
-
+    if (!this.hasFutuOAuth || this.futuWs || this.futuConnecting) return;
+    this.futuConnecting = true;
     try {
-      let ws: WebSocket | null = null;
-      let acceptedViaFetch = false;
+      const token = await this.futuOAuth.getValidAccessToken().catch(() => null);
+      if (!token) {
+        const status = this.futuOAuth.getLastRefreshStatus();
+        const errMsg = this.futuOAuth.getLastRefreshError() || 'Futu OAuth unavailable';
+        const isPermanent = status === 400 || status === 401 || !this.futuOAuth.getState().authorized;
+        this.futuWsState = 'paused-auth';
+        this.futuWsDetail = errMsg;
+        this.futuRetryAfterMs = Date.now() + (isPermanent ? 15 * 60_000 : 60_000);
+        if (!this.futuOAuth.getState().authorized) {
+          this.hasFutuOAuth = false;
+        }
+        return;
+      }
+
+      this.futuWsState = 'connecting';
+      this.futuWsDetail = 'Connecting Futu overnight WS...';
+      this.futuAuthed = false;
+
+      const overnightSyms: string[] = ['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain'];
+      for (const tk of this.spotWatchlist) {
+        const sym = toChartSymbolFromTicker(tk);
+        if (sym && isStockSymbol(sym) && !overnightSyms.includes(sym)) {
+          overnightSyms.push(sym);
+        }
+      }
+
       try {
-        const resp = await fetch(FUTU_WS_HTTP, { headers: { Upgrade: 'websocket' } });
-        const respWithWs = resp as unknown as { status: number; webSocket?: CfWebSocket };
-        if (respWithWs.status === 101 && respWithWs.webSocket) {
-          respWithWs.webSocket.accept();
-          ws = respWithWs.webSocket as unknown as WebSocket;
-          acceptedViaFetch = true;
+        let ws: WebSocket | null = null;
+        let acceptedViaFetch = false;
+        try {
+          const resp = await fetch(FUTU_WS_HTTP, { headers: { Upgrade: 'websocket' } });
+          const respWithWs = resp as unknown as { status: number; webSocket?: CfWebSocket };
+          if (respWithWs.status === 101 && respWithWs.webSocket) {
+            respWithWs.webSocket.accept();
+            ws = respWithWs.webSocket as unknown as WebSocket;
+            acceptedViaFetch = true;
+          }
+        } catch {
+          // Fall back to standard WebSocket constructor if fetch Upgrade is unsupported
         }
-      } catch {
-        // Fall back to standard WebSocket constructor if fetch Upgrade is unsupported
-      }
-      if (!ws) {
-        ws = new WebSocket(FUTU_WS_ENDPOINT);
-      }
-      this.futuWs = ws;
+        if (!ws) {
+          ws = new WebSocket(FUTU_WS_ENDPOINT);
+        }
+        this.futuWs = ws;
 
-      const sendAuth = () => {
-        if (this.futuWs !== ws) return;
-        ws.send(
-          JSON.stringify({
-            action: 'auth',
-            data: {
-              auth_type: 'oauth2',
-              authorization: `Bearer ${token}`,
-            },
-          }),
-        );
-      };
+        const sendAuth = () => {
+          if (this.futuWs !== ws) return;
+          ws.send(
+            JSON.stringify({
+              action: 'auth',
+              data: {
+                auth_type: 'oauth2',
+                authorization: `Bearer ${token}`,
+              },
+            }),
+          );
+        };
 
-      ws.addEventListener('message', (ev: Event) => {
-        if (this.futuWs !== ws) return;
-        const recvTsMs = Date.now();
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== 'string') return;
-        this.handleFutuMessage(ws, raw, recvTsMs, overnightSyms);
-      });
+        ws.addEventListener('message', (ev: Event) => {
+          if (this.futuWs !== ws) return;
+          const recvTsMs = Date.now();
+          const raw = (ev as MessageEvent).data;
+          if (typeof raw !== 'string') return;
+          this.handleFutuMessage(ws, raw, recvTsMs, overnightSyms);
+        });
 
-      ws.addEventListener('error', () => {
-        if (this.futuWs !== ws) return;
-        this.futuWsState = 'error';
-        this.futuWsDetail = 'Futu WS error';
-      });
+        ws.addEventListener('error', () => {
+          if (this.futuWs !== ws) return;
+          this.futuWsState = 'error';
+          this.futuWsDetail = 'Futu WS error';
+        });
 
-      ws.addEventListener('close', () => {
-        if (this.futuWs !== ws) return;
+        ws.addEventListener('close', () => {
+          if (this.futuWs !== ws) return;
+          this.futuWs = null;
+          this.futuAuthed = false;
+          const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
+          if (flushed.length > 0) {
+            void this.persistAggregatedBars(flushed, 'futu-ws-1m');
+          }
+          if (this.futuWsState !== 'sleeping') {
+            this.futuWsState = 'disconnected';
+            this.futuRetryAfterMs = Date.now() + 5000;
+          }
+        });
+
+        if (acceptedViaFetch) {
+          sendAuth();
+        } else {
+          ws.addEventListener('open', sendAuth);
+        }
+      } catch (err) {
         this.futuWs = null;
-        this.futuAuthed = false;
-        const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
-        if (flushed.length > 0) {
-          void this.persistAggregatedBars(flushed, 'futu-ws-1m');
-        }
-        if (this.futuWsState !== 'sleeping') {
-          this.futuWsState = 'disconnected';
-          this.futuRetryAfterMs = Date.now() + 5000;
-        }
-      });
-
-      if (acceptedViaFetch) {
-        sendAuth();
-      } else {
-        ws.addEventListener('open', sendAuth);
+        this.futuWsState = 'error';
+        this.futuWsDetail = err instanceof Error ? err.message : String(err);
+        this.futuRetryAfterMs = Date.now() + 10_000;
       }
-    } catch (err) {
-      this.futuWs = null;
-      this.futuWsState = 'error';
-      this.futuWsDetail = err instanceof Error ? err.message : String(err);
-      this.futuRetryAfterMs = Date.now() + 10_000;
+    } finally {
+      this.futuConnecting = false;
     }
   }
 
@@ -1973,6 +2129,8 @@ export class MarketCollectorDO {
       return;
     }
 
+    this.reconnectActiveStreamsIfDue(now, win);
+
     if (win.isYehangsheHours && win.isRth && this.streamWsState === 'connected') {
       this.syncYehangsheRthOptionSubscriptions(true, win.clock.dateStr);
     }
@@ -2037,6 +2195,17 @@ export class MarketCollectorDO {
     // Aggregate 60s FlowWindow for Taker / Txn Flex
     const flowCutoff = now - 60_000;
     this.recentFlowEvents = this.recentFlowEvents.filter((e) => e.recvTsMs >= flowCutoff);
+    const aggCutoff = now - SPX0DTE_FLOW_DEDUPE_TTL_MS;
+    for (const [aggId, entry] of this.seenSpx0dteFlowByAggId.entries()) {
+      if (
+        entry.recvTsMs < aggCutoff ||
+        this.seenSpx0dteFlowByAggId.size > SPX0DTE_FLOW_DEDUPE_MAX_ENTRIES
+      ) {
+        this.seenSpx0dteFlowByAggId.delete(aggId);
+      } else {
+        break;
+      }
+    }
     let flowWindow: SkewbotFlowWindowInput | null = null;
     if (this.recentFlowEvents.length > 0) {
       let callBuyUsd = 0;
@@ -2267,54 +2436,181 @@ export class MarketCollectorDO {
     this.lastFlushAtMs = Date.now();
   }
 
-  private async flushArchiveStream(stream: ArchiveStreamName, force = false): Promise<void> {
+  private async flushArchiveStream(
+    stream: ArchiveStreamName,
+    force = false,
+    selective = false,
+  ): Promise<void> {
     const bucket = this.env.ARCHIVE_R2;
-    if (!bucket || this.streamFlushInFlight.has(stream)) return;
-    if (!force && Date.now() < this.streamFlushRetryAfterMs[stream]) return;
-    const entries = this.archiveBuffers[stream];
-    if (entries.length === 0) return;
-
-    this.streamFlushInFlight.add(stream);
-    const batch = entries.splice(0, entries.length);
-    this.archiveBufferBytes[stream] = 0;
-    try {
-      const res = await writePartitionedArchiveBatch(bucket, stream, batch, Date.now());
-      this.streamFlushRetryAfterMs[stream] = 0;
-      if (res.count > 0) {
-        this.dailyStats.r2Puts += res.puts;
-        this.dailyStats.r2BytesWritten += res.gzBytes;
+    if (!bucket) return;
+    if (this.streamFlushPromises[stream]) {
+      if (!force) return;
+      while (this.streamFlushPromises[stream]) {
+        await this.streamFlushPromises[stream];
       }
-      this.lastFlushAtMs = Date.now();
-    } catch (err) {
-      this.streamFlushRetryAfterMs[stream] = Date.now() + R2_RETRY_BACKOFF_MS;
-      console.warn(`[collector:r2:${stream}]`, err instanceof Error ? err.message : err);
-      const combined = [...batch, ...this.archiveBuffers[stream]];
-      let retainedCount = 0;
-      let retainedBytes = 0;
-      for (let i = combined.length - 1; i >= 0; i--) {
-        const entryBytes = combined[i]!.line.length + 1;
+    }
+    if (!force && Date.now() < this.streamFlushRetryAfterMs[stream]) return;
+    if (this.archiveBufferCounts[stream] === 0) return;
+
+    const streamQueues = this.archiveQueues[stream];
+    const nonEmpty = Array.from(streamQueues.entries()).filter(([, q]) => q.entries.length > 0);
+    if (nonEmpty.length === 0) {
+      this.archiveBufferCounts[stream] = 0;
+      this.archiveBufferBytes[stream] = 0;
+      return;
+    }
+
+    const selected: Array<[string, TickerArchiveQueue]> = [];
+    if (!selective || force) {
+      for (const pair of nonEmpty) {
+        selected.push(pair);
+      }
+    } else {
+      nonEmpty.sort(([, a], [, b]) => {
+        if (b.bytes !== a.bytes) return b.bytes - a.bytes;
+        return b.entries.length - a.entries.length;
+      });
+      let remBytes = this.archiveBufferBytes[stream];
+      let remCounts = this.archiveBufferCounts[stream];
+      const targetCounts = Math.floor(R2_EARLY_FLUSH_STREAM_ENTRIES * 0.6);
+      for (const pair of nonEmpty) {
+        const [, q] = pair;
+        const tickerExceeded =
+          q.bytes >= R2_EARLY_FLUSH_TICKER_BYTES ||
+          q.entries.length >= R2_EARLY_FLUSH_TICKER_ENTRIES;
+        const streamStillHigh =
+          remBytes > R2_EARLY_FLUSH_TARGET_STREAM_BYTES || remCounts > targetCounts;
+        if (tickerExceeded || streamStillHigh || selected.length === 0) {
+          selected.push(pair);
+          remBytes -= q.bytes;
+          remCounts -= q.entries.length;
+        }
         if (
-          retainedCount + 1 > MAX_R2_RETRY_ENTRIES ||
-          retainedBytes + entryBytes > MAX_R2_RETRY_BYTES
+          !tickerExceeded &&
+          remBytes <= R2_EARLY_FLUSH_TARGET_STREAM_BYTES &&
+          remCounts <= targetCounts
         ) {
           break;
         }
-        retainedCount += 1;
-        retainedBytes += entryBytes;
       }
-      const startIdx = combined.length - retainedCount;
-      const dropped = startIdx;
-      if (dropped > 0) {
-        this.dailyStats.r2DroppedEntries += dropped;
-      }
-      this.archiveBuffers[stream].splice(
+    }
+
+    const selectedBatches: Array<{
+      ticker: string;
+      entries: BiTemporalArchiveEntry[];
+      bytes: number;
+    }> = [];
+    for (const [ticker, q] of selected) {
+      streamQueues.delete(ticker);
+      this.archiveBufferCounts[stream] = Math.max(
         0,
-        this.archiveBuffers[stream].length,
-        ...combined.slice(startIdx),
+        this.archiveBufferCounts[stream] - q.entries.length,
       );
-      this.archiveBufferBytes[stream] = retainedBytes;
+      this.archiveBufferBytes[stream] = Math.max(0, this.archiveBufferBytes[stream] - q.bytes);
+      selectedBatches.push({ ticker, entries: q.entries, bytes: q.bytes });
+    }
+
+    const runPromise = (async () => {
+      let firstErr: unknown = null;
+      const failedBatches: Array<{
+        ticker: string;
+        entries: BiTemporalArchiveEntry[];
+        bytes: number;
+      }> = [];
+
+      // Upload 1 ticker shard at a time so 128 MiB DO memory stays flat under heavy flow bursts.
+      for (const item of selectedBatches) {
+        try {
+          const res = await writeArchiveBatch(bucket, stream, item.entries, Date.now(), item.ticker);
+          if (res.count > 0) {
+            this.dailyStats.r2Puts += 1;
+            this.dailyStats.r2BytesWritten += res.gzBytes;
+          }
+        } catch (err) {
+          if (!firstErr) firstErr = err;
+          failedBatches.push(item);
+        }
+      }
+
+      if (failedBatches.length === 0) {
+        this.streamFlushRetryAfterMs[stream] = 0;
+        this.lastFlushAtMs = Date.now();
+        return;
+      }
+
+      this.streamFlushRetryAfterMs[stream] = Date.now() + R2_RETRY_BACKOFF_MS;
+      console.warn(`[collector:r2:${stream}]`, firstErr instanceof Error ? firstErr.message : firstErr);
+
+      for (const failed of failedBatches) {
+        const existing = streamQueues.get(failed.ticker);
+        if (existing) {
+          existing.entries = [...failed.entries, ...existing.entries];
+          existing.bytes += failed.bytes;
+        } else {
+          streamQueues.set(failed.ticker, {
+            entries: [...failed.entries],
+            bytes: failed.bytes,
+          });
+        }
+        this.archiveBufferCounts[stream] += failed.entries.length;
+        this.archiveBufferBytes[stream] += failed.bytes;
+      }
+
+      if (
+        this.archiveBufferCounts[stream] > MAX_R2_RETRY_ENTRIES ||
+        this.archiveBufferBytes[stream] > MAX_R2_RETRY_BYTES
+      ) {
+        const allEntries: BiTemporalArchiveEntry[] = [];
+        for (const q of streamQueues.values()) {
+          allEntries.push(...q.entries);
+        }
+        allEntries.sort((a, b) => a.recvTsMs - b.recvTsMs);
+        let retainedCount = 0;
+        let retainedBytes = 0;
+        for (let i = allEntries.length - 1; i >= 0; i--) {
+          const entryBytes = allEntries[i]!.line.length + 1;
+          if (
+            retainedCount + 1 > MAX_R2_RETRY_ENTRIES ||
+            retainedBytes + entryBytes > MAX_R2_RETRY_BYTES
+          ) {
+            break;
+          }
+          retainedCount += 1;
+          retainedBytes += entryBytes;
+        }
+        const startIdx = allEntries.length - retainedCount;
+        if (startIdx > 0) {
+          this.dailyStats.r2DroppedEntries += startIdx;
+        }
+        streamQueues.clear();
+        let nextCount = 0;
+        let nextBytes = 0;
+        for (let i = startIdx; i < allEntries.length; i++) {
+          const e = allEntries[i]!;
+          const tk = sanitizeArchiveTicker(e.ticker);
+          const eb = e.line.length + 1;
+          let q = streamQueues.get(tk);
+          if (!q) {
+            q = { entries: [], bytes: 0 };
+            streamQueues.set(tk, q);
+          }
+          q.entries.push(e);
+          q.bytes += eb;
+          nextCount += 1;
+          nextBytes += eb;
+        }
+        this.archiveBufferCounts[stream] = nextCount;
+        this.archiveBufferBytes[stream] = nextBytes;
+      }
+    })();
+
+    this.streamFlushPromises[stream] = runPromise;
+    try {
+      await runPromise;
     } finally {
-      this.streamFlushInFlight.delete(stream);
+      if (this.streamFlushPromises[stream] === runPromise) {
+        delete this.streamFlushPromises[stream];
+      }
     }
   }
 

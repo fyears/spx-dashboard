@@ -1053,7 +1053,7 @@ export async function writePartitionedArchiveBatch(
   let gzBytes = 0;
   const keys: string[] = [];
 
-  const concurrency = 4;
+  const concurrency = 2;
   for (let i = 0; i < groups.length; i += concurrency) {
     const slice = groups.slice(i, i + concurrency);
     const results = await Promise.all(

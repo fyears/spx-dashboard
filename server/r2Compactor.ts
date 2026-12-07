@@ -19,8 +19,8 @@ export const R2_RAW_COMPACTION_STATE_KV_KEY = 'r2_raw_compaction_state_v1';
 export const R2_GROUND_TRUTH_MANIFEST_KV_KEY = 'r2_ground_truth_manifest_v1';
 const R2_RECONCILE_STATE_KV_KEY_REF = 'r2_ground_truth_reconcile_v1';
 
-const DEFAULT_MAX_PARTITIONS = 8;
-const DEFAULT_MAX_SHARD_READS = 120;
+const DEFAULT_MAX_PARTITIONS = 16;
+const DEFAULT_MAX_SHARD_READS = 250;
 const DEFAULT_MAX_RUN_GZ_BYTES = 16 * 1024 * 1024;
 const DEFAULT_SINGLE_PASS_GZ_BYTES = 2 * 1024 * 1024;
 const DEFAULT_SLICE_TARGET_GZ_BYTES = Math.floor(1.5 * 1024 * 1024);
@@ -199,11 +199,11 @@ function buildDedupeKey(stream: CuratedRawStreamName, obj: Record<string, unknow
   if (stream === 'ticks') {
     return `${String(obj.symbol ?? obj.ticker ?? '')}|${String(obj.event_ts_ms ?? '')}|${String(obj.price ?? '')}|${String(obj.size ?? '')}`;
   }
-  const explicitId = obj.id ?? obj.trade_id;
+  const explicitId = obj.aggregate_id ?? obj.id ?? obj.trade_id;
   if (explicitId !== undefined && explicitId !== null && String(explicitId).length > 0) {
     return `id:${String(explicitId)}`;
   }
-  return `${String(obj.contract ?? obj.symbol ?? obj.option_symbol ?? '')}|${String(obj.strike ?? '')}|${String(obj.right ?? obj.put_call ?? '')}|${String(obj.event_ts_ms ?? '')}|${String(obj.price ?? '')}|${String(obj.size ?? '')}|${String(obj.side ?? '')}|${String(obj.premium_usd ?? '')}`;
+  return `${String(obj.contract_symbol ?? obj.contract ?? obj.symbol ?? obj.option_symbol ?? '')}|${String(obj.min_strike_usd ?? obj.strike ?? '')}|${String(obj.max_strike_usd ?? '')}|${String(obj.right ?? obj.put_call ?? '')}|${String(obj.event_ts_ms ?? '')}|${String(obj.avg_fill_usd ?? obj.price ?? '')}|${String(obj.contracts ?? obj.size ?? '')}|${String(obj.side ?? '')}|${String(obj.premium_usd ?? '')}`;
 }
 
 async function listRawShards(
@@ -268,7 +268,8 @@ async function listRawShards(
     grp.shards.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const totalGzBytes = grp.shards.reduce((sum, s) => sum + s.size, 0);
     const lastKey = grp.shards[grp.shards.length - 1]?.key ?? '';
-    const sourceDigest = `${grp.shards.length}:${totalGzBytes}:${lastKey}`;
+    const baseDigest = `${grp.shards.length}:${totalGzBytes}:${lastKey}`;
+    const sourceDigest = grp.stream === 'flow' ? `v2:${baseDigest}` : baseDigest;
     out.push({
       partId,
       stream: grp.stream,
@@ -294,6 +295,32 @@ interface DedupedRawItem {
   e: number;
   r: number;
   l: string;
+  pc?: number;
+  ct?: number;
+}
+
+function shouldReplaceDedupItem(
+  stream: CuratedRawStreamName,
+  existing: DedupedRawItem,
+  next: DedupedRawItem,
+): boolean {
+  if (stream !== 'flow') {
+    return next.r < existing.r;
+  }
+  const existingPc = existing.pc ?? 0;
+  const nextPc = next.pc ?? 0;
+  if (nextPc !== existingPc) {
+    return nextPc > existingPc;
+  }
+  const existingCt = existing.ct ?? 0;
+  const nextCt = next.ct ?? 0;
+  if (nextCt !== existingCt) {
+    return nextCt > existingCt;
+  }
+  if (next.e !== existing.e) {
+    return next.e > existing.e;
+  }
+  return next.r < existing.r;
 }
 
 interface TimeSliceBound {
@@ -428,9 +455,23 @@ async function collectShardRangeIntoDedupMap(
       if (eventTsMs < lo || eventTsMs >= hi) return;
       const recvTsMs = Number.isFinite(recvTsNum) ? Math.floor(recvTsNum) : eventTsMs;
       const tieKey = buildDedupeKey(stream, parsed);
+      let candidate: DedupedRawItem;
+      if (stream === 'flow') {
+        const rawPc = Number(parsed.print_count ?? 0);
+        const rawCt = Number(parsed.contracts ?? parsed.size ?? 0);
+        candidate = {
+          e: eventTsMs,
+          r: recvTsMs,
+          l: rawLine,
+          pc: Number.isFinite(rawPc) && rawPc > 0 ? Math.floor(rawPc) : 0,
+          ct: Number.isFinite(rawCt) && rawCt > 0 ? rawCt : 0,
+        };
+      } else {
+        candidate = { e: eventTsMs, r: recvTsMs, l: rawLine };
+      }
       const existing = deduped.get(tieKey);
-      if (!existing || recvTsMs < existing.r) {
-        deduped.set(tieKey, { e: eventTsMs, r: recvTsMs, l: rawLine });
+      if (!existing || shouldReplaceDedupItem(stream, existing, candidate)) {
+        deduped.set(tieKey, candidate);
       }
     });
   }
@@ -502,6 +543,17 @@ export async function compactRawStreamsToR2(
     return false;
   });
 
+  // Finalize closed hours first, then oldest/uncompacted partitions first so heavy tickers cannot starve others.
+  dirtyGroups.sort((a, b) => {
+    if (a.finalized !== b.finalized) return a.finalized ? -1 : 1;
+    if (a.dateStr !== b.dateStr) return a.dateStr < b.dateStr ? -1 : 1;
+    if (a.hourStr !== b.hourStr) return a.hourStr < b.hourStr ? -1 : 1;
+    const aAt = state.partitions[a.partId]?.compactedAtMs ?? 0;
+    const bAt = state.partitions[b.partId]?.compactedAtMs ?? 0;
+    if (aAt !== bAt) return aAt - bAt;
+    return a.partId < b.partId ? -1 : a.partId > b.partId ? 1 : 0;
+  });
+
   const keys: string[] = [];
   const skippedOversized: SkippedOversizedPartition[] = [];
   let partitionsCompacted = 0;
@@ -518,14 +570,13 @@ export async function compactRawStreamsToR2(
       stoppedByBudget = true;
       break;
     }
-    if (
-      shardsRead > 0 &&
-      (shardsRead >= maxShardReads ||
-        shardsRead + grp.shards.length > maxShardReads ||
-        runGzBytes >= maxRunGzBytes)
-    ) {
+    if (shardsRead > 0 && (shardsRead >= maxShardReads || runGzBytes >= maxRunGzBytes)) {
       stoppedByBudget = true;
       break;
+    }
+    if (shardsRead > 0 && shardsRead + grp.shards.length > maxShardReads) {
+      stoppedByBudget = true;
+      continue;
     }
     if (grp.totalGzBytes > maxPartitionBytes) {
       skippedOversized.push({

@@ -735,6 +735,303 @@ describe('R2 raw stream compactor & ground-truth manifest', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('deduplicates flow by aggregate_id (keeping latest print_count/contracts), avoids strike/contract collisions, and preserves anti-starvation scheduling', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-r2-flow-dedupe-order-'));
+    try {
+      const store = new SqliteMarketStore(join(dir, 'market.db'));
+      await store.init();
+      const db = store.getD1Adapter();
+      const { bucket, stored } = createMemoryR2Full();
+
+      const closedHourMs = Date.UTC(2026, 11, 7, 14, 30, 0); // 09:30 ET 2026-12-07
+      const openHourMs = Date.UTC(2026, 11, 7, 15, 30, 0); // 10:30 ET 2026-12-07
+
+      // 1. Flow cumulative aggregate_id updates + distinct contract fallback collision check
+      await writeArchiveBatch(
+        bucket,
+        'flow',
+        [
+          {
+            ticker: 'AAPL',
+            eventTsMs: closedHourMs + 544,
+            recvTsMs: closedHourMs + 877,
+            line: JSON.stringify({
+              aggregate_id: 'agg-aapl-1',
+              contract_symbol: 'O:AAPL261207C00350000',
+              right: 'C',
+              side: 'at_bid',
+              contracts: 2,
+              premium_usd: 200,
+              print_count: 1,
+              event_ts_ms: closedHourMs + 544,
+              recv_ts_ms: closedHourMs + 877,
+            }),
+          },
+          {
+            ticker: 'AAPL',
+            eventTsMs: closedHourMs + 1000,
+            recvTsMs: closedHourMs + 1100,
+            line: JSON.stringify({
+              contract_symbol: 'O:AAPL261207C00350000',
+              min_strike_usd: 350,
+              max_strike_usd: 350,
+              avg_fill_usd: 1.5,
+              contracts: 10,
+              right: 'C',
+              side: 'at_ask',
+              premium_usd: 1500,
+              event_ts_ms: closedHourMs + 1000,
+              recv_ts_ms: closedHourMs + 1100,
+            }),
+          },
+          {
+            ticker: 'AAPL',
+            eventTsMs: closedHourMs + 1000,
+            recvTsMs: closedHourMs + 1105,
+            line: JSON.stringify({
+              contract_symbol: 'O:AAPL261207C00355000',
+              min_strike_usd: 355,
+              max_strike_usd: 355,
+              avg_fill_usd: 1.5,
+              contracts: 10,
+              right: 'C',
+              side: 'at_ask',
+              premium_usd: 1500,
+              event_ts_ms: closedHourMs + 1000,
+              recv_ts_ms: closedHourMs + 1105,
+            }),
+          },
+          // Identical payload re-delivery for agg-aapl-same: earlier recv_ts_ms must win
+          {
+            ticker: 'AAPL',
+            eventTsMs: closedHourMs + 2000,
+            recvTsMs: closedHourMs + 2500,
+            line: JSON.stringify({
+              aggregate_id: 'agg-aapl-same',
+              contract_symbol: 'O:AAPL261207P00340000',
+              right: 'P',
+              side: 'at_ask',
+              contracts: 5,
+              premium_usd: 800,
+              print_count: 1,
+              event_ts_ms: closedHourMs + 2000,
+              recv_ts_ms: closedHourMs + 2500,
+            }),
+          },
+        ],
+        closedHourMs + 500,
+        'AAPL',
+      );
+      await writeArchiveBatch(
+        bucket,
+        'flow',
+        [
+          {
+            ticker: 'AAPL',
+            eventTsMs: closedHourMs + 745,
+            recvTsMs: closedHourMs + 1573,
+            line: JSON.stringify({
+              aggregate_id: 'agg-aapl-1',
+              contract_symbol: 'O:AAPL261207C00350000',
+              right: 'C',
+              side: 'at_bid',
+              contracts: 16,
+              premium_usd: 1600,
+              print_count: 5,
+              event_ts_ms: closedHourMs + 745,
+              recv_ts_ms: closedHourMs + 1573,
+            }),
+          },
+          {
+            ticker: 'AAPL',
+            eventTsMs: closedHourMs + 2000,
+            recvTsMs: closedHourMs + 2100,
+            line: JSON.stringify({
+              aggregate_id: 'agg-aapl-same',
+              contract_symbol: 'O:AAPL261207P00340000',
+              right: 'P',
+              side: 'at_ask',
+              contracts: 5,
+              premium_usd: 800,
+              print_count: 1,
+              event_ts_ms: closedHourMs + 2000,
+              recv_ts_ms: closedHourMs + 2100,
+            }),
+          },
+        ],
+        closedHourMs + 2000,
+        'AAPL',
+      );
+
+      // 2. Closed hour NVDA (finalized) vs open hour AAPL & ZZTOP (non-finalized) + seed recently compacted AAPL in open hour
+      await writeArchiveBatch(
+        bucket,
+        'flow',
+        [
+          {
+            ticker: 'NVDA',
+            eventTsMs: closedHourMs + 100,
+            recvTsMs: closedHourMs + 120,
+            line: JSON.stringify({
+              aggregate_id: 'nvda-closed-1',
+              ticker: 'NVDA',
+              event_ts_ms: closedHourMs + 100,
+              recv_ts_ms: closedHourMs + 120,
+            }),
+          },
+        ],
+        closedHourMs + 100,
+        'NVDA',
+      );
+      // 3 shards in open-hour AAPL (seed state so AAPL has higher compactedAtMs AND > remaining shard budget after NVDA+closedAAPL+ticks+nbbo)
+      for (let s = 0; s < 3; s++) {
+        await writeArchiveBatch(
+          bucket,
+          'flow',
+          [
+            {
+              ticker: 'AAPL',
+              eventTsMs: openHourMs + s * 1000,
+              recvTsMs: openHourMs + s * 1000 + 10,
+              line: JSON.stringify({
+                aggregate_id: `aapl-open-${s}`,
+                ticker: 'AAPL',
+                event_ts_ms: openHourMs + s * 1000,
+                recv_ts_ms: openHourMs + s * 1000 + 10,
+              }),
+            },
+          ],
+          openHourMs + s * 1000,
+          'AAPL',
+        );
+      }
+      await writeArchiveBatch(
+        bucket,
+        'flow',
+        [
+          {
+            ticker: 'VIX',
+            eventTsMs: openHourMs + 200,
+            recvTsMs: openHourMs + 210,
+            line: JSON.stringify({
+              aggregate_id: 'vix-open-1',
+              ticker: 'VIX',
+              event_ts_ms: openHourMs + 200,
+              recv_ts_ms: openHourMs + 210,
+            }),
+          },
+        ],
+        openHourMs + 200,
+        'VIX',
+      );
+
+      // Seed state so open-hour AAPL was compacted recently, while open-hour VIX has never been compacted (compactedAtMs = 0)
+      await db
+        .prepare('INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES (?, ?, ?)')
+        .bind(
+          R2_RAW_COMPACTION_STATE_KV_KEY,
+          JSON.stringify({
+            version: 2,
+            lastRunAtMs: openHourMs + 500,
+            lastHourlyCronSlot: null,
+            lastEodFinalizedDate: null,
+            pendingBacklog: true,
+            partitions: {
+              'flow|AAPL|2026-12-07|10': {
+                sourceDigest: 'stale-digest',
+                compactedAtMs: openHourMs + 500,
+                rows: 1,
+                sha256: 'abc',
+                finalized: false,
+                key: 'curated/flow/AAPL/2026-12-07/10/flow-AAPL-20261207T10.ndjson.gz',
+              },
+            },
+          }),
+          openHourMs + 500,
+        )
+        .run();
+
+      // nowMs = 10:35 ET -> hour 09 finalized (since mins=635 >= 610), hour 10 NOT finalized
+      // maxShardReads = 4:
+      //   1. flow|AAPL|09 (2 shards, finalized) -> shardsRead = 2
+      //   2. flow|NVDA|09 (1 shard, finalized)  -> shardsRead = 3
+      //   3. Next unfinalized order has VIX (compactedAtMs=0, 1 shard) BEFORE AAPL (compactedAtMs>0, 3 shards)!
+      // Even if maxShardReads = 5 and we also test deferral: here budget runs 3 or 4 partitions cleanly!
+      const compactNow = Date.UTC(2026, 11, 7, 15, 35, 0);
+      const res = await compactRawStreamsToR2(
+        { db, bucket },
+        { nowMs: compactNow, maxShardReads: 5, maxPartitions: 10 },
+      );
+      assert.equal(res.ok, true);
+      // 2 (AAPL 09) + 1 (NVDA 09) + 1 (VIX 10, oldest/never-compacted) = 4 shards; then AAPL 10 (3 shards) exceeds 5 -> deferred (done: false)
+      assert.equal(res.done, false);
+      assert.deepEqual(res.keys, [
+        'curated/flow/AAPL/2026-12-07/09/flow-AAPL-20261207T09.ndjson.gz',
+        'curated/flow/NVDA/2026-12-07/09/flow-NVDA-20261207T09.ndjson.gz',
+        'curated/flow/VIX/2026-12-07/10/flow-VIX-20261207T10.ndjson.gz',
+      ]);
+
+      // Verify flow/AAPL/09 dedupe kept updated print_count=5 contracts=16, kept both 350 & 355 strikes, and earliest recv_ts_ms on identical dup
+      const aapl09Obj = stored.get('curated/flow/AAPL/2026-12-07/09/flow-AAPL-20261207T09.ndjson.gz')!;
+      const aaplRows = gunzipSync(aapl09Obj.bytes)
+        .toString('utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      assert.equal(aaplRows.length, 4);
+      const agg1 = aaplRows.find((r) => r.aggregate_id === 'agg-aapl-1');
+      assert.ok(agg1);
+      assert.equal(agg1.print_count, 5);
+      assert.equal(agg1.contracts, 16);
+      assert.equal(agg1.premium_usd, 1600);
+      const sameAgg = aaplRows.find((r) => r.aggregate_id === 'agg-aapl-same');
+      assert.ok(sameAgg);
+      assert.equal(sameAgg.recv_ts_ms, closedHourMs + 2100);
+      assert.ok(aaplRows.some((r) => r.contract_symbol === 'O:AAPL261207C00350000' && r.contracts === 10));
+      assert.ok(aaplRows.some((r) => r.contract_symbol === 'O:AAPL261207C00355000' && r.contracts === 10));
+
+      // Verify head-of-line deferral: if VIX shard were after a 3-shard SPY in hour 10 and maxShardReads=4 after hour 09 (3 shards),
+      // SPY (3 shards -> 3+3=6 > 4) is deferred and VIX (1 shard -> 3+1=4) still finishes in the same run!
+      await writeArchiveBatch(
+        bucket,
+        'flow',
+        [{ ticker: 'TSLA', eventTsMs: openHourMs + 300, recvTsMs: openHourMs + 310, line: JSON.stringify({ aggregate_id: 'tsla-open-1', ticker: 'TSLA', event_ts_ms: openHourMs + 300, recv_ts_ms: openHourMs + 310 }) }],
+        openHourMs + 300,
+        'TSLA',
+      );
+      // Force AAPL 10 to appear BEFORE TSLA 10 by setting TSLA compactedAtMs > AAPL compactedAtMs, then run with maxShardReads = 1 -> first partition (AAPL 10, 3 shards) runs? No:
+      // Reset state so NVDA 09 (1 shard) is already synced, AAPL 09 (2 shards) runs first (shardsRead=2), AAPL 10 (3 shards, > maxShardReads=3!) is deferred while VIX/TSLA (1 shard each) run!
+      await db
+        .prepare('INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES (?, ?, ?)')
+        .bind(
+          R2_RAW_COMPACTION_STATE_KV_KEY,
+          JSON.stringify({
+            version: 2,
+            lastRunAtMs: openHourMs + 600,
+            lastHourlyCronSlot: null,
+            lastEodFinalizedDate: null,
+            pendingBacklog: true,
+            partitions: {},
+          }),
+          openHourMs + 600,
+        )
+        .run();
+      // With empty state: AAPL|09 (2 shards) + NVDA|09 (1 shard) => shardsRead=3.
+      // Next alphabetically in hour 10 is AAPL|10 (3 shards -> 3+3=6 > 4) -> deferred! TSLA|10 (1 shard -> 3+1=4 <= 4) still compacts!
+      const resDefer = await compactRawStreamsToR2(
+        { db, bucket },
+        { nowMs: compactNow + 1000, maxShardReads: 4, maxPartitions: 10 },
+      );
+      assert.equal(resDefer.done, false);
+      assert.ok(
+        resDefer.keys.includes('curated/flow/TSLA/2026-12-07/10/flow-TSLA-20261207T10.ndjson.gz'),
+        'small partition after oversized shard-budget partition must not be head-of-line starved',
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('R2 S3 SigV4 client (Node VPS compatibility)', () => {

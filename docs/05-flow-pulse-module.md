@@ -91,7 +91,7 @@ flowchart LR
 
 ### 4.2 追踪器、UI 组件与回放（[shared/flowPulse/tracker.ts](../shared/flowPulse/tracker.ts) & `src/flowPulse/*`）
 - **`FlowEventTracker` 与分发持久化机制**：
-  - `server/collectorDo.ts` 通过 `/v1/flow/stream` `filter.tickers` 订阅 `SPX/SPXW/SPXO/VIX/VIXW/QQQ` 与 `spotWatchlist` 全到期日及单/多腿订单流归档至 **`ARCHIVE_R2` `flow/` 前缀**（保留完整上游原始字段用于离线重演）；进入 Flow Pulse 内存状态前经 `classifyYehangsheFlowRow` 严格筛选 `root === 'SPXW'` 当日 0DTE 单腿成交（排除月期权、多腿 `package` 与杠杆 ETF），每 5s 计算 `calculate_flow_pulse` 并通过 WS `'flow'` 通道广播 `{ type: 'flow_pulse', result, eventTsMs, recvTsMs }`（信号结果不单独写 D1）。
+  - `server/collectorDo.ts` 通过 `/v1/flow/stream` `filter.tickers` 订阅 `SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ` 与 `spotWatchlist` 全到期日及单/多腿订单流归档至 **`ARCHIVE_R2` `flow/` 前缀**（保留完整上游原始字段用于离线重演）；进入 Flow Pulse 内存状态前经 `classifyYehangsheFlowRow` 严格筛选 `root === 'SPXW'` 当日 0DTE 单腿成交（排除月期权、多腿 `package` 与杠杆 ETF），并由 `seenSpx0dteFlowByAggId`（5 分钟 TTL）按 `aggregate_id` 对上游累进重推更新做增量差额去重（保留最高 `print_count`/`contracts`、防止同一笔多次推送被重复累加），每 5s 计算 `calculate_flow_pulse` 并通过 WS `'flow'` 通道广播 `{ type: 'flow_pulse', result, eventTsMs, recvTsMs }`（信号结果不单独写 D1）。
   - `FlowEventTracker` 在内存与前端视图侧维护信号状态切换生命周期、5 分钟同桶去重与实时事件列表。
 - **前端可视化与交互**：
   - [src/flowPulse/panelUi.ts](../src/flowPulse/panelUi.ts)：左侧/侧边 Flow Pulse 实时仪表盘与 G1–G4 评分明细卡片。

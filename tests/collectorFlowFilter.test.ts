@@ -40,7 +40,7 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
     assert.equal('kind' in sub.filter, false, 'must NOT limit filter.kind to single-leg only');
 
     assert.equal(sub.filter.tickers.length, 50);
-    assert.deepEqual(sub.filter.tickers.slice(0, 6), [...FLOW_CORE_TICKERS]);
+    assert.deepEqual(sub.filter.tickers.slice(0, 7), [...FLOW_CORE_TICKERS]);
     assert.ok(sub.filter.tickers.includes('SPY'));
     assert.ok(sub.filter.tickers.includes('NVDA'));
     assert.ok(sub.filter.tickers.includes('BRK.B'));
@@ -48,9 +48,9 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
     assert.equal(new Set(sub.filter.tickers).size, sub.filter.tickers.length);
   });
 
-  it('classifies SPX/SPXW/SPXO/VIX/VIXW/QQQ/watchlist accurately and blocks leveraged ETF false matches', () => {
+  it('classifies SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ/watchlist accurately and blocks leveraged ETF false matches', () => {
     const activeDate = '2026-12-04';
-    // Even if spotWatchlist omits VIX, QQQ, SPXO, SPXW, core roots remain watched
+    // Even if spotWatchlist omits SPY, VIX, QQQ, SPXO, SPXW, core roots remain watched
     const watched = buildYehangsheFlowWatchedSet(buildYehangsheFlowFilterTickers(['AAPL']));
 
     // 1. Clean SPXW 0DTE single-leg (strategy: null and strategy: 'single')
@@ -190,8 +190,22 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       assert.equal(res.entersSpx0dteAnalytics, false);
     }
 
-    // 7. QQQ order & package -> archived under QQQ even when omitted from watchlist
-    for (const qqqRow of [
+    // 7. SPY & QQQ orders & packages -> archived under SPY / QQQ even when omitted from watchlist
+    for (const etfRow of [
+      {
+        ticker: 'SPY',
+        contract_symbol: 'O:SPY261218P00600000',
+        expiration: '2026-12-18',
+        kind: 'order',
+      },
+      {
+        ticker: 'SPY',
+        contract_symbol: null,
+        expiration: null,
+        kind: 'package',
+        strategy: 'vertical_spread',
+        leg_count: 2,
+      },
       {
         ticker: 'QQQ',
         contract_symbol: 'O:QQQ261218C00530000',
@@ -207,9 +221,9 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
         leg_count: 4,
       },
     ]) {
-      const res = classifyYehangsheFlowRow(qqqRow, activeDate, watched);
+      const res = classifyYehangsheFlowRow(etfRow, activeDate, watched);
       assert.equal(res.watched, true);
-      assert.equal(res.archiveTicker, 'QQQ');
+      assert.equal(res.archiveTicker, etfRow.ticker);
       assert.equal(res.entersSpx0dteAnalytics, false);
     }
 
@@ -334,9 +348,9 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
 
       const internal = doInst as unknown as {
         connectYehangsheFlow: (etDate: string) => Promise<void>;
-        archiveBuffers: Record<string, Array<{ ticker?: string; line: string }>>;
-        recentFlowEvents: Array<{ strike: number; right: string; buyUsd: number; sellUsd: number }>;
-        cumFlowByContract: Map<string, { strike: number; right: string; cumBuyUsd: number }>;
+        archiveQueues: Record<string, Map<string, { entries: Array<{ ticker?: string; line: string }>; bytes: number }>>;
+        recentFlowEvents: Array<{ strike: number; right: string; buyUsd: number; sellUsd: number; size: number }>;
+        cumFlowByContract: Map<string, { strike: number; right: string; cumBuyUsd: number; cumBuyVol: number; askSweep: boolean }>;
         flowEgressBytes: number;
       };
 
@@ -373,14 +387,14 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       assert.ok(subPayload.filter);
       assert.equal(subPayload.filter.expirations, undefined);
       assert.equal(subPayload.filter.kind, undefined);
-      for (const expected of ['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'QQQ', 'NVDA', 'TSLA']) {
+      for (const expected of ['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'SPY', 'QQQ', 'NVDA', 'TSLA']) {
         assert.ok(
           subPayload.filter.tickers!.includes(expected),
           `Expected filter.tickers to contain ${expected}`,
         );
       }
 
-      // 2. Flow batch with mixed SPXW 0DTE single-leg, SPX monthly, SPX package, SPXO, VIXW, QQQ, and SPXL
+      // 2. Flow batch with mixed SPXW 0DTE single-leg, SPX monthly, SPX package, SPXO, VIXW, SPY, QQQ, and SPXL
       const occurredAt = `${activeEtDate}T15:30:00.000Z`;
       dispatchMsg({
         type: 'flow',
@@ -474,6 +488,20 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
             occurred_at: occurredAt,
           },
           {
+            aggregate_id: 'f-spy-order',
+            ticker: 'SPY',
+            contract_symbol: 'O:SPY261218P00600000',
+            expiration: '2026-12-18',
+            right: 'P',
+            side: 'at_ask',
+            kind: 'order',
+            strategy: null,
+            leg_count: 0,
+            contracts: 25,
+            premium_usd: 11250,
+            occurred_at: occurredAt,
+          },
+          {
             aggregate_id: 'f-qqq-pkg',
             ticker: 'QQQ',
             contract_symbol: null,
@@ -505,13 +533,13 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       });
 
       const archivedByTicker = new Map<string, number>();
-      for (const entry of internal.archiveBuffers.flow!) {
-        const tk = entry.ticker ?? '';
-        archivedByTicker.set(tk, (archivedByTicker.get(tk) ?? 0) + 1);
+      for (const [tk, q] of internal.archiveQueues.flow!.entries()) {
+        archivedByTicker.set(tk, q.entries.length);
       }
       assert.equal(archivedByTicker.get('SPX'), 3, 'SPXW 0DTE + SPX monthly + SPX package archive under SPX');
       assert.equal(archivedByTicker.get('SPXO'), 2, 'SPXO order + package archive under SPXO');
       assert.equal(archivedByTicker.get('VIX'), 1, 'VIXW order archives under VIX');
+      assert.equal(archivedByTicker.get('SPY'), 1, 'SPY order archives under SPY');
       assert.equal(archivedByTicker.get('QQQ'), 1, 'QQQ package archives under QQQ');
       assert.equal(archivedByTicker.get('SPXL'), undefined, 'SPXL must be excluded');
 
@@ -532,6 +560,263 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       dispatchMsg({ type: 'subscribe_rejected', channel: 'flow', reason: 'restricted' });
       status = (await (await doInst.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
       assert.match(status.flowWsDetail, /^Subscribe rejected: restricted/);
+    } finally {
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates cumulative SPXW aggregate_id updates in real-time memory and flushes heavy tickers selectively to R2', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-do-flow-delta-flush-'));
+    const origFetch = globalThis.fetch;
+    try {
+      const masterSecret = 'flow-delta-flush-secret-1234';
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      await marketStore.init();
+      await marketStore.upsertAccount({
+        username: 'collector-user',
+        passwordHash: await hashPassword('pw-flow-99999', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-key-test-0002', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'AAPL', 'NVDA'],
+          heatmapWatchlist: ['SPX'],
+        }),
+        updatedAt: Date.now(),
+      });
+
+      const d1 = marketStore.getD1Adapter();
+      const storageMap = new Map<string, unknown>();
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-flow-delta-flush' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets() {
+          return [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockCfWs = {
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener(type: string, listener: (ev: unknown) => void) {
+          const arr = listeners.get(type) ?? [];
+          arr.push(listener);
+          listeners.set(type, arr);
+        },
+      };
+
+      globalThis.fetch = (async () => ({
+        status: 101,
+        webSocket: mockCfWs,
+        text: async () => '',
+      }) as unknown as Response) as typeof fetch;
+
+      const r2PutKeys: string[] = [];
+      const mockR2 = {
+        async put(key: string) {
+          r2PutKeys.push(key);
+          return { key, size: 1, uploaded: new Date() };
+        },
+        async get() {
+          return null;
+        },
+        async head() {
+          return null;
+        },
+        async list() {
+          return { objects: [], truncated: false };
+        },
+        async delete() {},
+      };
+
+      const doInst = new MarketCollectorDO(ctx, {
+        DB: d1,
+        ARCHIVE_R2: mockR2,
+        ACCOUNT_SECRET: masterSecret,
+      } as unknown as CollectorDoEnv);
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        connectYehangsheFlow: (etDate: string) => Promise<void>;
+        archiveQueues: Record<string, Map<string, { entries: Array<{ ticker?: string; line: string }>; bytes: number }>>;
+        streamFlushPromises: Record<string, Promise<void> | undefined>;
+        pushArchiveEntry: (
+          stream: 'flow',
+          ticker: string,
+          obj: Record<string, unknown>,
+          eventTsMs: number,
+          recvTsMs: number,
+        ) => void;
+        flushArchiveBuffers: (force?: boolean) => Promise<void>;
+        recentFlowEvents: Array<{ strike: number; right: string; buyUsd: number; sellUsd: number; size: number }>;
+        cumFlowByContract: Map<
+          string,
+          { strike: number; right: string; cumBuyUsd: number; cumBuyVol: number; askSweep: boolean }
+        >;
+      };
+
+      const activeEtDate = formatEtDate(Date.now());
+      const activeYymmdd = `${activeEtDate.slice(2, 4)}${activeEtDate.slice(5, 7)}${activeEtDate.slice(8, 10)}`;
+      await internal.connectYehangsheFlow(activeEtDate);
+      const messageHandlers = listeners.get('message') ?? [];
+      const dispatchMsg = (payload: unknown) => {
+        const data = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        for (const fn of messageHandlers) {
+          fn({ data });
+        }
+      };
+      dispatchMsg({ type: 'hello', session_id: 's-delta' });
+
+      // 1. Cumulative replacement updates sharing aggregate_id must NOT double-count
+      const occurredAt = `${activeEtDate}T15:35:00.000Z`;
+      dispatchMsg({
+        type: 'flow',
+        channel: 'flow',
+        rows: [
+          {
+            aggregate_id: 'agg-cum-1',
+            ticker: 'SPX',
+            contract_symbol: `O:SPXW${activeYymmdd}C06050000`,
+            expiration: activeEtDate,
+            right: 'C',
+            side: 'at_ask',
+            kind: 'order',
+            strategy: null,
+            leg_count: 0,
+            print_count: 1,
+            contracts: 1,
+            premium_usd: 240,
+            min_strike_usd: 6050,
+            max_strike_usd: 6050,
+            occurred_at: occurredAt,
+          },
+          {
+            aggregate_id: 'agg-cum-1',
+            ticker: 'SPX',
+            contract_symbol: `O:SPXW${activeYymmdd}C06050000`,
+            expiration: activeEtDate,
+            right: 'C',
+            side: 'at_ask',
+            kind: 'order',
+            strategy: null,
+            leg_count: 0,
+            print_count: 2,
+            contracts: 2,
+            premium_usd: 501,
+            min_strike_usd: 6050,
+            max_strike_usd: 6050,
+            occurred_at: occurredAt,
+          },
+          {
+            aggregate_id: 'agg-cum-1',
+            ticker: 'SPX',
+            contract_symbol: `O:SPXW${activeYymmdd}C06050000`,
+            expiration: activeEtDate,
+            right: 'C',
+            side: 'at_ask',
+            kind: 'order',
+            strategy: null,
+            leg_count: 0,
+            has_sweep: true,
+            print_count: 3,
+            contracts: 3,
+            premium_usd: 755,
+            min_strike_usd: 6050,
+            max_strike_usd: 6050,
+            occurred_at: occurredAt,
+          },
+          {
+            // Stale out-of-order regression must be ignored in analytics
+            aggregate_id: 'agg-cum-1',
+            ticker: 'SPX',
+            contract_symbol: `O:SPXW${activeYymmdd}C06050000`,
+            expiration: activeEtDate,
+            right: 'C',
+            side: 'at_ask',
+            kind: 'order',
+            strategy: null,
+            leg_count: 0,
+            print_count: 2,
+            contracts: 2,
+            premium_usd: 501,
+            min_strike_usd: 6050,
+            max_strike_usd: 6050,
+            occurred_at: occurredAt,
+          },
+        ],
+      });
+
+      assert.equal(internal.recentFlowEvents.length, 1, 'same aggregate_id updates must replace instead of appending');
+      assert.equal(internal.recentFlowEvents[0]!.buyUsd, 755);
+      assert.equal(internal.recentFlowEvents[0]!.size, 3);
+      const cum = internal.cumFlowByContract.get('6050_C');
+      assert.ok(cum);
+      assert.equal(cum.cumBuyUsd, 755);
+      assert.equal(cum.cumBuyVol, 3);
+      assert.equal(cum.askSweep, true);
+      assert.equal(
+        internal.archiveQueues.flow!.get('SPX')!.entries.length,
+        4,
+        'raw archive preserves all frames untouched',
+      );
+
+      // 2. Selective early flush drains ONLY heavy (>3 MiB) ticker queues while sparing quiet tickers
+      const nowMs = Date.UTC(2026, 11, 7, 15, 36, 0);
+      for (let i = 0; i < 5; i++) {
+        internal.pushArchiveEntry('flow', 'AAPL', { aggregate_id: `aapl-${i}` }, nowMs + i, nowMs + i);
+        internal.pushArchiveEntry('flow', 'VIX', { aggregate_id: `vix-${i}` }, nowMs + i, nowMs + i);
+      }
+      const pad = 'x'.repeat(1600);
+      for (let i = 0; i < 2050; i++) {
+        internal.pushArchiveEntry(
+          'flow',
+          'SPX',
+          { aggregate_id: `spx-burst-${i}`, pad },
+          nowMs + i,
+          nowMs + i,
+        );
+      }
+      if (internal.streamFlushPromises.flow) {
+        await internal.streamFlushPromises.flow;
+      }
+
+      assert.equal(r2PutKeys.length, 1, 'selective flush must write only the heavy SPX shard');
+      assert.match(r2PutKeys[0]!, /^flow\/SPX\//);
+      assert.ok(
+        (internal.archiveQueues.flow!.get('SPX')?.entries.length ?? 0) < 250,
+        'heavy SPX queue must be drained upon crossing threshold (leaving only post-trigger tail)',
+      );
+      assert.equal(internal.archiveQueues.flow!.get('AAPL')?.entries.length, 5);
+      assert.equal(internal.archiveQueues.flow!.get('VIX')?.entries.length, 5);
+
+      await internal.flushArchiveBuffers(true);
+      assert.ok(r2PutKeys.length >= 3);
+      assert.ok(r2PutKeys.some((k) => k.startsWith('flow/AAPL/')));
+      assert.ok(r2PutKeys.some((k) => k.startsWith('flow/VIX/')));
+      const st = (await (await doInst.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(st.buffered.flow, 0);
     } finally {
       globalThis.fetch = origFetch;
       rmSync(dir, { recursive: true, force: true });

@@ -26,14 +26,14 @@
 | **D1 确定流 · 关键价位** | `key_levels/{TICKER}/{YYYY}/key_levels-{TICKER}-{YYYY}.ndjson.gz` | 每小时 `:15` 增量核对 `COUNT(*):MAX(updated_at)` 摘要；清空则自动 `delete` | 标的 × 年 `YYYY` | **单标的逐日关键价位明细行**（`price`, `role`, `strength`, `direction`, `kind`） | 过往年份标 `true`；当年跨年后标 `true` |
 | **D1 确定流 · 标的元数据** | `instruments/ALL/snapshot/instruments-ALL-snapshot.ndjson.gz` | 每小时 `:15` 比对全表摘要，有新增/变更即整库覆盖 | 全局全库快照 | **单标的静态配置**（`symbol`, `asset_class`, `underlying`, `extended_time`, `tick_size`） | **恒定 `finalized='true'`** |
 | **高频融合 · 0DTE 期权 NBBO** | `curated/nbbo/{TICKER}/{YYYY-MM-DD}/{HH}/nbbo-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz` | 每小时 `:15`（及积压每 `15m`；D1 重度回填轮自动让位错峰）流式/切片去重归并 | 标的 × ET 日期 × **ET 小时 `HH`** | **事件驱动最优买卖报价**（`bid/ask` 变化或 `>= 250ms` 节流；按主键去重保留最早 `recv_ts_ms`，按 `event_ts_ms ASC` 排序） | **该 ET 小时收盘 `+ 10 分钟`（`HH+1:10 ET`）**或历史日即时标 `true` |
-| **高频融合 · 期权订单流** | `curated/flow/{TICKER}/{YYYY-MM-DD}/{HH}/flow-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz` | 同上（`> 2 MiB gz` 自动切 4–24 个时间切片流式合并，保证 `sha256` 一致且安全运行于 128 MiB Worker） | 标的 × ET 日期 × **ET 小时 `HH`** | **逐笔 Taker / Sweep 订单流**（`premium_usd > 0`，保留 `event_ts_ms`, `recv_ts_ms`） | **该 ET 小时收盘 `+ 10 分钟`**或历史日即时标 `true` |
+| **高频融合 · 期权订单流** | `curated/flow/{TICKER}/{YYYY-MM-DD}/{HH}/flow-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz` | 同上（`> 2 MiB gz` 自动切 4–24 个时间切片流式合并，保证 `sha256` 一致且安全运行于 128 MiB Worker） | 标的 × ET 日期 × **ET 小时 `HH`** | **逐笔 Taker / Sweep 订单流**（`premium_usd > 0`，按 `aggregate_id` 去重保留最高 `print_count`/`contracts`/`event_ts_ms` 最新聚合快照，保留 `event_ts_ms`, `recv_ts_ms`） | **该 ET 小时收盘 `+ 10 分钟`**或历史日即时标 `true` |
 | **高频融合 · 逐笔行情 Tick** | `curated/ticks/{TICKER}/{YYYY-MM-DD}/{HH}/ticks-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz` | 同上 | 标的 × ET 日期 × **ET 小时 `HH`** | **逐笔成交 Print**（含 Spot / 股票 / 夜盘期货，`outlier_filtered: true` 毛刺留痕审计） | **该 ET 小时收盘 `+ 10 分钟`**或历史日即时标 `true` |
 
 ### 0.2 仅用于在线运行与采集缓冲的运行时路径 / 状态清单
 
 | 存储层 | 物理位置 / 键名 / 表名 | 写入与维护周期 | 对应存储信息与用途 | 是否进 Ground Truth / 可重建性 |
 | --- | --- | --- | --- | --- |
-| **R2 Bronze 原始着陆流** | `{nbbo,flow,ticks,heatmap,skewbot}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`（含早期无 ticker 旧前缀只读兼容） | DO 每 **5 分钟**或单流满 **50,000 行 / 8 MB**刷写（失败 15s 退避、上限 100k 行 / 16 MiB） | DO 流式采集第一现场原始批次（`layer='raw'`，只增不删）；其中 `nbbo/flow/ticks` 会被定期融合进 `curated/`；`heatmap/skewbot` 原始片作流式审计备份（完整分析改读 `heatmap_buckets` / `skewbot_points`） | **原始着陆层，非最终收敛查询入口** |
+| **R2 Bronze 原始着陆流** | `{nbbo,flow,ticks,heatmap,skewbot}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`（含早期无 ticker 旧前缀只读兼容） | DO 每 **5 分钟**全量刷写；单标的超 **3 MiB / 12,000 行**或整条流达 **10 MiB / 50,000 行**时按分标的选择性提前刷重队列至 6 MiB 目标以下，逐标的串行 PUT（失败 15s 退避、上限 100k 行 / 16 MiB） | DO 流式采集第一现场原始批次（`layer='raw'`，只增不删）；其中 `nbbo/flow/ticks` 会被定期融合进 `curated/`；`heatmap/skewbot` 原始片作流式审计备份（完整分析改读 `heatmap_buckets` / `skewbot_points`） | **原始着陆层，非最终收敛查询入口** |
 | **D1 / SQLite 业务热表（8 张表 → 9 条流）** | `DB`: `bars`, `daily_mappings`, `atm_straddle_1m`, `skewbot_points`, `key_levels`, `instruments`<br>`HEATMAP_DB`: `heatmap_buckets`, `opening_dealer_gex`<br>（Node 模式对应本地 `data/market.db` 与 `data/heatmap.db`） | 实时在线低延迟读写（`bars`/`skewbot_points` 30s 刷盘；`atm_straddle` 60s；`heatmap` 5m 边界压缩存储；Futu EOD 日线/映射） | 支撑前端主图、`/skewbot`、Heatmap、Key Levels、跨标的反算实时 API 查询的热数据库 | **可随时通过 [`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 从 R2 9 流强制校 SHA-256 无损重建** |
 | **D1 `kv_store` 运行态控制键** | `r2_d1_archive_state_v1`, `r2_raw_compaction_state_v1`, `r2_ground_truth_reconcile_v1`, `r2_ground_truth_manifest_v1`<br>`futu_oauth_pending:{state}`, `yhs_ws_lease[:<scopeHash>]` | 每次 Cron 导出/融合/对账更新游标、摘要或 OAuth PKCE / YHS WS 租约锁 | 分页游标（`resumeCursor`）、`deferredPartitions`、旧日级已清理记录、最近对账 JSON、临时 OAuth/WS 租约控制状态 | **纯运行时控制态，严禁导出到 R2** |
 | **D1 账号与审计限流表（3 张安全表）** | `DB.accounts`<br>`VISITS_DB.visit_hourly`, `VISITS_DB.auth_rate_limit`<br>（Node 对应 `data/visits.db`） | 登录、改密、绑定凭证、访问 `/visits` 或触发防爆破计数时实时更新 | PBKDF2 密码哈希与 AES-256-GCM 私钥密文、`WITHOUT ROWID` UTC 整点访客统计、IP/全局登录锁定期 | **涉密或运维安全审计表，严禁导出到 R2** |
@@ -56,7 +56,7 @@ flowchart LR
   subgraph DO["MarketCollectorDO (24x5 内存引擎 + 状态机)"]
     Agg["WsBarAggregator (1m OHLCV 成棒)"]
     Skew["5s Skewbot + Flow Pulse 计算"]
-    Buf["流式 R2 缓冲 (5流, 5m 或 50k行/8MB 刷)"]
+    Buf["流式 R2 缓冲 (按标的队列, 5m全刷 / 重标的3MB阈值选刷)"]
   end
 
   subgraph Cron["Worker Cron / Node 15m 调度 (runGroundTruthCronCycle)"]
@@ -108,7 +108,7 @@ flowchart LR
 | **ETF & 个股 1m**（`SPY/QQQ` + Watchlist + 任意个股） | **双源协同** | YHS WS `stock-trades` & REST `ohlc`/`bars`；Futu WS `quote`/`ticker` & REST `ext=[1,2]` | DO / `/api/futu/ws` / `StockFeed` | **YHS 覆盖 04:00–20:05 ET**（盘前+常规+盘后，0 credits WS）；**Futu `ext=2` 独占 20:00–04:00 ET 美股夜盘** |
 | **官方日线**（`ktype=2`） | **Futu（6 标的）+ YHS（SPX/SPY/QQQ/个股）** | REST | DO EOD (`16:05–16:45 ET`) / `/api/daily` | 双源共享 `bars (ktype=2)`；均统一对齐至美东零点（`etDateToMidnightEpochSec`）以主键去重 |
 | **SPXW 0DTE 29 合约实时 NBBO** | **Yehangshe 独占** | WS (`/v1/stream` 频道 `option-quotes`) | DO RTH (`09:28–16:02 ET`) | 0 credits 实时推流驱动 DO Skewbot（5s 帧）与 DO 1m ATM Straddle；**全量原始 NBBO 仅入 R2** |
-| **多标的·全到期期权订单流**（单腿 + 多腿） | **Yehangshe 独占** | WS (`/v1/flow/stream` 频道 `flow`, `filter.tickers`) | DO RTH (`09:28–16:02 ET`) | 0 credits 订阅 `SPX/SPXW/SPXO/VIX/VIXW/QQQ` + `spotWatchlist` 全到期日及 `order`+`package` 全量落 R2；DO 内存仅取 `SPXW` 0DTE 单腿驱动 Flow Pulse 与 Skewbot `paperIv` |
+| **多标的·全到期期权订单流**（单腿 + 多腿） | **Yehangshe 独占** | WS (`/v1/flow/stream` 频道 `flow`, `filter.tickers`) | DO RTH (`09:28–16:02 ET`) | 0 credits 订阅 `SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ` + `spotWatchlist` 全到期日及 `order`+`package` 全量落 R2；DO 内存仅取 `SPXW` 0DTE 单腿驱动 Flow Pulse 与 Skewbot `paperIv` |
 | **Dealer Heatmap 5m Top-20** | **Yehangshe 独占** | REST (`/v1/derived/heatmap/{ticker}/snapshot` & `/history`) | DO 60s 轮询（每 5m 边界）/ 手动或脚本回填 | 1 credit/snapshot（`ETag` 304 与 503 为 0 credit）；10 credits/非空历史页 |
 | **开盘/收盘 1m Dealer GEX** | **Yehangshe 独占** | REST (`dealer-gex/{ticker}/history-1m` & `/live`) | DO `09:32–16:15` & `16:00–16:08 ET` / 手动接口 | 开盘 GEX DO 调 `history-1m`（10 credits），收盘 GEX 调 `/live`（1 credit） |
 | **1m ATM 0DTE Straddle 历史补录 & Node 录制** | **Futu（补录/Node）+ YHS NBBO（DO 实时）** | Futu REST (`history-kline`, `stock-quote`)；DO NBBO 内存聚合 | DO 60s（SPX）/ `/api/straddle/{fill,live,record-live}` | Futu 实时录制走 `stock-quote`（不扣 `history-kline` 唯一标的额度）；历史补录走期权合约 `history-kline` |
@@ -131,7 +131,7 @@ flowchart LR
 | 窗口 / 状态函数 | 美东时间范围（ET） | 适用日 | 触发动作 |
 | --- | --- | --- | --- |
 | `isYehangsheHours` (`EXTENDED`/`RTH`) | `04:00:00 – 20:05:59` | 交易日 | DO 唤醒；直连 YHS `/v1/stream`（`index-price` + `stock-trades`）；断开 Futu Overnight WS |
-| `isRth` (`RTH`) | `09:28:00 – 16:02:59` | 交易日 | 叠加订阅 YHS `option-quotes`（29 个 SPXW 0DTE 合约）+ 开启 YHS `/v1/flow/stream`（`filter.tickers` 含 `SPX/SPXW/SPXO/VIX/VIXW/QQQ`+Watchlist 全到期单/多腿）+ 每分钟写 SPX ATM Straddle + 5s 计算 Skewbot/FlowPulse |
+| `isRth` (`RTH`) | `09:28:00 – 16:02:59` | 交易日 | 叠加订阅 YHS `option-quotes`（29 个 SPXW 0DTE 合约）+ 开启 YHS `/v1/flow/stream`（`filter.tickers` 含 `SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ`+Watchlist 全到期单/多腿）+ 每分钟写 SPX ATM Straddle + 5s 计算 Skewbot/FlowPulse |
 | `isHeatmapWindow` | `09:31:00 – 16:15:59` | 交易日 | DO 按 5m 边界错峰抓取 `heatmapWatchlist` 12 标的快照（带 15s 归档偏移 `nowMs - 15_000`） |
 | 开盘 / 收盘 Dealer GEX | `09:32 – 16:15`（开）<br>`16:00 – 16:08`（收） | 交易日 | DO 每 60s 批量补全当日尚无记录的标（开盘每批最多 3 标，收盘最多 4 标） |
 | `isFutuOvernight` (`OVERNIGHT`) | `00:00 – 04:02`（早）<br>`19:58 – 23:59`（次日为交易日） | 美股交易夜 | 若已授权 Futu OAuth：DO 保持唤醒并连 Futu WS（`SPY/QQQ/ES/NQ`+个股）；否则 DO 休眠 |
@@ -142,20 +142,20 @@ flowchart LR
 
 ### 3.2 长期流式连接（Durable Object）
 [`server/collectorDo.ts`](../server/collectorDo.ts) 在活跃期维持以下长连：
-1. **Yehangshe `/v1/stream`**：优先用 `fetch` 携带 `Authorization: Bearer <key>` + `Sec-WebSocket-Extensions: permessage-deflate` 发起 101 升级；失败则回退 `POST /v1/stream/token` 换取 10 分钟短期令牌以子协议 `['dataplus-v1', token]` 连接。对 `stock-trades` 频道执行 `isNonOhlcStockTradeRow` 前置过滤（丢弃 `canceled`/`cancelled` 及非 OHLC 合规的 SIP 字符串成交条件如 `W`/`P`/`Z`/`U`/`4`/`7`/`V`/`B`/`G`/`H`/`C`/`N`/`R`/`M`/`Q`/`6`/`9`，保留数值条件 `1`/`115`），再经 `WsBarAggregator` 严格因果待确认门控（`ingestTickWithStatus`）拦截孤立异常坏点并阻止未确认坏点向前端 `/api/ws/live` 广播。RTH 内按当前 `latestSpot` 选取非对称核心平值双边 `[-15, -10, -5, 0, +5, +10, +15]`（14 档）+ OTM Put 翅膀 `[-85, -70, -55, -45, -35, -30, -25, -20]`（8 档）+ OTM Call 翅膀 `[+20, +25, +30, +35, +45, +55, +70]`（7 档）= **29 个 SPXW 0DTE 合约**；当现货偏离中心行权价 `>= 10 pt` 时增量退订旧合约并从 `nbboBook`/`nbboLastArchived` 立即清除退订键，同时在 `onFast5sTick` 中剔除非活跃集合、超过 `45s` 未更新或现货已偏移 `> 4 pt && > 8s` 的过期滞留报价，并在非 RTH 自动清空 `nbboBook`。
-2. **Yehangshe `/v1/flow/stream`**：仅 RTH 连接，通过 `filter: { tickers }`（上限 50 个标的）订阅 `['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'QQQ']` + `spotWatchlist`（不设 `expirations` 与 `kind` 过滤，覆盖全部到期日与 `order` 单腿/`package` 多腿）。接收端按精确 `row.ticker` 与 OCC `parseOccContract` 根代码分类校验（杜绝 `SPXL`/`SPXS`/`SPXT`/`SPXU` 子串误匹配），分别归档至 R2 `flow/{SPX,SPXO,VIX,...}/`；DO 内存侧仅放行 `root === 'SPXW'` 且当日到期（0DTE）的非多腿单笔（`strategy` 为空或 `'single'`）进入 Skewbot 与 Flow Pulse 引擎。
-3. **Futu Overnight WS**：仅在 `isFutuOvernight && hasFutuOAuth` 时开启，订阅 `['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain']` 及 `spotWatchlist` 中全部个股的 `quote` 与 `ticker`。
+1. **Yehangshe `/v1/stream`**：优先用 `fetch` 携带 `Authorization: Bearer <key>` + `Sec-WebSocket-Extensions: permessage-deflate` 发起 101 升级；失败则回退 `POST /v1/stream/token` 换取 10 分钟短期令牌以子协议 `['dataplus-v1', token]` 连接（`reconnectActiveStreamsIfDue` 与 `streamConnecting` 互斥锁支持 5s 级快速无并发重连，不再等待 60s Alarm）。对 `stock-trades` 频道执行 `isNonOhlcStockTradeRow` 前置过滤（丢弃 `canceled`/`cancelled` 及非 OHLC 合规的 SIP 字符串成交条件如 `W`/`P`/`Z`/`U`/`4`/`7`/`V`/`B`/`G`/`H`/`C`/`N`/`R`/`M`/`Q`/`6`/`9`，保留数值条件 `1`/`115`），再经 `WsBarAggregator` 严格因果待确认门控（`ingestTickWithStatus`）拦截孤立异常坏点并阻止未确认坏点向前端 `/api/ws/live` 广播。RTH 内按当前 `latestSpot` 选取非对称核心平值双边 `[-15, -10, -5, 0, +5, +10, +15]`（14 档）+ OTM Put 翅膀 `[-85, -70, -55, -45, -35, -30, -25, -20]`（8 档）+ OTM Call 翅膀 `[+20, +25, +30, +35, +45, +55, +70]`（7 档）= **29 个 SPXW 0DTE 合约**；当现货偏离中心行权价 `>= 10 pt` 时增量退订旧合约并从 `nbboBook`/`nbboLastArchived` 立即清除退订键，同时在 `onFast5sTick` 中剔除非活跃集合、超过 `45s` 未更新或现货已偏移 `> 4 pt && > 8s` 的过期滞留报价，并在非 RTH 自动清空 `nbboBook`。
+2. **Yehangshe `/v1/flow/stream`**：仅 RTH 连接，通过 `filter: { tickers }`（上限 50 个标的）订阅 `['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'SPY', 'QQQ']` + `spotWatchlist`（不设 `expirations` 与 `kind` 过滤，覆盖全部到期日与 `order` 单腿/`package` 多腿；带 `flowConnecting` 互斥与 5s 级自动重连）。接收端按精确 `row.ticker` 与 OCC `parseOccContract` 根代码分类校验（杜绝 `SPXL`/`SPXS`/`SPXT`/`SPXU` 子串误匹配），全量帧分别归档至 R2 `flow/{SPX,SPXO,VIX,...}/`；DO 内存侧仅放行 `root === 'SPXW'` 且当日到期（0DTE）的非多腿单笔（`strategy` 为空或 `'single'`），并经 `seenSpx0dteFlowByAggId`（5 分钟 TTL）按 `aggregate_id` 增量差额替换同 ID 的累进重推更新（退回老 `print_count` 自动忽略）后进入 Skewbot 与 Flow Pulse 引擎，杜绝同一多笔扫单被重复累加。
+3. **Futu Overnight WS**：仅在 `isFutuOvernight && hasFutuOAuth` 时开启，订阅 `['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain']` 及 `spotWatchlist` 中全部个股的 `quote` 与 `ticker`（带 `futuConnecting` 互斥与 5s 级退避重连，将断线空窗降至 5s 内）。
 4. **DO Hibernation WS Hub (`/api/ws/live`)**：面向浏览器提供 `ticks`, `skewbot`, `flow`, `heatmap`, `status` 五频道广播。配置 `WebSocketRequestResponsePair('ping', 'pong')` 使浏览器保活心跳完全不唤醒 DO JS 线程。
 
 ### 3.3 DO 内部周期定时器 vs Worker CronJob
 
 | 调度机制 | 周期 / 表达式 | 核心执行内容 |
 | --- | --- | --- |
-| **DO 快定时器 (`onFast5sTick`)** | `5s` | 累计 `dailyStats.activeSec`；检查期权中心行权价；从 `nbboBook`（180s 新鲜度）+ 60s `recentFlowEvents` 计算 Skewbot Frame，写 `pendingD1Skewbot`、`skewbot` R2 缓冲并广播；更新 `flowPulseGenerations`（保留 16m / 180 帧）计算并广播 Flow Pulse |
+| **DO 快定时器 (`onFast5sTick`)** | `5s` | 累计 `dailyStats.activeSec`；调 `reconnectActiveStreamsIfDue` 检查并 5s 级触发活跃窗口 WS 重连；检查期权中心行权价；从 `nbboBook`（45s 报价新鲜度）+ 60s `recentFlowEvents`（清理 5m `seenSpx0dteFlowByAggId`）计算 Skewbot Frame，写 `pendingD1Skewbot`、`skewbot` R2 缓冲并广播；更新 `flowPulseGenerations`（保留 16m / 180 帧）计算并广播 Flow Pulse |
 | **DO D1 刷盘器 (`flushD1Batches`)** | `30s` | 将 `WsBarAggregator` 中到期闭合并含 `dirty` 开盘分钟的 1m K 线写入 D1 `bars`；将 `pendingD1Skewbot` 批量写入 D1 `skewbot_points` |
-| **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① RTH 每分钟采集 1 条 `SPX` ATM Straddle 写入 `atm_straddle_1m`；② Heatmap 窗口按 5m 边界轮询 12 标的（并发 4）；③ `09:32–16:15` / `16:00–16:08` 补开收盘 GEX；④ 每 `5 分钟` 触发一次 `syncFutuRestIfDue`；⑤ 每 `5 分钟`（或流缓冲满 `50,000` 条 / `8 MB` 提前）刷写 R2 流式对象；⑥ 持久化 `dailyStats` 并广播 `status` |
+| **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① RTH 每分钟采集 1 条 `SPX` ATM Straddle 写入 `atm_straddle_1m`；② Heatmap 窗口按 5m 边界轮询 12 标的（并发 4）；③ `09:32–16:15` / `16:00–16:08` 补开收盘 GEX；④ 每 `5 分钟` 触发一次 `syncFutuRestIfDue`；⑤ 每 `5 分钟`全量刷写 R2（平时仅当单标的达 `3 MiB / 12,000 行`或全流达 `10 MiB / 50,000 行`时选择性重排刷出重队列）；⑥ 持久化 `dailyStats` 并广播 `status` |
 | **DO Alarm 看门狗** | 活跃 `60s` / 休眠至开盘前 2m | 活跃态每 60s 续约一次 `setAlarm(now + 60_000)` 防止 DO 意外回收；休眠态设置下一 `03:58 ET`（或有 Futu OAuth 时的 `19:58 ET`）精确唤醒 |
-| **Worker Cron / Node 15m 周期调度** | `*/15 * * * *`（[`wrangler.example.toml`](../wrangler.example.toml) & [`runGroundTruthCronCycle`](../server/archiveApi.ts)） | 每次触发做三件事：<br>1. `POST https://collector/internal/watchdog`：兜底唤醒/校验 DO 调度状态。<br>2. `runHourlyD1ArchiveIfDue()`：每小时 `:15` 分运行 **9 流** D1→R2 导出（回填批上限 `BACKLOG_MAX_PARTITIONS=80`）；触发每日 `20:30 ET` EOD 终态化扫描（回扫近 3 天历史分区打标 `finalized='true'`）；若上轮留下积压（`fullRunActive`/`resumeCursor`），在 `:30/:45/:00` 自动续跑，否则跳过。<br>3. `runRawCompactionIfDue()` + 自动 `reconcileD1WithR2()` & `writeGroundTruthManifest()`：当 D1 非重度回填（`!fullRunActive && partitionsWritten < 40`）时，以**Worker Isolate 隔离调度**执行按小时流式/时间切片融合（将 `nbbo`/`flow`/`ticks` 合并至 `curated/{stream}/{TICKER}/{DATE}/{HH}/`）、对账全量分区并更新 `_manifests/ground-truth-latest.json` |
+| **Worker Cron / Node 15m 周期调度** | `*/15 * * * *`（[`wrangler.example.toml`](../wrangler.example.toml) & [`runGroundTruthCronCycle`](../server/archiveApi.ts)） | 每次触发做三件事：<br>1. `POST https://collector/internal/watchdog`：兜底唤醒/校验 DO 调度状态。<br>2. `runHourlyD1ArchiveIfDue()`：每小时 `:15` 分运行 **9 流** D1→R2 导出（回填批上限 `BACKLOG_MAX_PARTITIONS=80`）；触发每日 `20:30 ET` EOD 终态化扫描（回扫近 3 天历史分区打标 `finalized='true'`）；若上轮留下积压（`fullRunActive`/`resumeCursor`），在 `:30/:45/:00` 自动续跑，否则跳过。<br>3. `runRawCompactionIfDue()` + 自动 `reconcileD1WithR2()` & `writeGroundTruthManifest()`：仅当 D1 未完成重度回填（`!fullRunActive && done && partitionsWritten < 80`）让位，正常 RTH 导出（约 55 分区）同步推进，以**Worker Isolate 隔离调度**执行按小时流式/时间切片融合（将 `nbbo`/`flow`/`ticks` 合并至 `curated/{stream}/{TICKER}/{DATE}/{HH}/`）、对账全量分区并更新 `_manifests/ground-truth-latest.json` |
 
 ---
 
@@ -198,12 +198,12 @@ flowchart LR
 
 #### A. Bronze 原始流式着陆层（5 个 Append-Only 前缀，[`server/r2Archive.ts`](../server/r2Archive.ts)）
 对象 Key 格式：`{stream}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`，附加元数据 `schema_version='2'`, `layer='raw'`, `sha256`。
-- **DO 无损重试机制**（[`server/collectorDo.ts`](../server/collectorDo.ts)）：当 R2 `put` 失败时，自动进入 `15s` 退避并将失败批次放回队列头部（单流上限 **`100,000` 条 / `16 MiB`**，仅当超出极限上限时丢弃最老溢出行并累加 `dailyStats.r2DroppedEntries` 告警指标；已彻底移除早期 `slice(-1000)` 静默截断）。
+- **分标的选择性提前刷盘与无损重试机制**（[`server/collectorDo.ts`](../server/collectorDo.ts) & [`server/r2Archive.ts`](../server/r2Archive.ts)）：DO 按 `(stream, ticker)` 维护独立归档队列 `archiveQueues`；5 分钟定时/强制刷盘统一清空全流，而在高频 RTH 突发仅当单标队列达 **`3 MiB / 12,000 行`** 或整条流达 **`10 MiB / 50,000 行`** 时，才以 `selective = true` **仅将超标重标的队列按大到小串行上传至 R2（压回 `6 MiB` 目标以下，每次只压缩上传 1 个标的以控制 128 MiB DO 峰值内存）**，免除对低流量标的制造无谓碎片与 PUT 风暴（批工具 `writePartitionedArchiveBatch` 并发度亦收紧至 `2`）。当 R2 `put` 失败时，仅将失败标的批次插回各自队列头部并进入 `15s` 退避（全流重试上限 **`100,000` 条 / `16 MiB`**，仅当超出极限上限时按 `recvTsMs` 淘汰最老溢出行并累加 `dailyStats.r2DroppedEntries`；已彻底移除早期 `slice(-1000)` 静默截断）。
 
 | 流名称 | 涵盖标的 | 采集频率与过滤规则 | 最终落地内容（JSON 行） |
 | --- | --- | --- | --- |
 | `nbbo` | `SPX`（由 `SPXW` 归一） | RTH 实时流，仅当 `bid/ask` 变化或距上次归档 `>= 250ms` 时落缓冲 | 29 合约精确 `c` (OCC), `b`, `a`, `m`, `bs`, `as`, `event_ts_ms`, `recv_ts_ms` |
-| `flow` | `SPX`（含 `SPXW`）、`SPXO`、`VIX`（含 `VIXW`）、`QQQ` + Watchlist | RTH `/v1/flow/stream` 经 `filter.tickers` 订阅全到期单/多腿（`order`+`package`）并按精确 OCC 根归类后逐条落缓冲 | 完整上游订单流原始字段（单腿与多腿组合）+ `event_ts_ms`, `recv_ts_ms` |
+| `flow` | `SPX`（含 `SPXW`）、`SPXO`、`VIX`（含 `VIXW`）、`SPY`、`QQQ` + Watchlist | RTH `/v1/flow/stream` 经 `filter.tickers` 订阅全到期单/多腿（`order`+`package`）并按精确 OCC 根归类后逐条落缓冲 | 完整上游订单流原始字段（单腿与多腿组合）+ `event_ts_ms`, `recv_ts_ms` |
 | `ticks` | `SPX` + Watchlist + 夜盘期货 | 逐笔 Spot / Stock / Future Tick 全量入缓冲（孤立毛刺标 `outlier_filtered: true` 留痕审计） | `ticker`, `symbol`, `price`, `size`, `outlier_filtered?`, `event_ts_ms`, `recv_ts_ms` |
 | `heatmap` | `heatmapWatchlist`（12 标的） | 每 5m 抓取到新快照时全量落缓冲 | 原始 `{ strike, gex }[]` 明文明细 + `spot_usd` + 双时态 |
 | `skewbot` | `SPX` | RTH 每 5s 同步落缓冲 | 完整 `SkewbotSeriesPoint`（含 `fdvRaw/Smoothed`, `tilt`, `flex`, `shear`, `liquidity`, `flow`, 15s 快照） |
@@ -226,9 +226,11 @@ flowchart LR
 | `instruments` | `DB.instruments` | 全库快照：`instruments/ALL/snapshot/instruments-ALL-snapshot.ndjson.gz` | 摘要变化时重写，恒为 `finalized='true'` |
 
 #### C. 按小时原始流融合、Manifest 与 R2→D1 闭环重灌（[`server/r2Archive.ts`](../server/r2Archive.ts), [`server/r2Compactor.ts`](../server/r2Compactor.ts) & [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts)）
-1. **Curated 按小时原始流融合（`curated/{nbbo,flow,ticks}`）**：扫描原始碎片 `shard`，按规范主键去重（保留最早 `recv_ts_ms`），按 `(event_ts_ms ASC, recv_ts_ms ASC)` 确定性排序，写入 **`curated/{stream}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz`**（ET 小时结束 `+ 10` 分钟即标 `finalized='true'`；永不删除原始 `raw/` 分片，并自动清理历史非小时旧 `curated` 对象）：
+1. **Curated 按小时原始流融合（`curated/{nbbo,flow,ticks}`）**：扫描原始碎片 `shard`，按规范主键去重并按 `(event_ts_ms ASC, recv_ts_ms ASC)` 确定性排序，写入 **`curated/{stream}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HH}.ndjson.gz`**（ET 小时结束 `+ 10` 分钟即标 `finalized='true'`；永不删除原始 `raw/` 分片，并自动清理历史非小时旧 `curated` 对象）：
+   - **流式精确去重规则**：`nbbo`/`ticks` 保留最早 `recv_ts_ms`；`flow` 以 `aggregate_id ?? id ?? trade_id` 为主键（回退字段精确涵盖 `contract_symbol`、`min/max_strike_usd`、`avg_fill_usd`、`contracts` 防不同行权价碰撞），多版本累进更新按更高 `print_count` → 更高 `contracts` → 更高 `event_ts_ms` → 更早 `recv_ts_ms` 胜出，保留最终成交聚合并以 `v2:` 前缀 `sourceDigest` 自动升级旧版分区；
+   - **防饥饿与非阻塞调度**：脏分区严格按 `finalized` 已闭小时优先、再到 `dateStr / hourStr` 升序、最后按 `compactedAtMs` 最早（未融合过最优先）排序，彻底防止高频字母靠前标的（如 `AAPL`）在开盘时段饿死其他标的及 `nbbo`/`ticks`；若某超大分区超出剩余 `maxShardReads`，立即让位继续处理后续小分区并置 `pendingBacklog = true` 下轮续跑；
    - **CF Worker 128 MiB Isolate 内存安全引擎**：由 [`StreamingSha256`](../server/r2Archive.ts)、[`createStreamingGzipSha256Writer`](../server/r2Archive.ts) 与 [`forEachGunzipLine`](../server/r2Archive.ts) 提供全流式分块解压/压缩与边写边摘要，彻底消除多份大字符串拷贝；
-   - **大分区时间切片两阶段模式**：单小时 `<= 2 MiB gz` 走单遍流式归并，`> 2 MiB gz`（上限 `48 MiB gz`）自动切分为 `4..24` 个半开连续时间切片 `[lo, hi)`（优先用碎片 `customMetadata` 上下界，S3 `ListObjectsV2` 缺元数据时回退 `[hourStart, hourEnd)` 切片）逐段去重排序写入同一流式 gzip 管道（输出字节流与 `sha256` 与单遍归并完全一致）；单轮预算限制 `8` 分区 / `120` 分片读 / `16 MiB gz`，并增量持久化 `kv_store` 断点。
+   - **大分区时间切片两阶段模式**：单小时 `<= 2 MiB gz` 走单遍流式归并，`> 2 MiB gz`（上限 `48 MiB gz`）自动切分为 `4..24` 个半开连续时间切片 `[lo, hi)`（优先用碎片 `customMetadata` 上下界，S3 `ListObjectsV2` 缺元数据时回退 `[hourStart, hourEnd)` 切片）逐段去重排序写入同一流式 gzip 管道（输出字节流与 `sha256` 与单遍归并完全一致）；单轮预算限制 `16` 分区 / `250` 分片读 / `16 MiB gz`，并增量持久化 `kv_store` 断点。
 2. **统一真相索引 Manifest**：自动发布 `_manifests/ground-truth-latest.json`，汇总 9 流导出水位、`curated/` 分区与最近一次对账状态。
 3. **无损重建与对账（Rehydrate & Reconcile）**：[`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 下载 R2 确定性对象并**强制校验 `sha256`**（篡改即拒）后按 D1 `<100` 参数限制无损重灌进任意空/新 D1 或 SQLite 库；[`reconcileD1WithR2`](../server/r2Rehydrator.ts) 逐一核对 D1 与 R2 的分区行数、`sha256` 存在性与历史 `finalized` 状态，验证 `ARCHIVE_R2` 作为唯一 Ground Truth 的完备性。
 
@@ -254,7 +256,7 @@ flowchart LR
 | **R2 存储与出站流量** | `10 GB / 月`存储，出站 `\$0` | 全部经过 Gzip 压缩（流式 + 镜像合计约 `数 MB ~ 十余 MB / 日`） | 约 `100 ~ 400 MB / 月`（视 Flow/NBBO 活跃度） | 浏览器上传单文件上限 `32 MB` | **\$0** |
 
 > [!TIP]
-> **为什么 R2 流式 PUT 数量可控？** 虽然按 12 个 ticker 分区，但 DO 默认每 `5 分钟`（300s）才刷写一次 `archiveBuffers`（`R2_FLUSH_INTERVAL_MS = 300_000`），而非每秒写一次。每轮最多约 12~15 个 PUT，16h~24h 累计仅 ~3,000 次/日。若需进一步压缩 PUT 次数，可将 `R2_FLUSH_INTERVAL_MS` 调大至 10m~15m。
+> **为什么 R2 流式 PUT 数量可控？** 虽然按多标的分区，但 DO 默认每 `5 分钟`（300s）才全量刷写一次各流队列；在 RTH 开盘等极高并发期触发提前刷盘时，也仅针对达到 **`3 MiB / 12,000 行`**（或全流达 `10 MiB / 50,000 行`）的高流量重标的执行选择性单独刷出，低流量标的继续安心攒够 5 分钟再刷，将 `flow` 高频分片碎片与 R2 PUT 消耗压低 **10–20 倍**。若需进一步压缩 PUT 次数，可将 `R2_FLUSH_INTERVAL_MS` 调大至 10m~15m。
 
 ### 5.2 上游三方 API 额度与限流消耗
 
