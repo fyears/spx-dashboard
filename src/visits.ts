@@ -10,6 +10,7 @@ const ACTION_LABELS: Record<string, string> = {
   visit_site: '访问网站',
   visit_visits: '查看访客统计',
   visit_skewbot: '访问 Skewbot',
+  visit_health: '查看系统健康',
   auth_password_attempt: '尝试登录',
   auth_password_success: '登录成功',
   auth_password_fail: '登录失败',

@@ -6,16 +6,17 @@
 
 ## 1. 系统定位与多页面入口
 
-基于 [`vite.config.ts`](../vite.config.ts) 构建配置，前端打包产物（`dist/`）包含三个独立 HTML 入口页面，所有页面均强制加载 [`src/apiAuth.ts`](../src/apiAuth.ts) 的 `installApiAuthFetchInterceptor()`（自动上报 `X-Client-UA`、清理历史遗留浏览器凭证、遇到 `401 + X-Site-Auth-Required: 1` 自动刷新进入登录门控）：
+基于 [`vite.config.ts`](../vite.config.ts) 构建配置，前端打包产物（`dist/`）包含四个独立 HTML 入口页面，所有页面均强制加载 [`src/apiAuth.ts`](../src/apiAuth.ts) 的 `installApiAuthFetchInterceptor()`（自动上报 `X-Client-UA`、清理历史遗留浏览器凭证、遇到 `401 + X-Site-Auth-Required: 1` 自动刷新进入登录门控）：
 
 | 访问路径 | HTML 入口 | 前端主模块 | 核心功能定位 | 鉴权要求 |
 | --- | --- | --- | --- | --- |
 | `/` 或 `/index.html` | [`index.html`](../index.html) | [`src/main.ts`](../src/main.ts), [`src/chartPanel.ts`](../src/chartPanel.ts) | 24h 多标的融合行情与复盘主终端（SPX/ES/SPY、NDX/NQ/QQQ、任意美股个股；叠加 Dealer Heatmap、ATM Straddle、Key Levels、SMC、VRVP、Flow Pulse） | 生产 Worker 强制账号登录；Node 依环境变量开关 |
 | `/skewbot` 或 `/skewbot.html` | [`skewbot.html`](../skewbot.html) | [`src/skewbot.ts`](../src/skewbot.ts), [`src/skewbotCharts.ts`](../src/skewbotCharts.ts) | SPX 0DTE Skewbot 终端（0d Tilt / Flex / Shear / FDV / Liquidity / Smile Curve / Term Structure 实时监控与历史逐帧回放） | 同全站门控 |
 | `/visits` 或 `/visits.html` | [`visits.html`](../visits.html) | [`src/visits.ts`](../src/visits.ts) | 访客与行为审计终端（按 `<ip, ua>` 聚合人数、按小时/天/国家/UA/动作/账号统计，严禁向浏览器返回原始 IP） | **仅登录账号可访问**（未登录返回 `401`） |
+| `/health` 或 `/health.html` | [`health.html`](../health.html) | [`src/health.ts`](../src/health.ts) | 系统健康与数仓监控终端（8 项端到端诊断、DO 安全水位线、9 流 D1→R2 水位线与对账、D1/R2 存储容量、YHS Credit 账单与余额；盘中 WS+自动刷新、盘后自动跳最新有量日、支持任意历史日期查看） | **仅登录账号可访问**（未登录返回 `401`） |
 
 > [!NOTE]
-> 在 Worker 生产模式下，[`server/worker.ts`](../server/worker.ts) 对 `/visits` 与 `/skewbot` 使用干净路径从 `env.ASSETS` 读取 HTML 并统一注入 `Cache-Control: private, no-store` 与 `X-Robots-Tag: noindex, nofollow`；Node 模式下由 [`server/index.ts`](../server/index.ts) 对 `.html` 返回 `Cache-Control: no-cache, no-store, must-revalidate`。
+> 在 Worker 生产模式下，[`server/worker.ts`](../server/worker.ts) 对 `/visits`、`/skewbot` 与 `/health` 使用干净路径从 `env.ASSETS` 读取 HTML 并统一注入 `Cache-Control: private, no-store` 与 `X-Robots-Tag: noindex, nofollow`；Node 模式下由 [`server/index.ts`](../server/index.ts) 对 `.html` 返回 `Cache-Control: no-cache, no-store, must-revalidate`。
 
 ---
 
@@ -25,7 +26,7 @@
 
 ```mermaid
 flowchart TB
-  Browser["浏览器终端 (/, /skewbot, /visits)"]
+  Browser["浏览器终端 (/, /skewbot, /visits, /health)"]
 
   subgraph CF["Cloudflare 生产云端运行时 (server/worker.ts)"]
     Worker["Worker Fetch & Cron Router (ASSETS + run_worker_first)"]
@@ -118,9 +119,10 @@ flowchart TB
 | [`server/r2Archive.ts`](../server/r2Archive.ts), [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts), [`server/r2Compactor.ts`](../server/r2Compactor.ts), [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts), [`server/r2S3Client.ts`](../server/r2S3Client.ts), [`server/archiveApi.ts`](../server/archiveApi.ts) | R2 v2 Ground Truth 流式压缩/`StreamingSha256` 校验、`9` 流 D1→R2 导出、`curated/{nbbo,flow,ticks}` 按小时时间切片融合与 Manifest、R2→D1 无损重灌与对账、Node S3 SigV4 客户端及共享 `/api/archive/*` 路由 | 运行时无关 |
 | [`server/futuCollectorSync.ts`](../server/futuCollectorSync.ts) | DO 专用 Futu 增量 1m（CME 期货 + 现金指数）与 EOD（零量修复 + 6 日线 + `daily_mappings`）同步逻辑 | 运行时无关 |
 | [`server/visitsApi.ts`](../server/visitsApi.ts) | 访客统计非阻塞写入与 `/api/visits/stats` 聚合响应 | 运行时无关 |
+| [`server/healthApi.ts`](../server/healthApi.ts) | 系统健康诊断、D1/R2 水位线、存储体积、DO 配额与 Credit 聚合接口 (`/api/health/overview`) | 运行时无关 |
 | [`server/store/`](../server/store/types.ts) | `MarketStore` / `HeatmapStore` / `VisitStore` 接口与 SQLite / D1 Binding / D1 HTTP 三栖实现及 DDL | SQLite / D1 |
 | [`shared/`](../shared/types.ts) | 共享类型、`skewbotMath.ts`、`flowPulse/`、`wsBarAggregator.ts`、`resample.ts`、`heatmapCodec.ts`、`keyLevelsParser.ts`、`levelExtension.ts`、`usHolidays.ts` | 前后端通用 |
-| [`src/`](../src/main.ts) | 前端应用：`main.ts`, `chartPanel.ts`, `skewbot.ts`, `skewbotCharts.ts`, `visits.ts`, `collectorWs.ts`, `futuBrowserWs.ts`, `heatmapPoller.ts`, `flowPulse/`, `smc/`, `vrvp/`, 图表 Primitives | 浏览器 |
+| [`src/`](../src/main.ts) | 前端应用：`main.ts`, `chartPanel.ts`, `skewbot.ts`, `skewbotCharts.ts`, `visits.ts`, `health.ts`, `collectorWs.ts`, `futuBrowserWs.ts`, `heatmapPoller.ts`, `flowPulse/`, `smc/`, `vrvp/`, 图表 Primitives | 浏览器 |
 | [`scripts/`](../scripts/backfill-range.ts) | 历史回填与离线研究工具：Futu 区间回填、YHS Heatmap/Dealer GEX/SPXW NBBO Parquet 下载与导入脚本 | CLI (Node / Python) |
 | [`extensions/`](../extensions/.gitkeep) | Open-Core 私有 Key Levels 扩展插槽（被 `.gitignore` 忽略），通过 [`shared/levelExtension.ts`](../shared/levelExtension.ts) 对接 | 构建时/Node 启动时 |
 | [`tests/`](../tests/accountCrypto.test.ts) | 基于 `node --test` 的单元测试集（覆盖鉴权、WS 门控、D1→R2 导出、R2 融合/重灌/对账、S3 客户端、DO 重试、Skewbot、Flow Pulse、Visits 等） | Node `>= 23.6` |
@@ -136,6 +138,7 @@ flowchart TB
 | `/api/auth/login` | `POST` | 验证账号+PBKDF2 密码（或本地单密码模式），触发 IP 阶梯锁定与全局熔断，签发 `spx_site_auth` Cookie |
 | `/api/auth/logout` | `POST` | 记录 `auth_logout` 审计日志并清除 `spx_site_auth` Cookie |
 | `/api/visits/stats` | `GET` | **仅登录态可调用**；查询 `VISITS_DB` 聚合访客与用户行为统计（支持 `days`, `tzOffsetMin`, `action`, `country`, `user`） |
+| `/api/health/overview` | `GET` | **仅登录态可调用**（[`server/healthApi.ts`](../server/healthApi.ts)）；聚合全链路健康检查、DO 安全水位、9 流 D1→R2 水位线、D1/R2 存储容量与 YHS Credit 消耗（支持 `date=YYYY-MM-DD`, `includeR2Scan=1`, `includeQuota=1`） |
 | `/api/ws/live` | `WS` | **Worker 专属**：转接至 `MarketCollectorDO` Hibernation WS，支持 `channels=ticks,skewbot,flow,heatmap,status`；`ping` 零算力回复 `pong` |
 | `/api/futu/ws` | `WS` | **Worker 专属**：服务端代理连接 `wss://webapi-quote.futunn.com/ws`，服务端读取 D1 OAuth Token 发送 `auth`，并屏蔽浏览器侧任何 `auth` 帧 |
 | `/api/stream` | `GET (SSE)` | **Node 主用 / Worker 轻量兼容**：Node 下持久推送 `snapshot`/`tick`/`storage`/`levels`/`heartbeat`；Worker 下执行一次同步后返回单帧 `snapshot` SSE 响应 |
@@ -202,7 +205,7 @@ flowchart TB
 
 在后续演进或排查问题时，需特别注意以下已在源码中确认的事实与边界：
 
-1. **~~[`README.md`](../README.md) 严重滞后~~（已解决）**：根目录 `README.md` 已同步更新为当前三入口终端、全服务端 PBKDF2/AES-GCM 鉴权、`MarketCollectorDO` 24×5、3×D1 + R2 双时态归档、Skewbot / Flow Pulse 与美股个股架构，并已纳入 [`AGENTS.md`](../AGENTS.md) 强制回填矩阵。仍需注意深层数仓参数、公式阈值与不变量以 `AGENTS.md` 与 `docs/` 为权威基准。
+1. **~~[`README.md`](../README.md) 严重滞后~~（已解决）**：根目录 `README.md` 已同步更新为当前四入口终端（含 `/health`）、全服务端 PBKDF2/AES-GCM 鉴权、`MarketCollectorDO` 24×5、3×D1 + R2 双时态归档、Skewbot / Flow Pulse 与美股个股架构，并已纳入 [`AGENTS.md`](../AGENTS.md) 强制回填矩阵。仍需注意深层数仓参数、公式阈值与不变量以 `AGENTS.md` 与 `docs/` 为权威基准。
 2. **~~Schema SQL 文件与运行时自动迁移存在 4 列差异~~（已解决）**：[`server/store/heatmapSchema.sql`](../server/store/heatmapSchema.sql) 已同步补齐 `heatmap_buckets` 的 `published_ts_ms` / `recv_ts_ms` 与 `opening_dealer_gex` 的 `recv_ts_ms` / `close_recv_ts_ms` 列及 `idx_hm_buckets_updated_at` 索引（[`server/store/schema.sql`](../server/store/schema.sql) 同步补充 `idx_skewbot_points_updated_at`），[`server/store/heatmapD1Store.ts`](../server/store/heatmapD1Store.ts) 与 [`server/store/heatmapSqliteStore.ts`](../server/store/heatmapSqliteStore.ts) 仍保留 `PRAGMA table_info` 兼容旧库迁移。
 3. **Key Levels 扩展机制的前后端运行时不对称**：
    * 前端 [`src/keyLevels.ts`](../src/keyLevels.ts) 使用 `import.meta.glob('../extensions/*/client.ts', { eager: true })`，在 `npm run build` 时静态打包进 `dist/`，Worker 与 Node 均可使用前端展示与解析扩展。

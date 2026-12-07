@@ -613,6 +613,8 @@ export async function handleSiteAuthGate(
       opts.recordVisit?.(request, 'visit_visits', '');
     } else if (pathname === '/skewbot' || pathname === '/skewbot/' || pathname === '/skewbot.html') {
       opts.recordVisit?.(request, 'visit_skewbot', '');
+    } else if (pathname === '/health' || pathname === '/health/' || pathname === '/health.html') {
+      opts.recordVisit?.(request, 'visit_health', '');
     }
   }
 
@@ -629,6 +631,9 @@ export async function handleSiteAuthGate(
       pathname === '/visits' ||
       pathname === '/visits/' ||
       pathname === '/visits.html' ||
+      pathname === '/health' ||
+      pathname === '/health/' ||
+      pathname === '/health.html' ||
       accept.includes('text/html'));
 
   if (isHtmlNav) {

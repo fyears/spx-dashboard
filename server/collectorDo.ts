@@ -166,10 +166,13 @@ interface CumFlowStrikeState {
   bidSweep: boolean;
 }
 
+export const COLLECTOR_DAILY_STATS_HISTORY_KV_KEY = 'collector_daily_stats_history_v1';
+
 interface DailyCollectorStats {
   date: string;
   activeSec: number;
   estEgressBytes: number;
+  flowEgressBytes: number;
   d1RowsWritten: number;
   r2Puts: number;
   r2BytesWritten: number;
@@ -370,6 +373,7 @@ function emptyDailyStats(date: string): DailyCollectorStats {
     date,
     activeSec: 0,
     estEgressBytes: 0,
+    flowEgressBytes: 0,
     d1RowsWritten: 0,
     r2Puts: 0,
     r2BytesWritten: 0,
@@ -660,8 +664,10 @@ export class MarketCollectorDO {
         this.dailyStats = {
           ...emptyDailyStats(todayEt),
           ...savedStats,
+          flowEgressBytes: Number(savedStats.flowEgressBytes) || 0,
           r2DroppedEntries: Number(savedStats.r2DroppedEntries) || 0,
         };
+        this.flowEgressBytes = Math.max(this.flowEgressBytes, this.dailyStats.flowEgressBytes);
       } else {
         this.dailyStats = emptyDailyStats(todayEt);
       }
@@ -678,9 +684,53 @@ export class MarketCollectorDO {
     return (this.env.ACCOUNT_SECRET || this.env.SITE_PASSWORD || 'local-dev-secret').trim();
   }
 
+  private async persistDailyStatsHistorySnapshot(snapshot: DailyCollectorStats): Promise<void> {
+    if (!snapshot.date || !/^\d{4}-\d{2}-\d{2}$/.test(snapshot.date)) return;
+    try {
+      const raw = await this.store.getKv(COLLECTOR_DAILY_STATS_HISTORY_KV_KEY);
+      let historyMap: Record<string, DailyCollectorStats & { updatedAtMs: number }> = {};
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            historyMap = parsed as Record<string, DailyCollectorStats & { updatedAtMs: number }>;
+          }
+        } catch {
+          historyMap = {};
+        }
+      }
+      historyMap[snapshot.date] = {
+        ...snapshot,
+        activeSec: Math.round(snapshot.activeSec),
+        updatedAtMs: Date.now(),
+      };
+      const sortedDates = Object.keys(historyMap)
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+        .sort();
+      const trimmed: Record<string, DailyCollectorStats & { updatedAtMs: number }> = {};
+      for (const d of sortedDates.slice(-60)) {
+        trimmed[d] = historyMap[d]!;
+      }
+      await this.store.setKv(COLLECTOR_DAILY_STATS_HISTORY_KV_KEY, JSON.stringify(trimmed));
+    } catch {
+      // non-fatal analytics persistence
+    }
+  }
+
   private resetDailyStatsIfNeeded(etDate: string): void {
     if (this.dailyStats.date === etDate) return;
+    const prevSnapshot = { ...this.dailyStats };
+    if (
+      prevSnapshot.activeSec > 0 ||
+      prevSnapshot.d1RowsWritten > 0 ||
+      prevSnapshot.r2Puts > 0 ||
+      prevSnapshot.heatmapCreditsUsed > 0
+    ) {
+      void this.persistDailyStatsHistorySnapshot(prevSnapshot);
+    }
     this.dailyStats = emptyDailyStats(etDate);
+    this.flowEgressBytes = 0;
+    this.streamEgressBytes = 0;
     this.nbboBook.clear();
     this.nbboLastArchived.clear();
     this.subscribedContracts = [];
@@ -930,6 +980,7 @@ export class MarketCollectorDO {
         activeSecLimit: DAILY_LIMITS.activeSecLimit,
         estEgressBytes: this.dailyStats.estEgressBytes,
         estEgressLimitBytes: DAILY_LIMITS.estEgressLimitBytes,
+        flowEgressBytes: this.dailyStats.flowEgressBytes,
         d1RowsWritten: this.dailyStats.d1RowsWritten,
         d1RowsLimit: DAILY_LIMITS.d1RowsLimit,
         r2Puts: this.dailyStats.r2Puts,
@@ -1110,6 +1161,7 @@ export class MarketCollectorDO {
     this.nextAlarmMs = wakeMs;
     await this.ctx.storage.setAlarm(wakeMs);
     await this.ctx.storage.put('dailyStats', this.dailyStats);
+    await this.persistDailyStatsHistorySnapshot(this.dailyStats);
     this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
   }
 
@@ -1621,6 +1673,7 @@ export class MarketCollectorDO {
         // Yehangshe's 20 GB/day (4009) egress cap applies only to /v1/stream, not /v1/flow/stream.
         // Keep flowEgressBytes separate so flow traffic does not falsely trip DAILY_LIMITS.estEgressLimitBytes.
         this.flowEgressBytes += byteLen;
+        this.dailyStats.flowEgressBytes += byteLen;
         if (typeof raw === 'string') {
           this.handleYehangsheFlowMessage(raw, recvTsMs);
         }
@@ -2798,6 +2851,7 @@ export class MarketCollectorDO {
       this.lastArchiveFlushAtMs = now;
     } else if (now - this.lastArchiveFlushAtMs >= R2_FLUSH_INTERVAL_MS) {
       await this.flushArchiveBuffers();
+      await this.persistDailyStatsHistorySnapshot(this.dailyStats);
     }
     await this.ctx.storage.put('dailyStats', this.dailyStats);
     this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });

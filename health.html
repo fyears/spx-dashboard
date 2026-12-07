@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>系统健康与数仓监控 · SPX Dashboard</title>
+    <link rel="stylesheet" href="/src/health.css" />
+  </head>
+  <body>
+    <div class="health-app">
+      <header class="h-header">
+        <div class="h-header-left">
+          <nav class="h-nav" aria-label="页面导航">
+            <a href="/" class="h-nav-link">← 返回看板</a>
+            <a href="/skewbot" class="h-nav-link">Skewbot</a>
+            <a href="/visits" class="h-nav-link">访客统计</a>
+          </nav>
+          <div class="h-title-wrap">
+            <h1>系统健康与数仓监控</h1>
+            <span id="h-overall-pill" class="h-status-pill idle">检测中</span>
+            <span id="h-runtime-pill" class="h-meta-pill">--</span>
+            <span id="h-window-pill" class="h-meta-pill">--</span>
+            <span id="h-viewer-pill" class="h-user-pill hidden"></span>
+          </div>
+        </div>
+
+        <div class="h-controls">
+          <div class="h-date-nav" aria-label="历史日期切换">
+            <button type="button" id="h-prev-date-btn" class="h-btn" title="上一个有量日期">◀</button>
+            <select id="h-date-select" class="h-select" aria-label="选择历史日期"></select>
+            <input type="date" id="h-date-input" class="h-date-input" aria-label="指定任意日期" />
+            <button type="button" id="h-next-date-btn" class="h-btn" title="下一个有量日期">▶</button>
+            <button type="button" id="h-latest-btn" class="h-btn" title="恢复默认策略：盘中看实时，盘后自动跳最新有量日">最新/实时</button>
+          </div>
+
+          <div class="h-live-ctrl">
+            <span class="h-ws-pill" id="h-ws-pill" title="DO Hibernation WS 实时状态通道">
+              <span class="h-ws-dot" id="h-ws-dot"></span>
+              <span id="h-ws-text">WS --</span>
+            </span>
+            <select id="h-refresh-select" class="h-select" aria-label="自动刷新周期">
+              <option value="10">10s 刷新</option>
+              <option value="15" selected>15s 刷新</option>
+              <option value="30">30s 刷新</option>
+              <option value="60">60s 刷新</option>
+              <option value="0">暂停自动刷新</option>
+            </select>
+            <span id="h-countdown" class="h-countdown" title="下次自动刷新倒计时">--</span>
+          </div>
+
+          <select id="h-tz-select" class="h-select" aria-label="显示时区">
+            <option value="et" selected>美东 (ET)</option>
+            <option value="cn">北京 (UTC+8)</option>
+            <option value="utc">UTC</option>
+          </select>
+
+          <button type="button" id="h-refresh-btn" class="h-btn-primary">↻ 刷新(含R2/额度)</button>
+          <button type="button" id="h-logout-btn" class="h-btn-ghost">退出登录</button>
+        </div>
+      </header>
+
+      <main class="h-main">
+        <div id="h-autojump-banner" class="h-banner info hidden">
+          <span id="h-autojump-text"></span>
+          <button type="button" id="h-banner-latest-btn" class="h-btn-sm hidden">返回自动模式</button>
+        </div>
+        <div id="h-error" class="h-banner error hidden"></div>
+
+        <section class="h-kpi-grid" aria-label="核心健康与存储概览">
+          <div class="h-kpi-card">
+            <div class="h-kpi-label">整体健康状态</div>
+            <div class="h-kpi-value" id="kpi-health">--</div>
+            <div class="h-kpi-sub" id="kpi-health-sub">检查项: --</div>
+          </div>
+          <div class="h-kpi-card">
+            <div class="h-kpi-label">选定日存储条数</div>
+            <div class="h-kpi-value" id="kpi-rows">--</div>
+            <div class="h-kpi-sub" id="kpi-rows-sub">D1 + R2 Curated: --</div>
+          </div>
+          <div class="h-kpi-card">
+            <div class="h-kpi-label">存储容量 (D1 + R2)</div>
+            <div class="h-kpi-value" id="kpi-size">--</div>
+            <div class="h-kpi-sub" id="kpi-size-sub">DB / Heatmap / R2: --</div>
+          </div>
+          <div class="h-kpi-card">
+            <div class="h-kpi-label">夜航社 Credit 与余额</div>
+            <div class="h-kpi-value" id="kpi-credits">--</div>
+            <div class="h-kpi-sub" id="kpi-credits-sub">月度剩余: --</div>
+          </div>
+          <div class="h-kpi-card">
+            <div class="h-kpi-label">DO 安全水位线</div>
+            <div class="h-kpi-value" id="kpi-limits">--</div>
+            <div class="h-kpi-sub" id="kpi-limits-sub">R2 PUT / D1 / Egress: --</div>
+          </div>
+          <div class="h-kpi-card">
+            <div class="h-kpi-label">管道对账与新鲜度</div>
+            <div class="h-kpi-value h-kpi-sm" id="kpi-reconcile">--</div>
+            <div class="h-kpi-sub" id="kpi-reconcile-sub">更新于: --</div>
+          </div>
+        </section>
+
+        <section class="h-card">
+          <div class="h-card-head">
+            <h2>8 项端到端健康诊断</h2>
+            <span class="h-card-meta" id="h-checks-meta">--</span>
+          </div>
+          <div id="h-checks-grid" class="h-checks-grid"></div>
+        </section>
+
+        <section class="h-card">
+          <div class="h-card-head">
+            <h2>实时数据流动拓扑 (Upstream → DO 内存 → D1 / R2 → Cron Ground Truth)</h2>
+            <span class="h-card-meta" id="h-pipeline-meta">--</span>
+          </div>
+          <div id="h-pipeline-strip" class="h-pipeline-strip"></div>
+        </section>
+
+        <section class="h-two-col">
+          <article class="h-card">
+            <div class="h-card-head">
+              <h2>D1 → R2 九流归档水位线与对账</h2>
+              <span class="h-card-meta" id="h-watermarks-meta">--</span>
+            </div>
+            <div class="h-table-wrap">
+              <table class="h-table">
+                <thead>
+                  <tr>
+                    <th>确定性流</th>
+                    <th>导出水位 / 最近运行</th>
+                    <th class="num">上轮写</th>
+                    <th class="num">积压/游标</th>
+                    <th>D1↔R2 对账</th>
+                    <th>SPX 选定日 R2 对象</th>
+                  </tr>
+                </thead>
+                <tbody id="h-watermarks-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="h-card">
+            <div class="h-card-head">
+              <h2>存储容量、DO 配额水位线与 Credit 拆解</h2>
+              <span class="h-card-meta" id="h-quota-meta">--</span>
+            </div>
+            <div id="h-storage-quota-panel" class="h-quota-panel"></div>
+          </article>
+        </section>
+
+        <section class="h-two-col">
+          <article class="h-card">
+            <div class="h-card-head">
+              <h2>1m K线多源采集完整性 (<span id="h-bars-date">--</span>)</h2>
+              <span class="h-card-meta" id="h-bars-meta">--</span>
+            </div>
+            <div class="h-table-wrap h-table-scroll">
+              <table class="h-table">
+                <thead>
+                  <tr>
+                    <th>标的</th>
+                    <th class="num">1m 条数</th>
+                    <th class="num">正成交量</th>
+                    <th class="num">Partial</th>
+                    <th>来源分布</th>
+                    <th>时间跨度</th>
+                    <th>最后更新</th>
+                  </tr>
+                </thead>
+                <tbody id="h-bars-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="h-card">
+            <div class="h-card-head">
+              <h2>R2 高频原始分片与 Curated 融合 (<span id="h-r2-date">--</span>)</h2>
+              <span class="h-card-meta" id="h-r2-meta">--</span>
+            </div>
+            <div class="h-table-wrap h-table-scroll">
+              <table class="h-table">
+                <thead>
+                  <tr>
+                    <th>流</th>
+                    <th>标的</th>
+                    <th class="num">原始分片</th>
+                    <th class="num">峰值/小时</th>
+                    <th class="num">原始体积</th>
+                    <th class="num">Curated 小时</th>
+                    <th class="num">Curated 行数</th>
+                    <th>最近融合</th>
+                  </tr>
+                </thead>
+                <tbody id="h-r2-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <section class="h-two-col">
+          <article class="h-card">
+            <div class="h-card-head">
+              <h2>衍生量化计算 (Skewbot · Straddle · Mappings · Key Levels)</h2>
+              <span class="h-card-meta" id="h-derived-meta">--</span>
+            </div>
+            <div id="h-derived-panel" class="h-derived-panel"></div>
+          </article>
+
+          <article class="h-card">
+            <div class="h-card-head">
+              <h2>Heatmap 5m 分桶与开收盘 Dealer GEX (<span id="h-hm-date">--</span>)</h2>
+              <span class="h-card-meta" id="h-hm-meta">--</span>
+            </div>
+            <div class="h-table-wrap h-table-scroll">
+              <table class="h-table">
+                <thead>
+                  <tr>
+                    <th>标的</th>
+                    <th class="num">5m 桶 / 行</th>
+                    <th>开盘 GEX</th>
+                    <th>收盘 GEX</th>
+                    <th>时间覆盖</th>
+                    <th>最后更新</th>
+                  </tr>
+                </thead>
+                <tbody id="h-hm-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <section class="h-card">
+          <div class="h-card-head">
+            <h2>近 14 个有量交易日趋势与快速跳转</h2>
+            <span class="h-card-meta" id="h-trend-meta">点击柱状图或日期胶囊可直接查看该历史交易日明细</span>
+          </div>
+          <div class="h-chart-box" id="h-trend-chart"></div>
+          <div id="h-trend-pills" class="h-trend-pills"></div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/health.ts"></script>
+  </body>
+</html>

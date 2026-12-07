@@ -11,10 +11,11 @@
 
 ## 一、核心特性
 
-### 1. 三入口多页面终端
+### 1. 四入口多页面终端
 - **`/`（[`index.html`](./index.html)）**：主行情与微结构终端（24h 融合 K 线、动态三坐标轴、SMC、VRVP、5m Dealer Heatmap、Opening Dealer GEX、ATM 0DTE Straddle、Flow Pulse 侧栏与图表 Overlay、Key Levels）。
 - **`/skewbot`（[`skewbot.html`](./skewbot.html)）**：SPX 0DTE（及多到期日）期权隐波曲面定量分析与日内回放终端（Black-76 / Put-Call Parity、FDV 固定 Delta 曲线、`0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX` / 因果 Peak 检测）。
-- **`/visits`（[`visits.html`](./visits.html)）**：需登录后访问的站点访客与 16 类账号行为审计统计面板（基于独立库 `VISITS_DB`，统计口径剥离敏感原值并排除原始 IP 暴露）。
+- **`/visits`（[`visits.html`](./visits.html)）**：需登录后访问的站点访客与 17 类账号行为审计统计面板（基于独立库 `VISITS_DB`，统计口径剥离敏感原值并排除原始 IP 暴露）。
+- **`/health`（[`health.html`](./health.html)）**：需登录后访问的系统健康、数据流、9 流归档水位线、D1/R2 存储容量与夜航社 Credit 监控终端（盘中 WS+轮询实时刷新，盘后自动跳转至最新有量交易日，支持任意历史日期查看）。
 
 ### 2. 全服务端鉴权与零浏览器凭证落盘
 - **Fail-Closed 全站门控（[`server/siteAuth.ts`](./server/siteAuth.ts)）**：
@@ -51,6 +52,7 @@
 ├── index.html                          # 主看板终端入口 (/)
 ├── skewbot.html                        # 0DTE 波动率曲面终端入口 (/skewbot)
 ├── visits.html                         # 访客与账号动作审计面板入口 (/visits)
+├── health.html                         # 系统健康、水位线、存储与额度监控入口 (/health)
 ├── AGENTS.md                           # AI Agent 统一索引、九大不变量与强制文档回填契约
 ├── wrangler.example.toml               # Cloudflare Worker / DO / 3×D1 / R2 / Cron 配置模板
 ├── vite.config.ts                      # Vite 多页构建配置与本地 /api (含 WS) 代理
@@ -86,6 +88,7 @@
 │   ├── r2Compactor.ts / r2Rehydrator.ts    # curated/{nbbo,flow,ticks} 融合、Manifest 与无损重灌/对账
 │   ├── r2S3Client.ts / archiveApi.ts       # Node S3 SigV4 客户端及 Worker/VPS 共享 /api/archive/* 路由
 │   ├── visitsApi.ts                        # /visits 接口与非阻塞审计记录
+│   ├── healthApi.ts                        # /api/health/overview 全链路健康、水位线与额度聚合接口
 │   └── store/                              # schema.sql / heatmapSchema.sql / visitsSchema.sql 及三栖适配器
 │
 ├── src/
@@ -98,6 +101,7 @@
 │   ├── keyLevels.ts / levelsPrimitive.ts / sessionsPrimitive.ts / nonCashPrimitive.ts
 │   ├── skewbot.ts / skewbotCharts.ts   # /skewbot 页面控制、DO WS 订阅、本地会话缓存与回放
 │   ├── visits.ts                       # /visits 页面交互与图表渲染
+│   ├── health.ts / health.css          # /health 实时监控、盘后跳最新有量日与历史日期趋势页
 │   ├── flowPulse/                      # Flow Pulse 面板 UI、图表 Primitive、Web Audio 提醒与演示回放
 │   ├── smc/                            # Smart Money Concepts 市场结构与流动性识别
 │   └── vrvp/                           # 成交量分布图 (Visible Range Volume Profile)

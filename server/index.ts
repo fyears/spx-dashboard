@@ -20,6 +20,7 @@ import { FutuQuoteWsClient } from './futuWs.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
 import { handleArchiveApiRequest, runGroundTruthCronCycle } from './archiveApi.ts';
+import { handleHealthOverviewRequest } from './healthApi.ts';
 import { createNodeR2BucketFromEnv } from './r2S3Client.ts';
 import { createD1HttpDatabaseLike, createD1HttpStore, type D1DatabaseLike } from './store/d1Store.ts';
 import { createD1HttpHeatmapStore } from './store/heatmapD1Store.ts';
@@ -213,7 +214,9 @@ function serveStatic(reqPath: string, res: ServerResponse): void {
         ? '/visits.html'
         : rawPath === '/skewbot' || rawPath === '/skewbot/'
           ? '/skewbot.html'
-          : rawPath;
+          : rawPath === '/health' || rawPath === '/health/'
+            ? '/health.html'
+            : rawPath;
   const filePath = resolve(DIST_DIR, '.' + safePath);
   if (!filePath.startsWith(DIST_DIR) || !existsSync(filePath) || !statSync(filePath).isFile()) {
     const fallback = join(DIST_DIR, 'index.html');
@@ -523,6 +526,68 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const buildNodeCollectorStatus = (localAcc: AccountContext | undefined): CollectorStatusResponse => {
+    const win = getUsMarketWindowState(Date.now(), oauth.getState().authorized, 0);
+    return {
+      ok: true,
+      runtime: 'node-local',
+      mode: win.shouldBeAwake ? 'active' : 'sleeping',
+      marketWindow: win.window,
+      etDate: win.clock.dateStr,
+      etTimeHms: win.clock.hms,
+      hasApiKey: Boolean(localAcc?.yehangsheApiKey),
+      hasFutuOAuth: oauth.getState().authorized,
+      streamWsState: 'sleeping',
+      streamWsDetail: 'Node local runtime uses browser/engine polling',
+      flowWsState: 'sleeping',
+      flowWsDetail: 'Node local runtime',
+      futuWsState: engine.getTransportStatus().wsState === 'connected' ? 'connected' : 'disconnected',
+      futuWsDetail: engine.getTransportStatus().wsError ?? 'Node Futu WS',
+      futuRestSyncState: oauth.getState().authorized ? 'ok' : 'paused-auth',
+      futuRestSyncDetail: oauth.getState().authorized
+        ? 'Node background polling active'
+        : 'Futu OAuth 未授权',
+      lastFutuRestSyncAtMs: null,
+      futuEodSyncedDate: null,
+      spotWatchlist: localAcc?.settings.spotWatchlist ?? [...DEFAULT_SPOT_WATCHLIST],
+      heatmapWatchlist: localAcc?.settings.heatmapWatchlist ?? [...DEFAULT_HEATMAP_WATCHLIST],
+      subscribedContractsCount: 0,
+      subscribedCenterStrike: null,
+      frontExpiry: win.clock.dateStr,
+      latestSpot: engine.getSnapshot('US..SPX', 'yehangshe').live.spxPrice ?? null,
+      lastEventTsMs: null,
+      lastRecvTsMs: null,
+      lastBiTemporalLagMs: null,
+      lastSkewbotAtMs: null,
+      lastHeatmapAtMs: null,
+      lastFlushAtMs: null,
+      buffered: { nbbo: 0, flow: 0, ticks: 0, heatmap: 0, skewbot: 0, d1Skewbot: 0 },
+      dailyStats: {
+        date: win.clock.dateStr,
+        activeSec: 0,
+        activeSecLimit: 86_400,
+        estEgressBytes: 0,
+        estEgressLimitBytes: 15 * 1024 * 1024 * 1024,
+        flowEgressBytes: 0,
+        d1RowsWritten: 0,
+        d1RowsLimit: 80_000,
+        r2Puts: 0,
+        r2PutsLimit: 25_000,
+        r2BytesWritten: 0,
+        nbboRowsArchived: 0,
+        flowRowsArchived: 0,
+        tickRowsArchived: 0,
+        futuBarsWritten: 0,
+        heatmapCreditsUsed: 0,
+        r2DroppedEntries: 0,
+        capTrippedReason: null,
+      },
+      forceWakeUntilMs: null,
+      connectedBrowsers: sseClients.size,
+      nextAlarmMs: null,
+    };
+  };
+
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${HOST}:${PORT}`}`);
 
@@ -562,66 +627,46 @@ async function bootstrap(): Promise<void> {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/collector/status') {
-      const win = getUsMarketWindowState(Date.now(), oauth.getState().authorized, 0);
       const localAcc = await resolveLocalAccountContext(authUsername);
-      const status: CollectorStatusResponse = {
-        ok: true,
-        runtime: 'node-local',
-        mode: win.shouldBeAwake ? 'active' : 'sleeping',
-        marketWindow: win.window,
-        etDate: win.clock.dateStr,
-        etTimeHms: win.clock.hms,
-        hasApiKey: Boolean(localAcc?.yehangsheApiKey),
-        hasFutuOAuth: oauth.getState().authorized,
-        streamWsState: 'sleeping',
-        streamWsDetail: 'Node local runtime uses browser/engine polling',
-        flowWsState: 'sleeping',
-        flowWsDetail: 'Node local runtime',
-        futuWsState: engine.getTransportStatus().wsState === 'connected' ? 'connected' : 'disconnected',
-        futuWsDetail: engine.getTransportStatus().wsError ?? 'Node Futu WS',
-        futuRestSyncState: oauth.getState().authorized ? 'ok' : 'paused-auth',
-        futuRestSyncDetail: oauth.getState().authorized
-          ? 'Node background polling active'
-          : 'Futu OAuth 未授权',
-        lastFutuRestSyncAtMs: null,
-        futuEodSyncedDate: null,
-        spotWatchlist: localAcc?.settings.spotWatchlist ?? [...DEFAULT_SPOT_WATCHLIST],
-        heatmapWatchlist: localAcc?.settings.heatmapWatchlist ?? [...DEFAULT_HEATMAP_WATCHLIST],
-        subscribedContractsCount: 0,
-        subscribedCenterStrike: null,
-        frontExpiry: win.clock.dateStr,
-        latestSpot: engine.getSnapshot('US..SPX', 'yehangshe').live.spxPrice ?? null,
-        lastEventTsMs: null,
-        lastRecvTsMs: null,
-        lastBiTemporalLagMs: null,
-        lastSkewbotAtMs: null,
-        lastHeatmapAtMs: null,
-        lastFlushAtMs: null,
-        buffered: { nbbo: 0, flow: 0, ticks: 0, heatmap: 0, skewbot: 0, d1Skewbot: 0 },
-        dailyStats: {
-          date: win.clock.dateStr,
-          activeSec: 0,
-          activeSecLimit: 86_400,
-          estEgressBytes: 0,
-          estEgressLimitBytes: 15 * 1024 * 1024 * 1024,
-          d1RowsWritten: 0,
-          d1RowsLimit: 80_000,
-          r2Puts: 0,
-          r2PutsLimit: 25_000,
-          r2BytesWritten: 0,
-          nbboRowsArchived: 0,
-          flowRowsArchived: 0,
-          tickRowsArchived: 0,
-          futuBarsWritten: 0,
-          heatmapCreditsUsed: 0,
-          r2DroppedEntries: 0,
-          capTrippedReason: null,
-        },
-        forceWakeUntilMs: null,
-        connectedBrowsers: sseClients.size,
-        nextAlarmMs: null,
-      };
+      const status = buildNodeCollectorStatus(localAcc);
       await writeWebResponse(Response.json(status), res);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/health/overview') {
+      if (authEnabled && !authUsername) {
+        await writeWebResponse(
+          Response.json(
+            { ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+            { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+          ),
+          res,
+        );
+        return;
+      }
+      const includeQuota = url.searchParams.get('includeQuota') === '1';
+      const localAcc = await resolveLocalAccountContext(authUsername);
+      const collectorStatus = buildNodeCollectorStatus(localAcc);
+      const webRes = await handleHealthOverviewRequest(url, {
+        db: archiveDb,
+        heatmapDb: archiveHeatmapDb,
+        visitsDb: null,
+        bucket: r2Bucket,
+        collectorStatus,
+        accountSummary: {
+          username: localAcc?.username ?? authUsername,
+          hasYehangsheKey: Boolean(localAcc?.yehangsheApiKey),
+          hasYehangsheHeatmapKey: Boolean(localAcc?.yehangsheHeatmapApiKey),
+          hasFutuOAuth: oauth.getState().authorized,
+          spotWatchlist: localAcc?.settings.spotWatchlist ?? [...DEFAULT_SPOT_WATCHLIST],
+          heatmapWatchlist: localAcc?.settings.heatmapWatchlist ?? [...DEFAULT_HEATMAP_WATCHLIST],
+        },
+        runtimeLabel: 'node',
+        viewerUsername: authUsername,
+        yehangsheMarketKey: includeQuota ? (localAcc?.yehangsheApiKey ?? null) : null,
+        yehangsheHeatmapKey: includeQuota ? (localAcc?.yehangsheHeatmapApiKey ?? null) : null,
+      });
+      await writeWebResponse(webRes, res);
       return;
     }
 
@@ -754,7 +799,9 @@ async function bootstrap(): Promise<void> {
             ? 'visit_visits'
             : url.pathname === '/skewbot' || url.pathname === '/skewbot/' || url.pathname === '/skewbot.html'
               ? 'visit_skewbot'
-              : null;
+              : url.pathname === '/health' || url.pathname === '/health/' || url.pathname === '/health.html'
+                ? 'visit_health'
+                : null;
       if (pageAction) {
         const miniHeaders = new Headers();
         for (const [k, v] of Object.entries(req.headers)) {

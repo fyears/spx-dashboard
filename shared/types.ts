@@ -532,6 +532,7 @@ export type VisitAction =
   | 'visit_site'
   | 'visit_visits'
   | 'visit_skewbot'
+  | 'visit_health'
   | 'auth_password_attempt'
   | 'auth_password_success'
   | 'auth_password_fail'
@@ -550,6 +551,7 @@ export const VISIT_ACTIONS: readonly VisitAction[] = [
   'visit_site',
   'visit_visits',
   'visit_skewbot',
+  'visit_health',
   'auth_password_attempt',
   'auth_password_success',
   'auth_password_fail',
@@ -895,6 +897,7 @@ export interface CollectorStatusResponse {
     activeSecLimit: number;
     estEgressBytes: number;
     estEgressLimitBytes: number;
+    flowEgressBytes?: number;
     d1RowsWritten: number;
     d1RowsLimit: number;
     r2Puts: number;
@@ -953,6 +956,227 @@ export interface SkewbotSavePointsRequest {
     spot: number;
     payloadJson: string;
   }>;
+}
+
+export type HealthStatusLevel = 'ok' | 'warn' | 'error' | 'idle';
+
+export interface HealthCheckItem {
+  id: string;
+  label: string;
+  status: HealthStatusLevel;
+  summary: string;
+  detail: string;
+}
+
+export interface HealthDateSummary {
+  date: string;
+  barCount: number;
+  skewbotCount: number;
+  heatmapCount: number;
+  curatedPartitions: number;
+  curatedRows: number;
+  hasCollectorHistory: boolean;
+  estimatedCredits: number;
+  doRecordedCredits: number | null;
+}
+
+export interface HealthBarSymbolStat {
+  symbol: string;
+  barCount: number;
+  posVolCount: number;
+  partialCount: number;
+  firstTimeSec: number | null;
+  lastTimeSec: number | null;
+  lastUpdatedAtMs: number | null;
+  sources: Record<string, number>;
+}
+
+export interface HealthR2StreamTickerStat {
+  stream: 'nbbo' | 'flow' | 'ticks' | 'heatmap' | 'skewbot';
+  ticker: string;
+  rawShards: number | null;
+  rawGzBytes: number | null;
+  rawHours: number | null;
+  maxShardsInSingleHour: number | null;
+  curatedHours: number;
+  finalizedHours: number;
+  curatedRows: number;
+  curatedRawShards: number;
+  curatedRawGzBytes: number;
+  lastCompactedAtMs: number | null;
+}
+
+export interface HealthD1StreamWatermark {
+  stream: string;
+  watermarkMs: number | null;
+  lastExportAtMs: number | null;
+  lastPartitionsWritten: number;
+  lastRowsWritten: number;
+  deferredCount: number;
+  hasResumeCursor: boolean;
+  d1Partitions: number | null;
+  r2Objects: number | null;
+  matchedPartitions: number | null;
+  mismatchedPartitions: number | null;
+  missingInR2: number | null;
+  missingSha256: number | null;
+  unfinalizedHistorical: number | null;
+  selectedDateGzBytes: number | null;
+  selectedDateRows: number | null;
+  selectedDateFinalized: boolean | null;
+  selectedDateSha256: string | null;
+}
+
+export interface HealthHeatmapTickerStat {
+  ticker: string;
+  bucketCount: number;
+  rowCount: number;
+  firstTimeSec: number | null;
+  lastTimeSec: number | null;
+  lastUpdatedAtMs: number | null;
+  openingGexUsd: number | null;
+  openingGexTimeEt: string | null;
+  openingGexSource: string | null;
+  closingGexUsd: number | null;
+  closingGexTimeEt: string | null;
+  closingGexSource: string | null;
+  regime: string | null;
+}
+
+export interface HealthDailyStatsHistoryEntry {
+  date: string;
+  activeSec: number;
+  estEgressBytes: number;
+  flowEgressBytes: number;
+  d1RowsWritten: number;
+  r2Puts: number;
+  r2BytesWritten: number;
+  nbboRowsArchived: number;
+  flowRowsArchived: number;
+  tickRowsArchived: number;
+  futuBarsWritten: number;
+  heatmapCreditsUsed: number;
+  r2DroppedEntries: number;
+  capTrippedReason: string | null;
+  updatedAtMs: number;
+}
+
+export interface HealthCreditBreakdown {
+  selectedDate: string;
+  estimatedHeatmapCredits: number;
+  estimatedOpeningGexCredits: number;
+  estimatedClosingGexCredits: number;
+  estimatedTotalCredits: number;
+  doRecordedCredits: number | null;
+  marketQuota: YehangsheQuotaInfo | null;
+  heatmapQuota: YehangsheQuotaInfo | null;
+  separateHeatmapKey: boolean;
+  quotaError: string | null;
+}
+
+export interface HealthStorageSummary {
+  dbSizeBytes: number | null;
+  heatmapDbSizeBytes: number | null;
+  visitsDbSizeBytes: number | null;
+  totalD1SizeBytes: number;
+  r2Configured: boolean;
+  selectedDateRawShards: number | null;
+  selectedDateRawGzBytes: number | null;
+  selectedDateCuratedRows: number;
+  selectedDateCuratedPartitions: number;
+  cumulativeCuratedPartitions: number;
+  cumulativeCuratedFinalizedPartitions: number;
+  cumulativeCuratedRows: number;
+  cumulativeCuratedRawGzBytes: number;
+  totalD1RowsOnSelectedDate: number;
+  reconcileOk: boolean | null;
+  reconcileCheckedAtMs: number | null;
+  reconcileTotalD1Partitions: number | null;
+  reconcileMatchedPartitions: number | null;
+  reconcileMismatchedPartitions: number | null;
+  reconcileMissingInR2: number | null;
+  manifestGeneratedAtMs: number | null;
+  compactionLastRunAtMs: number | null;
+  compactionPendingBacklog: boolean;
+}
+
+export interface HealthOverviewResponse {
+  ok: true;
+  generatedAtMs: number;
+  runtime: 'worker' | 'node';
+  viewerUsername: string | null;
+  todayEt: string;
+  etTimeHms: string;
+  marketWindow: 'RTH' | 'EXTENDED' | 'OVERNIGHT' | 'CLOSED';
+  isLiveSession: boolean;
+  selectedDate: string;
+  latestActiveDate: string | null;
+  viewMode: 'live' | 'after-hours-latest' | 'historical';
+  autoJumped: boolean;
+  autoJumpReason: string | null;
+  availableDates: HealthDateSummary[];
+  healthStatus: HealthStatusLevel;
+  checks: HealthCheckItem[];
+  collector: CollectorStatusResponse | null;
+  accountSummary: {
+    username: string | null;
+    hasYehangsheKey: boolean;
+    hasYehangsheHeatmapKey: boolean;
+    hasFutuOAuth: boolean;
+    spotWatchlist: string[];
+    heatmapWatchlist: string[];
+  };
+  storage: HealthStorageSummary;
+  credits: HealthCreditBreakdown;
+  d1Watermarks: HealthD1StreamWatermark[];
+  r2Streams: HealthR2StreamTickerStat[];
+  barsBySymbol: HealthBarSymbolStat[];
+  skewbot: {
+    totalPoints: number;
+    paperPoints: number;
+    flowPoints: number;
+    liquidityPoints: number;
+    curvePoints: number;
+    gexPoints: number;
+    firstTimeSec: number | null;
+    lastTimeSec: number | null;
+    lastUpdatedAtMs: number | null;
+    maxGapSec: number | null;
+    gapsOver30sCount: number;
+  };
+  straddle: Array<{
+    ticker: string;
+    source: string;
+    count: number;
+    firstTimeSec: number | null;
+    lastTimeSec: number | null;
+    lastUpdatedAtMs: number | null;
+  }>;
+  dailyMappings: Array<{
+    indexSymbol: string;
+    basis: number | null;
+    ratio: number | null;
+    basisSource: string;
+    ratioSource: string;
+    updatedAtMs: number | null;
+  }>;
+  keyLevels: Array<{
+    symbol: string;
+    count: number;
+    lastUpdatedAtMs: number | null;
+  }>;
+  heatmapByTicker: HealthHeatmapTickerStat[];
+  dailyHistoryEntry: HealthDailyStatsHistoryEntry | null;
+  dailyTrend: Array<{
+    date: string;
+    barCount: number;
+    skewbotCount: number;
+    heatmapCount: number;
+    curatedRows: number;
+    estimatedCredits: number;
+    doRecordedCredits: number | null;
+  }>;
+  r2ScanIncluded: boolean;
 }
 
 

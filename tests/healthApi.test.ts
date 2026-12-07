@@ -1,0 +1,667 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { hashPassword } from '../server/accountCrypto.ts';
+import {
+  COLLECTOR_DAILY_STATS_HISTORY_KV_KEY,
+  MarketCollectorDO,
+  type CollectorDoEnv,
+} from '../server/collectorDo.ts';
+import { D1_ARCHIVE_STATE_KV_KEY } from '../server/d1ArchiveExporter.ts';
+import { buildHealthOverview, handleHealthOverviewRequest } from '../server/healthApi.ts';
+import {
+  buildD1ArchiveKey,
+  writeArchiveBatch,
+  type R2BucketLike,
+  type R2ObjectBodyLike,
+  type R2ObjectHeadLike,
+} from '../server/r2Archive.ts';
+import { R2_RAW_COMPACTION_STATE_KV_KEY } from '../server/r2Compactor.ts';
+import { R2_RECONCILE_STATE_KV_KEY } from '../server/r2Rehydrator.ts';
+import { handleSiteAuthGate } from '../server/siteAuth.ts';
+import { SqliteHeatmapStore } from '../server/store/heatmapSqliteStore.ts';
+import { createSqliteD1Adapter } from '../server/store/sqliteD1Adapter.ts';
+import { SqliteMarketStore } from '../server/store/sqliteStore.ts';
+import { SqliteVisitStore } from '../server/store/visitsSqliteStore.ts';
+import { recordVisitNonBlocking } from '../server/visitsApi.ts';
+import type { CollectorStatusResponse, VisitAction } from '../shared/types.ts';
+
+function createMemoryR2Bucket() {
+  const stored = new Map<
+    string,
+    {
+      bytes: Uint8Array;
+      uploaded: Date;
+      httpMetadata?: { contentType?: string; contentEncoding?: string };
+      customMetadata: Record<string, string>;
+    }
+  >();
+  const bucket: R2BucketLike = {
+    async put(key, value, options) {
+      const u8 =
+        typeof value === 'string'
+          ? new TextEncoder().encode(value)
+          : value instanceof Uint8Array
+            ? new Uint8Array(value)
+            : new Uint8Array(value);
+      const uploaded = new Date();
+      stored.set(key, {
+        bytes: u8,
+        uploaded,
+        httpMetadata: options?.httpMetadata,
+        customMetadata: options?.customMetadata ?? {},
+      });
+      return { key, size: u8.byteLength, uploaded, customMetadata: options?.customMetadata };
+    },
+    async get(key) {
+      const hit = stored.get(key);
+      if (!hit) return null;
+      const out: R2ObjectBodyLike = {
+        key,
+        size: hit.bytes.byteLength,
+        uploaded: hit.uploaded,
+        customMetadata: hit.customMetadata,
+        async arrayBuffer() {
+          return hit.bytes.slice().buffer;
+        },
+      };
+      return out;
+    },
+    async head(key) {
+      const hit = stored.get(key);
+      if (!hit) return null;
+      const out: R2ObjectHeadLike = {
+        key,
+        size: hit.bytes.byteLength,
+        uploaded: hit.uploaded,
+        httpMetadata: hit.httpMetadata,
+        customMetadata: hit.customMetadata,
+      };
+      return out;
+    },
+    async list(opts) {
+      const prefix = opts?.prefix ?? '';
+      const keys = Array.from(stored.keys())
+        .filter((k) => !prefix || k.startsWith(prefix))
+        .sort();
+      const limit = Math.max(1, opts?.limit ?? 1000);
+      const start = opts?.cursor ? keys.findIndex((k) => k > opts.cursor!) : 0;
+      const begin = start < 0 ? 0 : start;
+      const slice = keys.slice(begin, begin + limit);
+      const truncated = begin + limit < keys.length;
+      return {
+        objects: slice.map((k) => {
+          const hit = stored.get(k)!;
+          return {
+            key: k,
+            size: hit.bytes.byteLength,
+            uploaded: hit.uploaded,
+            ...(opts?.include?.includes('customMetadata')
+              ? { customMetadata: hit.customMetadata }
+              : {}),
+          };
+        }),
+        truncated,
+        cursor: truncated ? slice[slice.length - 1] : undefined,
+      };
+    },
+    async delete(keys) {
+      const arr = Array.isArray(keys) ? keys : [keys];
+      for (const k of arr) stored.delete(k);
+    },
+  };
+  return { bucket, stored };
+}
+
+describe('/health subpage auth gate & healthApi backend', () => {
+  it('enforces login on /health & /api/health/overview and logs visit_health', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-health-auth-'));
+    try {
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      const visitStore = new SqliteVisitStore(join(dir, 'visits.db'));
+      await Promise.all([marketStore.init(), visitStore.init()]);
+
+      const pw = 'HealthGatePass-2026!';
+      await marketStore.upsertAccount({
+        username: 'healthviewer',
+        passwordHash: await hashPassword(pw, 10_000),
+        yehangsheKeyEnc: null,
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: null,
+        updatedAt: Date.now(),
+      });
+
+      const pending: Array<Promise<unknown>> = [];
+      const recordVisit = (req: Request, action: VisitAction, username?: string | null) =>
+        recordVisitNonBlocking(
+          visitStore,
+          req,
+          action,
+          (p) => pending.push(p),
+          '198.51.100.77',
+          username,
+        );
+
+      const gateOpts = {
+        sessionSecret: 'health-auth-secret-test',
+        accountStore: marketStore,
+        rateLimitStore: visitStore,
+        failClosedIfUnset: true,
+        failDelayMs: 0,
+        recordVisit,
+      };
+
+      // 1. Unauthenticated /health -> 401 login HTML & logs visit_health
+      const anonPage = await handleSiteAuthGate(
+        new Request('https://example.com/health', { headers: { 'User-Agent': 'TestBrowser/1.0' } }),
+        gateOpts,
+      );
+      assert.ok(anonPage.response);
+      assert.equal(anonPage.response.status, 401);
+      assert.match(anonPage.response.headers.get('content-type') ?? '', /text\/html/i);
+
+      // 2. Unauthenticated /api/health/overview -> 401 JSON + X-Site-Auth-Required: 1
+      const anonApi = await handleSiteAuthGate(
+        new Request('https://example.com/api/health/overview', {
+          headers: { 'User-Agent': 'TestBrowser/1.0' },
+        }),
+        gateOpts,
+      );
+      assert.ok(anonApi.response);
+      assert.equal(anonApi.response.status, 401);
+      assert.equal(anonApi.response.headers.get('X-Site-Auth-Required'), '1');
+
+      // 3. Login -> authenticated /health & /api/health/overview pass
+      const loginRes = await handleSiteAuthGate(
+        new Request('https://example.com/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': 'TestBrowser/1.0' },
+          body: JSON.stringify({ username: 'healthviewer', password: pw }),
+        }),
+        gateOpts,
+      );
+      assert.ok(loginRes.response);
+      assert.equal(loginRes.response.status, 200);
+      const cookie = (loginRes.response.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+      assert.ok(cookie.startsWith('spx_site_auth='));
+
+      const authedHealthReq = new Request('https://example.com/health', {
+        headers: { Cookie: cookie, 'User-Agent': 'TestBrowser/1.0' },
+      });
+      const authedGate = await handleSiteAuthGate(authedHealthReq, gateOpts);
+      assert.equal(authedGate.response, null);
+      assert.equal(authedGate.username, 'healthviewer');
+      recordVisit(authedHealthReq, 'visit_health', authedGate.username);
+
+      await Promise.all(pending);
+      const vStats = await visitStore.getStats({ rangeDays: 1, tzOffsetMin: 480 });
+      assert.ok(
+        vStats.byUserAction.some(
+          (ua) => ua.username === 'healthviewer' && ua.action === 'visit_health',
+        ),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-jumps after-hours/closed to latest active date, stays live in RTH, and aggregates D1/R2/Credits/Gaps on historical dates', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-health-overview-'));
+    try {
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      const heatmapStore = new SqliteHeatmapStore(join(dir, 'heatmap.db'));
+      await Promise.all([marketStore.init(), heatmapStore.init()]);
+
+      const db = marketStore.getD1Adapter();
+      const hmDb = heatmapStore.getD1Adapter();
+      const { bucket } = createMemoryR2Bucket();
+
+      // Seed 2026-12-04 (Friday) bars, skewbot (120s gap), straddle, mappings, key levels, heatmap & opening/closing GEX
+      const friBarT0 = Math.floor(Date.UTC(2026, 11, 4, 15, 0, 0) / 1000); // 10:00 ET
+      await marketStore.upsertBars(
+        'US..SPX',
+        1,
+        [
+          { time: friBarT0, open: 6050, high: 6052, low: 6049, close: 6051, volume: 1000 },
+          { time: friBarT0 + 60, open: 6051, high: 6054, low: 6050, close: 6053, volume: 1200 },
+        ],
+        'futu-cur-1m',
+      );
+      await marketStore.upsertBars(
+        'US.SPY',
+        1,
+        [{ time: friBarT0, open: 604, high: 604.5, low: 603.8, close: 604.2, volume: 50000 }],
+        'yehangshe-ws-1m',
+      );
+      await marketStore.upsertSkewbotPoints([
+        {
+          sessionDate: '2026-12-04',
+          frontExpiry: '2026-12-04',
+          timeSec: friBarT0,
+          spot: 6051,
+          payloadJson: JSON.stringify({
+            spot: 6051,
+            netGexUsd: 2_000_000_000,
+            tilt: { callDealer: -0.05, putDealer: -0.25, callPaper: -0.04, putPaper: -0.22 },
+            flow: { tradeCount: 55 },
+            liquidity: { otmCalls: 0.15, otmPuts: 0.16, itmCalls: 0.12, itmPuts: 0.14 },
+            curveSnapshot: { rows: [] },
+          }),
+        },
+        {
+          sessionDate: '2026-12-04',
+          frontExpiry: '2026-12-04',
+          timeSec: friBarT0 + 120,
+          spot: 6053,
+          payloadJson: JSON.stringify({
+            spot: 6053,
+            netGexUsd: 2_100_000_000,
+            tilt: { callDealer: -0.06, putDealer: -0.24, callPaper: null, putPaper: null },
+            flow: { tradeCount: 0 },
+          }),
+        },
+      ]);
+      await marketStore.upsertStraddlePoints([
+        {
+          ticker: 'SPX',
+          timeSec: friBarT0,
+          sessionDate: '2026-12-04',
+          strike: 6050,
+          spot: 6051,
+          callPrice: 12.1,
+          putPrice: 11.4,
+          straddle: 23.5,
+          callIv: 0.18,
+          putIv: 0.19,
+          source: 'do-nbbo',
+        },
+      ]);
+      await marketStore.upsertDailyMapping('US..SPX', {
+        date: '2026-12-04',
+        basis: 9.25,
+        ratio: 10.0145,
+        basisSource: 'live-aligned',
+        ratioSource: 'live-aligned',
+      });
+      await marketStore.saveKeyLevels(
+        'US..SPX',
+        [
+          {
+            symbol: 'US..SPX',
+            tradeDate: '2026-12-04',
+            price: 6050,
+            role: 'Pivot',
+            strength: 'Strong',
+            direction: 'neutral',
+            kind: 'balance',
+          },
+        ],
+        'replace',
+      );
+      await heatmapStore.upsertBuckets([
+        {
+          ticker: 'SPX',
+          intervalSec: 300,
+          timeSec: friBarT0,
+          sessionDate: '2026-12-04',
+          expiration: '2026-12-04',
+          dteTd: 0,
+          spotUsd: 6051,
+          source: 'yehangshe-5m-live',
+          cells: [{ strike: 6050, gex: 1000 }],
+        },
+        {
+          ticker: 'SPX',
+          intervalSec: 300,
+          timeSec: friBarT0 + 300,
+          sessionDate: '2026-12-04',
+          expiration: '2026-12-04',
+          dteTd: 0,
+          spotUsd: 6052,
+          source: 'yehangshe-5m-live',
+          cells: [{ strike: 6050, gex: 1100 }],
+        },
+        {
+          ticker: 'SPY',
+          intervalSec: 300,
+          timeSec: friBarT0,
+          sessionDate: '2026-12-04',
+          expiration: '2026-12-04',
+          dteTd: 0,
+          spotUsd: 604.2,
+          source: 'yehangshe-5m-live',
+          cells: [{ strike: 604, gex: 500 }],
+        },
+      ]);
+      await heatmapStore.upsertOpeningDealerGex([
+        {
+          ticker: 'SPX',
+          sessionDate: '2026-12-04',
+          snapshotAt: '2026-12-04T14:31:00Z',
+          snapshotTimeEt: '09:31:00',
+          totalGexUsd: 2_000_000_000,
+          spotUsd: 6050,
+          gammaFlipUsd: 6020,
+          kingStrikeUsd: 6050,
+          callWallStrikeUsd: 6100,
+          putWallStrikeUsd: 6000,
+          regime: 'POS_GAMMA',
+          source: 'yehangshe-1m',
+          closeSnapshotAt: '2026-12-04T21:00:00Z',
+          closeSnapshotTimeEt: '16:00:00',
+          closeTotalGexUsd: 1_500_000_000,
+          closeSpotUsd: 6060,
+          closeRegime: 'POS_GAMMA',
+          closeSource: 'yehangshe-live',
+        },
+        {
+          ticker: 'SPY',
+          sessionDate: '2026-12-04',
+          snapshotAt: '2026-12-04T14:31:00Z',
+          snapshotTimeEt: '09:31:00',
+          totalGexUsd: 350_000_000,
+          spotUsd: 604,
+          gammaFlipUsd: 601,
+          kingStrikeUsd: 605,
+          callWallStrikeUsd: 610,
+          putWallStrikeUsd: 600,
+          regime: 'POS_GAMMA',
+          source: 'yehangshe-live',
+          closeSnapshotAt: null,
+          closeSnapshotTimeEt: null,
+          closeTotalGexUsd: null,
+          closeSpotUsd: null,
+          closeRegime: null,
+          closeSource: null,
+        },
+      ]);
+
+      // Seed KV states (watermarks, compaction, reconcile mismatch, DO daily history)
+      await marketStore.setKv(
+        D1_ARCHIVE_STATE_KV_KEY,
+        JSON.stringify({
+          version: 2,
+          lastHourlyCronSlot: '2026-12-04T21',
+          lastRunAtMs: Date.UTC(2026, 11, 4, 21, 15, 0),
+          fullRunActive: false,
+          lastEodFinalizedDate: '2026-12-04',
+          streams: {
+            bars_1m: {
+              watermarkMs: Date.UTC(2026, 11, 4, 21, 0, 0),
+              resumeCursor: null,
+              lastExportAtMs: Date.UTC(2026, 11, 4, 21, 15, 0),
+              lastPartitionsWritten: 2,
+              lastRowsWritten: 3,
+              deferredPartitions: [],
+            },
+          },
+        }),
+      );
+      await marketStore.setKv(
+        R2_RAW_COMPACTION_STATE_KV_KEY,
+        JSON.stringify({
+          version: 2,
+          lastRunAtMs: Date.UTC(2026, 11, 4, 21, 30, 0),
+          lastHourlyCronSlot: '2026-12-04T21',
+          lastEodFinalizedDate: '2026-12-04',
+          pendingBacklog: false,
+          partitions: {
+            'nbbo|SPX|2026-12-04|10': {
+              sourceDigest: '1:500:nbbo/SPX/2026-12-04/10/a.ndjson.gz',
+              compactedAtMs: Date.UTC(2026, 11, 4, 16, 15, 0),
+              rows: 100,
+              sha256: 'abc',
+              finalized: true,
+              key: 'curated/nbbo/SPX/2026-12-04/10/nbbo-SPX-20261204T10.ndjson.gz',
+            },
+          },
+        }),
+      );
+      await marketStore.setKv(
+        R2_RECONCILE_STATE_KV_KEY,
+        JSON.stringify({
+          ok: false,
+          checkedAtMs: Date.UTC(2026, 11, 4, 21, 15, 0),
+          etDate: '2026-12-04',
+          totalD1Partitions: 5,
+          totalR2Objects: 5,
+          matchedPartitions: 4,
+          mismatchedPartitions: 1,
+          missingInR2: 0,
+          extraInR2: 0,
+          unfinalizedHistorical: 0,
+          missingSha256: 0,
+          byStream: {
+            bars_1m: {
+              stream: 'bars_1m',
+              d1Partitions: 2,
+              r2Objects: 2,
+              matchedPartitions: 2,
+              mismatchedPartitions: 0,
+              missingInR2: 0,
+              extraInR2: 0,
+              unfinalizedHistorical: 0,
+              missingSha256: 0,
+            },
+          },
+        }),
+      );
+      await marketStore.setKv(
+        COLLECTOR_DAILY_STATS_HISTORY_KV_KEY,
+        JSON.stringify({
+          '2026-12-04': {
+            date: '2026-12-04',
+            activeSec: 23400,
+            estEgressBytes: 120_000_000,
+            flowEgressBytes: 45_000_000,
+            d1RowsWritten: 18000,
+            r2Puts: 650,
+            r2BytesWritten: 4_500_000,
+            nbboRowsArchived: 12000,
+            flowRowsArchived: 25000,
+            tickRowsArchived: 15000,
+            futuBarsWritten: 420,
+            heatmapCreditsUsed: 18,
+            r2DroppedEntries: 0,
+            capTrippedReason: null,
+            updatedAtMs: Date.UTC(2026, 11, 4, 21, 5, 0),
+          },
+        }),
+      );
+
+      // Seed 125 raw AAPL flow shards in 10 ET hour (>120 warn threshold) + SPX bars_1m object
+      const tFlow = Date.UTC(2026, 11, 4, 15, 10, 0);
+      for (let i = 0; i < 125; i++) {
+        await writeArchiveBatch(
+          bucket,
+          'flow',
+          [{ ticker: 'AAPL', eventTsMs: tFlow + i, recvTsMs: tFlow + i, line: JSON.stringify({ aggregate_id: `f-${i}` }) }],
+          tFlow + i,
+          'AAPL',
+        );
+      }
+      await bucket.put(
+        buildD1ArchiveKey('bars_1m', 'SPX', '2026-12-04'),
+        new Uint8Array([31, 139, 8, 0, 1, 2, 3]),
+        { customMetadata: { count: '2', finalized: 'true', sha256: 'deadbeef' } },
+      );
+
+      // 1) Closed Sunday 2026-12-06 -> auto-jumps to 2026-12-04
+      const sundayRes = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'node',
+          viewerUsername: 'tester',
+        },
+        { nowMs: Date.UTC(2026, 11, 6, 18, 0, 0), includeR2Scan: true },
+      );
+      assert.equal(sundayRes.autoJumped, true);
+      assert.equal(sundayRes.viewMode, 'after-hours-latest');
+      assert.equal(sundayRes.isLiveSession, false);
+      assert.equal(sundayRes.selectedDate, '2026-12-04');
+      assert.equal(sundayRes.latestActiveDate, '2026-12-04');
+      assert.ok(sundayRes.storage.dbSizeBytes && sundayRes.storage.dbSizeBytes > 0);
+      assert.ok(sundayRes.storage.heatmapDbSizeBytes && sundayRes.storage.heatmapDbSizeBytes > 0);
+      assert.equal(sundayRes.skewbot.maxGapSec, 120);
+      assert.equal(sundayRes.skewbot.gapsOver30sCount, 1);
+      assert.equal(sundayRes.skewbot.paperPoints, 1);
+      assert.equal(sundayRes.skewbot.flowPoints, 1);
+      assert.equal(sundayRes.credits.estimatedHeatmapCredits, 3);
+      assert.equal(sundayRes.credits.estimatedOpeningGexCredits, 11);
+      assert.equal(sundayRes.credits.estimatedClosingGexCredits, 1);
+      assert.equal(sundayRes.credits.estimatedTotalCredits, 15);
+      assert.equal(sundayRes.credits.doRecordedCredits, 18);
+      assert.equal(sundayRes.storage.selectedDateRawShards, 125);
+
+      const aaplFlow = sundayRes.r2Streams.find((r) => r.stream === 'flow' && r.ticker === 'AAPL');
+      assert.ok(aaplFlow);
+      assert.equal(aaplFlow.rawShards, 125);
+      assert.equal(aaplFlow.maxShardsInSingleHour, 125);
+
+      const r2CompCheck = sundayRes.checks.find((c) => c.id === 'r2_compaction');
+      assert.equal(r2CompCheck?.status, 'warn');
+      const recCheck = sundayRes.checks.find((c) => c.id === 'd1_r2_reconcile');
+      assert.equal(recCheck?.status, 'warn');
+      const spxWm = sundayRes.d1Watermarks.find((w) => w.stream === 'bars_1m');
+      assert.equal(spxWm?.selectedDateRows, 2);
+      assert.equal(spxWm?.selectedDateFinalized, true);
+
+      // 2) Add Monday 2026-12-07 RTH data -> RTH keeps live, After-Hours (17:00 ET) auto-jumps to 2026-12-07
+      const monT0 = Math.floor(Date.UTC(2026, 11, 7, 15, 0, 0) / 1000);
+      await marketStore.upsertBars(
+        'US..SPX',
+        1,
+        [{ time: monT0, open: 6070, high: 6072, low: 6069, close: 6071, volume: 900 }],
+        'futu-cur-1m',
+      );
+      const monRth = await buildHealthOverview(
+        { db, heatmapDb: hmDb, bucket, runtimeLabel: 'worker', viewerUsername: 'tester' },
+        { nowMs: Date.UTC(2026, 11, 7, 15, 30, 0) }, // 10:30 ET
+      );
+      assert.equal(monRth.isLiveSession, true);
+      assert.equal(monRth.viewMode, 'live');
+      assert.equal(monRth.autoJumped, false);
+      assert.equal(monRth.selectedDate, '2026-12-07');
+
+      const monAfter = await buildHealthOverview(
+        { db, heatmapDb: hmDb, bucket, runtimeLabel: 'worker', viewerUsername: 'tester' },
+        { nowMs: Date.UTC(2026, 11, 7, 22, 0, 0) }, // 17:00 ET
+      );
+      assert.equal(monAfter.isLiveSession, false);
+      assert.equal(monAfter.viewMode, 'after-hours-latest');
+      assert.equal(monAfter.autoJumped, true);
+      assert.equal(monAfter.selectedDate, '2026-12-07');
+
+      // Explicit historical query on 2026-12-04 during RTH stays pinned on 2026-12-04
+      const httpRes = await handleHealthOverviewRequest(
+        new URL('https://example.com/api/health/overview?date=2026-12-04'),
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+          nowMs: Date.UTC(2026, 11, 7, 15, 30, 0),
+        },
+      );
+      assert.equal(httpRes.status, 200);
+      const httpBody = (await httpRes.json()) as {
+        viewMode: string;
+        selectedDate: string;
+        autoJumped: boolean;
+      };
+      assert.equal(httpBody.viewMode, 'historical');
+      assert.equal(httpBody.selectedDate, '2026-12-04');
+      assert.equal(httpBody.autoJumped, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists DO flowEgressBytes and collector_daily_stats_history_v1 into kv_store on flush/sleep', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-do-history-'));
+    const sqlite = new DatabaseSync(join(dir, 'do.db'));
+    // Minimal inline adapter via sqliteD1Adapter
+    const d1 = createSqliteD1Adapter(sqlite);
+    const storageMap = new Map<string, unknown>();
+    let blockPromise: Promise<unknown> = Promise.resolve();
+    const ctx = {
+      id: { toString: () => 'do-history-test' },
+      storage: {
+        async get<T = unknown>(k: string) {
+          return storageMap.get(k) as T | undefined;
+        },
+        async put(k: string, v: unknown) {
+          storageMap.set(k, v);
+        },
+        async setAlarm() {},
+        async getAlarm() {
+          return null;
+        },
+        async deleteAlarm() {},
+      },
+      acceptWebSocket() {},
+      getWebSockets() {
+        return [];
+      },
+      blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+        const next = blockPromise.then(fn, fn);
+        blockPromise = next.catch(() => undefined);
+        return next;
+      },
+    };
+
+    try {
+      const doInst = new MarketCollectorDO(ctx, {
+        DB: d1,
+        ACCOUNT_SECRET: 'do-hist-secret',
+      } as CollectorDoEnv);
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        flowEgressBytes: number;
+        dailyStats: {
+          date: string;
+          flowEgressBytes: number;
+          heatmapCreditsUsed: number;
+          d1RowsWritten: number;
+        };
+        enterSleepMode: (nowMs: number, etDate: string) => Promise<void>;
+      };
+      internal.flowEgressBytes = 42_000;
+      internal.dailyStats.flowEgressBytes = 42_000;
+      internal.dailyStats.heatmapCreditsUsed = 27;
+      internal.dailyStats.d1RowsWritten = 1234;
+
+      const statusRes = await doInst.fetch(new Request('https://collector/internal/status'));
+      const status = (await statusRes.json()) as CollectorStatusResponse;
+      assert.equal(status.dailyStats.flowEgressBytes, 42_000);
+      assert.equal(status.dailyStats.heatmapCreditsUsed, 27);
+
+      const sleepAtMs = Date.UTC(2026, 11, 7, 22, 0, 0);
+      await internal.enterSleepMode(sleepAtMs, internal.dailyStats.date);
+
+      const row = await d1
+        .prepare('SELECT value FROM kv_store WHERE key = ? LIMIT 1')
+        .bind(COLLECTOR_DAILY_STATS_HISTORY_KV_KEY)
+        .first<{ value: string }>();
+      assert.ok(row?.value);
+      const parsed = JSON.parse(row.value) as Record<
+        string,
+        { heatmapCreditsUsed: number; flowEgressBytes: number; d1RowsWritten: number }
+      >;
+      assert.equal(parsed[internal.dailyStats.date]?.heatmapCreditsUsed, 27);
+      assert.equal(parsed[internal.dailyStats.date]?.flowEgressBytes, 42_000);
+      assert.equal(parsed[internal.dailyStats.date]?.d1RowsWritten, 1234);
+    } finally {
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -35,6 +35,7 @@ export default defineConfig({
         main: resolve(rootDir, 'index.html'),
         visits: resolve(rootDir, 'visits.html'),
         skewbot: resolve(rootDir, 'skewbot.html'),
+        health: resolve(rootDir, 'health.html'),
       },
     },
   },

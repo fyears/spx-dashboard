@@ -32,11 +32,11 @@
 | **HTTPS 强制** | 非本地 Host 强制 HTTPS（`GET/HEAD` 返回 `301` 跳转，其余返回 `426`），响应注入 `Strict-Transport-Security: max-age=31536000` | 依赖反向代理/本机网络 |
 | **登录模式** | 仅支持 `accounts` 表用户名 + PBKDF2 密码（`allowLegacySinglePassword` 未启用） | 若设 `AUTH_BOOTSTRAP_USER` + `AUTH_BOOTSTRAP_PASSWORD` 启动时自动幂等建号；仅当设 `SITE_PASSWORD` 且未设 `AUTH_BOOTSTRAP_USER` 时允许 Legacy 单密码登录 |
 | **未登录响应** | HTML 导航返回 `401` 内联暗色登录页；`/api/*` 返回 `401` JSON 并带 `X-Site-Auth-Required: 1`（前端拦截器触发重载） | 同左（若开启鉴权） |
-| **`/visits` 权限** | 强制要求已登录有效 `authUsername`，且 `VISITS_DB` 隔离读写、永不暴露原始 IP | 同左（若开启鉴权，未登录返回 `401`） |
+| **`/visits` & `/health` 权限** | `/visits`、`/health` 与 `/api/visits/stats`、`/api/health/overview` 均强制要求已登录有效 `authUsername`（未登录返回 `401`）；`VISITS_DB` 隔离读写、`includeQuota=1` 仅在服务端解密 Key 查余额后丢弃 | 同左（若开启鉴权，未登录返回 `401`） |
 
 ### 1.3 账号行为审计归因
-所有关键动作通过 [`server/visitsApi.ts`](../server/visitsApi.ts) 非阻塞记录到 `VISITS_DB.visit_hourly`（带 `username` 字段），共 16 类 `VisitAction`（[`shared/types.ts`](../shared/types.ts)）：
-- 访问：`visit_site`, `visit_visits`, `visit_skewbot`
+所有关键动作通过 [`server/visitsApi.ts`](../server/visitsApi.ts) 非阻塞记录到 `VISITS_DB.visit_hourly`（带 `username` 字段），共 17 类 `VisitAction`（[`shared/types.ts`](../shared/types.ts)）：
+- 访问：`visit_site`, `visit_visits`, `visit_skewbot`, `visit_health`
 - 认证：`auth_password_attempt`, `auth_password_success`, `auth_password_fail`, `auth_logout`, `account_password_change`
 - 凭证与控制：`collector_control`, `futu_auth_start`, `futu_auth_success`, `yehangshe_market_key_save`, `yehangshe_heatmap_key_save`
 - 操作：`refresh_ticker`（仅手动触发，排除 `auto=1`）, `update_levels`, `manual_backfill_db`

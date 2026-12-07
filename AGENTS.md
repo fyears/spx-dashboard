@@ -3,7 +3,7 @@
 本文件是所有进入 `spx-dashboard` 仓库开展研发、排障、重构或数据分析任务的 AI Agent 与工程师的**统一入口契约（Source of Truth）**。
 
 > [!IMPORTANT]
-> **权威文档层级声明**：根目录 [README.md](./README.md) 提供同步后的产品概览、三入口介绍与快速部署指引；**本 `AGENTS.md` 与 [docs/](./docs/README.md) 共同作为系统的唯一权威深度技术规范与 Agent 行为契约**。修改任何代码前，请先阅读对应主题文档并遵守第 3 节不变量与第 4 节同步回填要求。
+> **权威文档层级声明**：根目录 [README.md](./README.md) 提供同步后的产品概览、四入口介绍与快速部署指引；**本 `AGENTS.md` 与 [docs/](./docs/README.md) 共同作为系统的唯一权威深度技术规范与 Agent 行为契约**。修改任何代码前，请先阅读对应主题文档并遵守第 3 节不变量与第 4 节同步回填要求。
 
 ---
 
@@ -14,7 +14,7 @@
 | 文档章节 | 适用场景 / 修改前必读范围 | 链接 |
 | :--- | :--- | :--- |
 | **文档总览目录** | 快速定位章节与核心表名/接口 | [docs/README.md](./docs/README.md) |
-| **01. 系统现状与架构总览** | 全局拓扑（CF Worker vs Node VPS）、前端三入口、完整 API 清单、架构师审计已知问题 | [docs/01-architecture-overview.md](./docs/01-architecture-overview.md) |
+| **01. 系统现状与架构总览** | 全局拓扑（CF Worker vs Node VPS）、前端四入口（`/`、`/skewbot`、`/visits`、`/health`）、完整 API 清单、架构师审计已知问题 | [docs/01-architecture-overview.md](./docs/01-architecture-overview.md) |
 | **02. 账号、密码与私钥安全** | `accounts` 登录鉴权、PBKDF2/HMAC 会话 Cookie、限流熔断、AES-256-GCM 私钥加密、Futu PKCE & DO 单例 Token 刷新、Yehangshe 防伪造 | [docs/02-auth-crypto-secrets.md](./docs/02-auth-crypto-secrets.md) |
 | **03. 数据采集、数仓与成本** | **（核心数仓 · 含开篇 TL;DR 速查表）** Ground Truth 事后路径 vs 运行时路径粒度/频率总表、Futu vs YHS 11 条链路、REST/WS 触发时刻表、DO 长期流式 vs CronJob、3 套 D1 12 表 & R2 v2 流（`5 raw` + `3 curated` + `9 D1`）、成本额度模型、**历史回测可用性矩阵与 NBBO/Flow 注意事项（第 5.3 节）** | [docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) |
 | **04. Skewbot 模块** | DO vs Futu 双路数据源、Put-Call Parity Black-76、FDV / `0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX`、严格因果峰值与 **`30m +2σ` 摸顶做空提示**、回放重建 | [docs/04-skewbot-module.md](./docs/04-skewbot-module.md) |
@@ -34,7 +34,7 @@
 | **启动前端 Vite** | `npm run dev:web` | 启动 Vite 开发服务（自动将 `/api` 转发至 `127.0.0.1:3001`，含 WS） |
 | **全量 TypeScript 检查** | `npx tsc --noEmit` | 校验前后端及 `shared/` 全部类型定义 |
 | **运行自动化测试集** | `node --test tests/*.test.ts` | 执行单元、鉴权、合成、Skewbot、Flow Pulse 等测试套件 |
-| **前端生产构建** | `npm run build` | 构建 `index.html`、`visits.html`、`skewbot.html` 并复制 `reports/` 到 `dist/` |
+| **前端生产构建** | `npm run build` | 构建 `index.html`、`visits.html`、`skewbot.html`、`health.html` 并复制 `reports/` 到 `dist/` |
 | **Node 生产启动** | `npm start` | 以 Node VPS 模式运行服务 |
 | **部署配置参考模板** | 查看 [wrangler.example.toml](./wrangler.example.toml) | 真实部署使用被 gitignore 忽略的本地 `wrangler.toml`，**禁止将真实 ID 写入仓库** |
 
@@ -80,7 +80,7 @@
 | 改动命中的源码目录 / 文件 | 必须检查并同步回填的文档 | 必须核对并更新的关键内容 |
 | :--- | :--- | :--- |
 | [wrangler.example.toml](./wrangler.example.toml)、[vite.config.ts](./vite.config.ts)、[package.json](./package.json) | `docs/01` + `AGENTS.md` + [README.md](./README.md) | 运行时 Binding 变化、多页面入口增加、Node 版本、构建/测试命令或目录结构变化 |
-| [server/worker.ts](./server/worker.ts)、[server/index.ts](./server/index.ts)、[server/apiCore.ts](./server/apiCore.ts) | `docs/01` + 对应业务文档 | 新增/删除/改名 HTTP 路由或 WS/SSE 端点、修改 DO Stub 分发或扩展加载机制 |
+| [server/worker.ts](./server/worker.ts)、[server/index.ts](./server/index.ts)、[server/apiCore.ts](./server/apiCore.ts)、[server/healthApi.ts](./server/healthApi.ts) | `docs/01` + 对应业务文档 | 新增/删除/改名 HTTP 路由或 WS/SSE 端点（含 `/health` 与 `/api/health/overview`）、修改 DO Stub 分发或扩展加载机制 |
 | [server/siteAuth.ts](./server/siteAuth.ts)、[server/accountCrypto.ts](./server/accountCrypto.ts)、[server/oauth.ts](./server/oauth.ts)、[src/apiAuth.ts](./src/apiAuth.ts) | `docs/02` + `AGENTS.md`（若改不变量） | 登录策略、密码强度、PBKDF2 轮次、Cookie/Session 字段、限流参数、AES 加密上下文、Futu OAuth PKCE 流程 |
 | [server/collectorDo.ts](./server/collectorDo.ts)、[server/marketSchedule.ts](./server/marketSchedule.ts)、[server/futuCollectorSync.ts](./server/futuCollectorSync.ts)、[server/yehangsheRest.ts](./server/yehangsheRest.ts)、[server/futuRest.ts](./server/futuRest.ts)、[server/futuWs.ts](./server/futuWs.ts) | `docs/03` +（若改流向则同步 `docs/04`/`05`/`06`） | 新增/停用采集流、REST 轮询频率或 Cron 表达式变化、**第三方 API 积分单价或每日 Quota 估算变化**、DO 定时/Alarm 逻辑调整 |
 | [server/store/](./server/store/)、[server/r2Archive.ts](./server/r2Archive.ts)、[server/d1ArchiveExporter.ts](./server/d1ArchiveExporter.ts)、[server/r2Compactor.ts](./server/r2Compactor.ts)、[server/r2Rehydrator.ts](./server/r2Rehydrator.ts)、[server/r2S3Client.ts](./server/r2S3Client.ts)、[server/archiveApi.ts](./server/archiveApi.ts)、[scripts/r2-ground-truth.ts](./scripts/r2-ground-truth.ts) | `docs/03` + `docs/01` + [README.md](./README.md) | D1 表/索引增删、R2 v2 `sha256`/`finalized`/确定性键与 `curated/` 融合规则、`kv_store` 状态键（`r2_d1_archive_state_v1`, `r2_raw_compaction_state_v1`, `r2_ground_truth_reconcile_v1`）、R2→D1 重建对账或 Node S3 兼容变更 |

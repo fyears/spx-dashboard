@@ -3,6 +3,7 @@ import {
   DEFAULT_HEATMAP_WATCHLIST,
   DEFAULT_SPOT_WATCHLIST,
   isStockSymbol,
+  type CollectorStatusResponse,
 } from '../shared/types.ts';
 import { decryptSecret, encryptSecret } from './accountCrypto.ts';
 import { MarketCollectorDO } from './collectorDo.ts';
@@ -11,6 +12,7 @@ import { FutuCloudRestClient } from './futuRest.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { FutuOAuthRefreshBrokerResult, OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
 import { handleArchiveApiRequest, runGroundTruthCronCycle } from './archiveApi.ts';
+import { handleHealthOverviewRequest } from './healthApi.ts';
 import { type R2BucketLike } from './r2Archive.ts';
 import { createD1BindingStore } from './store/d1Store.ts';
 import type { D1DatabaseLike } from './store/d1Store.ts';
@@ -465,6 +467,81 @@ async function handleWorkerRequest(
     return res;
   }
 
+  if (request.method === 'GET' && url.pathname === '/api/health/overview') {
+    if (!authUsername) {
+      return new Response(
+        JSON.stringify({ ok: false, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' }),
+        {
+          status: 401,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Site-Auth-Required': '1',
+            'X-Dashboard-Runtime': 'worker',
+          },
+        },
+      );
+    }
+    const includeQuota = url.searchParams.get('includeQuota') === '1';
+    const stub = getCollectorStub(env);
+    const [collectorStatus, accRec] = await Promise.all([
+      stub
+        ? stub
+            .fetch('https://collector/internal/status')
+            .then((r) => (r.ok ? (r.json() as Promise<CollectorStatusResponse>) : null))
+            .catch(() => null)
+        : Promise.resolve(null),
+      authStore.getAccount(authUsername).catch(() => null),
+    ]);
+    let yehangsheMarketKey: string | null = null;
+    let yehangsheHeatmapKey: string | null = null;
+    if (includeQuota && masterSecret && accRec) {
+      const [k1, k2] = await Promise.all([
+        decryptSecret(accRec.yehangsheKeyEnc, masterSecret),
+        decryptSecret(accRec.yehangsheHeatmapKeyEnc, masterSecret),
+      ]);
+      yehangsheMarketKey = k1?.trim() || null;
+      yehangsheHeatmapKey = k2?.trim() || null;
+    }
+    let settings = {
+      spotWatchlist: [...DEFAULT_SPOT_WATCHLIST],
+      heatmapWatchlist: [...DEFAULT_HEATMAP_WATCHLIST],
+    };
+    if (accRec?.settingsJson) {
+      try {
+        const parsed = JSON.parse(accRec.settingsJson) as {
+          spotWatchlist?: unknown;
+          heatmapWatchlist?: unknown;
+        };
+        settings = {
+          spotWatchlist: normalizeWatchlist(parsed.spotWatchlist, DEFAULT_SPOT_WATCHLIST),
+          heatmapWatchlist: normalizeWatchlist(parsed.heatmapWatchlist, DEFAULT_HEATMAP_WATCHLIST),
+        };
+      } catch {
+        // keep defaults
+      }
+    }
+    return handleHealthOverviewRequest(url, {
+      db: env.DB,
+      heatmapDb: env.HEATMAP_DB,
+      visitsDb: env.VISITS_DB,
+      bucket: env.ARCHIVE_R2 ?? null,
+      collectorStatus,
+      accountSummary: {
+        username: accRec?.username ?? authUsername,
+        hasYehangsheKey: Boolean(accRec?.yehangsheKeyEnc),
+        hasYehangsheHeatmapKey: Boolean(accRec?.yehangsheHeatmapKeyEnc),
+        hasFutuOAuth: Boolean(accRec?.futuOAuthEnc),
+        spotWatchlist: settings.spotWatchlist,
+        heatmapWatchlist: settings.heatmapWatchlist,
+      },
+      runtimeLabel: 'worker',
+      viewerUsername: authUsername,
+      yehangsheMarketKey,
+      yehangsheHeatmapKey,
+    });
+  }
+
   // Serve /visits subpage (login-only; clean `/visits` asset lookup avoids `.html` -> `/visits` redirect loop)
   if (
     request.method === 'GET' &&
@@ -475,6 +552,18 @@ async function handleWorkerRequest(
     }
     recordVisitNonBlocking(visitStore, request, 'visit_visits', waitUntil, undefined, authUsername);
     return fetchPrivateHtmlAsset(env.ASSETS, new URL('/visits', url.origin), 'Visits page assets unavailable.');
+  }
+
+  // Serve /health subpage (login-only; clean `/health` asset lookup avoids `.html` -> `/health` redirect loop)
+  if (
+    request.method === 'GET' &&
+    (url.pathname === '/health' || url.pathname === '/health/' || url.pathname === '/health.html')
+  ) {
+    if (!authUsername) {
+      return new Response('Unauthorized', { status: 401, headers: { 'Cache-Control': 'no-store' } });
+    }
+    recordVisitNonBlocking(visitStore, request, 'visit_health', waitUntil, undefined, authUsername);
+    return fetchPrivateHtmlAsset(env.ASSETS, new URL('/health', url.origin), 'Health page assets unavailable.');
   }
 
   if (
