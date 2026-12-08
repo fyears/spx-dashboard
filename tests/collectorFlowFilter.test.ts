@@ -905,8 +905,8 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       await envA.waitBoot();
 
       const statusA = (await (await doA.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
-      assert.equal(statusA.dailyStats.capTrippedReason, null, 'stale 15 GiB local cap must auto-clear under 100 GiB limit');
-      assert.equal(statusA.dailyStats.estEgressLimitBytes, 100 * 1024 * 1024 * 1024);
+      assert.equal(statusA.dailyStats.capTrippedReason, null, 'stale 15 GiB local cap must auto-clear when local egress limit is disabled');
+      assert.equal(statusA.dailyStats.estEgressLimitBytes, 0);
       assert.equal(statusA.dailyStats.d1RowsLimit, 300_000);
       assert.equal(statusA.dailyStats.r2PutsLimit, 40_000);
       assert.equal(statusA.dailyStats.activeSecLimit, 90_000);
@@ -1055,23 +1055,58 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       assert.equal(streamConnectCount, 1, '/v1/stream must stay paused for rest of ET date');
       assert.equal(heatmapPolls, 1, 'Heatmap polling must continue when only /v1/stream is capped');
 
-      // Test D: Local estEgressBytes >= 100 GiB cap also isolates cleanly to /v1/stream without sleeping DO
-      fakeNowMs = Date.UTC(2026, 11, 8, 15, 36, 0); // Next ET trading day 2026-12-08
-      await internalC.ensureScheduleState(true);
+      // Test D: Local estEgressBytes is observational only (even 200 GiB does NOT trip cap); switching API key clears 4009 cap immediately
+      internalC.dailyStats.estEgressBytes = 200 * 1024 * 1024 * 1024;
+      await internalC.onFast5sTick();
+      const statusStillPausedOnlyFrom4009 = (await (await doC.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(statusStillPausedOnlyFrom4009.streamWsState, 'paused-cap');
+
+      await marketStore.upsertAccount({
+        username: 'cap-user',
+        passwordHash: await hashPassword('pw-cap-99999', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-market-key-0002-backup', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'SPY', 'QQQ'],
+          heatmapWatchlist: ['SPX'],
+        }),
+        updatedAt: fakeNowMs + 1000,
+      });
+      await doC.fetch(
+        new Request('https://collector/internal/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'reload' }),
+        }),
+      );
       await waitFor(
         () => streamConnectCount === 2 && (listenersByKind.stream?.get('message')?.length ?? 0) > 0,
-        'next-day stream WS resume',
+        'stream resume after API key change',
       );
-      assert.equal(streamConnectCount, 2, 'stream must auto-resume on next ET trading day');
+      assert.equal(streamConnectCount, 2, 'switching Yehangshe API key must clear 4009 pause and reconnect stream');
       for (const fn of listenersByKind.stream!.get('message') ?? []) {
         fn({ data: JSON.stringify({ type: 'hello' }) });
       }
-      internalC.dailyStats.estEgressBytes = 100 * 1024 * 1024 * 1024;
+      internalC.dailyStats.estEgressBytes = 250 * 1024 * 1024 * 1024;
+      await internalC.ensureScheduleState(true);
       await internalC.onFast5sTick();
-      const statusLocalCap = (await (await doC.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
-      assert.equal(statusLocalCap.streamWsState, 'paused-cap');
-      assert.equal(statusLocalCap.mode, 'active');
-      assert.equal(statusLocalCap.flowWsState, 'connected');
+      const statusObsOnly = (await (await doC.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(statusObsOnly.streamWsState, 'connected', 'estEgressBytes alone must never pause /v1/stream without upstream 4009');
+      assert.equal(statusObsOnly.dailyStats.capTrippedReason, null);
+      assert.equal(statusObsOnly.mode, 'active');
+
+      // Test D2: Auto-resumes cleanly on next ET trading day even after 4009
+      for (const fn of listenersByKind.stream!.get('close') ?? []) {
+        fn({ code: 4009, reason: 'backup key 4009' });
+      }
+      fakeNowMs = Date.UTC(2026, 11, 8, 15, 36, 0); // Next ET trading day 2026-12-08
+      await internalC.ensureScheduleState(true);
+      await waitFor(
+        () => streamConnectCount === 3 && (listenersByKind.stream?.get('message')?.length ?? 0) > 0,
+        'next-day stream WS resume',
+      );
+      assert.equal(streamConnectCount, 3, 'stream must auto-resume on next ET trading day');
 
       // Test E: onSlow60sTick polls Heatmap/GEX when only yehangsheHeatmapKey (no yehangsheKey) is set
       const hmOnlyStore = new SqliteMarketStore(join(dir, 'market-hm-only.db'));
@@ -1095,6 +1130,323 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       heatmapPolls = 0;
       await (doE as unknown as { onSlow60sTick: () => Promise<void> }).onSlow60sTick();
       assert.equal(heatmapPolls, 1, 'Heatmap must poll when only yehangsheHeatmapKey is configured');
+    } finally {
+      for (const inst of doInstances) {
+        inst.stopInMemoryIntervals();
+      }
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('computes SPX flow-NBBO fallback and on-the-fly multi-ticker ATM straddles with async/multileg guardrails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-do-flow-straddle-'));
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    let fakeNowMs = Date.UTC(2026, 11, 7, 16, 15, 30); // 2026-12-07 11:15:30 EST
+    Date.now = () => fakeNowMs;
+
+    const doInstances: Array<{ stopInMemoryIntervals: () => void }> = [];
+
+    try {
+      const masterSecret = 'flow-straddle-secret-1234';
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      await marketStore.init();
+      await marketStore.upsertAccount({
+        username: 'straddle-user',
+        passwordHash: await hashPassword('pw-strad-999', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-strad-key-0001', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'SPY', 'SNDK', 'GOOGL'],
+          heatmapWatchlist: ['SPX'],
+        }),
+        updatedAt: fakeNowMs,
+      });
+
+      const d1 = marketStore.getD1Adapter();
+      const storageMap = new Map<string, unknown>();
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-flow-straddle-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets() {
+          return [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+
+      const flowListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockFlowWs = {
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = flowListeners.get(type) ?? [];
+          arr.push(fn);
+          flowListeners.set(type, arr);
+        },
+      };
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://stream.yehangshe.com/v1/flow/stream') {
+          return { status: 101, webSocket: mockFlowWs, text: async () => '' } as unknown as Response;
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const doInst = new MarketCollectorDO(ctx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doInst as unknown as { stopInMemoryIntervals: () => void });
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        connectYehangsheFlow: (etDate: string) => Promise<void>;
+        recordAtmStraddleMinute: (nowMs: number, etDate: string) => Promise<void>;
+        nbboBook: Map<string, { occNoPrefix: string; expiry: string; right: 'CALL' | 'PUT'; strike: number; bid: number; ask: number; mid: number; bidSize: number; askSize: number; eventTsMs: number; recvTsMs: number }>;
+        latestSpot: number | null;
+      };
+
+      await internal.connectYehangsheFlow('2026-12-07');
+      const flowMsgs = flowListeners.get('message') ?? [];
+      const pushFlow = (rows: Array<Record<string, unknown>>) => {
+        const raw = JSON.stringify({ type: 'flow', channel: 'flow', rows });
+        for (const fn of flowMsgs) fn({ data: raw });
+      };
+      for (const fn of flowMsgs) fn({ data: JSON.stringify({ type: 'hello' }) });
+
+      const tsIso = (offsetSec: number) => new Date(fakeNowMs + offsetSec * 1000).toISOString();
+
+      // 1. Feed SPX (null underlying_price_usd), SPY (0DTE), SNDK (Friday 2026-12-11 front expiry), GOOGL (0DTE drifted + invalid), and package row
+      pushFlow([
+        // SPX SPXW 0DTE single-leg quotes (null underlying -> Put-Call Parity infers spot ~7224.2)
+        {
+          aggregate_id: 'spx-c',
+          ticker: 'SPX',
+          contract_symbol: 'O:SPXW261207C07225000',
+          expiration: '2026-12-07',
+          right: 'C',
+          side: 'at_ask',
+          kind: 'order',
+          contracts: 2,
+          premium_usd: 2240,
+          min_strike_usd: 7225,
+          max_strike_usd: 7225,
+          nbbo_bid_usd: 11.1,
+          nbbo_ask_usd: 11.3,
+          underlying_price_usd: null,
+          occurred_at: tsIso(-8),
+        },
+        {
+          aggregate_id: 'spx-p',
+          ticker: 'SPX',
+          contract_symbol: 'O:SPXW261207P07225000',
+          expiration: '2026-12-07',
+          right: 'P',
+          side: 'at_bid',
+          kind: 'order',
+          contracts: 2,
+          premium_usd: 2400,
+          min_strike_usd: 7225,
+          max_strike_usd: 7225,
+          nbbo_bid_usd: 11.9,
+          nbbo_ask_usd: 12.1,
+          underlying_price_usd: null,
+          occurred_at: tsIso(-5),
+        },
+        // Multi-leg SPX package at wild strike/price must NOT contaminate flowNbboBook
+        {
+          aggregate_id: 'spx-pkg-bad',
+          ticker: 'SPX',
+          contract_symbol: 'O:SPXW261207C07225000',
+          expiration: '2026-12-07',
+          right: 'C',
+          kind: 'package',
+          strategy: 'vertical_spread',
+          leg_count: 2,
+          premium_usd: 5000,
+          min_strike_usd: 7225,
+          max_strike_usd: 7225,
+          nbbo_bid_usd: 99.0,
+          nbbo_ask_usd: 100.0,
+          occurred_at: tsIso(-1),
+        },
+        // SPY 0DTE
+        {
+          aggregate_id: 'spy-c',
+          ticker: 'SPY',
+          contract_symbol: 'O:SPY261207C00720000',
+          expiration: '2026-12-07',
+          right: 'C',
+          kind: 'order',
+          premium_usd: 450,
+          min_strike_usd: 720,
+          max_strike_usd: 720,
+          nbbo_bid_usd: 1.15,
+          nbbo_ask_usd: 1.17,
+          underlying_price_usd: 720.2,
+          occurred_at: tsIso(-6),
+        },
+        {
+          aggregate_id: 'spy-p',
+          ticker: 'SPY',
+          contract_symbol: 'O:SPY261207P00720000',
+          expiration: '2026-12-07',
+          right: 'P',
+          kind: 'order',
+          premium_usd: 400,
+          min_strike_usd: 720,
+          max_strike_usd: 720,
+          nbbo_bid_usd: 0.94,
+          nbbo_ask_usd: 0.96,
+          underlying_price_usd: 720.25,
+          occurred_at: tsIso(-3),
+        },
+        // SNDK nearest Friday expiry (2026-12-11)
+        {
+          aggregate_id: 'sndk-c',
+          ticker: 'SNDK',
+          contract_symbol: 'O:SNDK261211C00045000',
+          expiration: '2026-12-11',
+          right: 'C',
+          kind: 'order',
+          premium_usd: 1200,
+          min_strike_usd: 45,
+          max_strike_usd: 45,
+          nbbo_bid_usd: 2.1,
+          nbbo_ask_usd: 2.3,
+          underlying_price_usd: 45.1,
+          occurred_at: tsIso(-10),
+        },
+        {
+          aggregate_id: 'sndk-p',
+          ticker: 'SNDK',
+          contract_symbol: 'O:SNDK261211P00045000',
+          expiration: '2026-12-11',
+          right: 'P',
+          kind: 'order',
+          premium_usd: 1100,
+          min_strike_usd: 45,
+          max_strike_usd: 45,
+          nbbo_bid_usd: 1.9,
+          nbbo_ask_usd: 2.1,
+          underlying_price_usd: 45.12,
+          occurred_at: tsIso(-4),
+        },
+        // GOOGL async spot-drifted legs (288 vs 292 -> 1.38% > 0.35% guardrail) must be rejected
+        {
+          aggregate_id: 'googl-c',
+          ticker: 'GOOGL',
+          contract_symbol: 'O:GOOGL261207C00290000',
+          expiration: '2026-12-07',
+          right: 'C',
+          kind: 'order',
+          premium_usd: 200,
+          min_strike_usd: 290,
+          max_strike_usd: 290,
+          nbbo_bid_usd: 1.5,
+          nbbo_ask_usd: 1.7,
+          underlying_price_usd: 288.0,
+          occurred_at: tsIso(-40),
+        },
+        {
+          aggregate_id: 'googl-p',
+          ticker: 'GOOGL',
+          contract_symbol: 'O:GOOGL261207P00290000',
+          expiration: '2026-12-07',
+          right: 'P',
+          kind: 'order',
+          premium_usd: 200,
+          min_strike_usd: 290,
+          max_strike_usd: 290,
+          nbbo_bid_usd: 1.1,
+          nbbo_ask_usd: 1.3,
+          underlying_price_usd: 292.0,
+          occurred_at: tsIso(-2),
+        },
+      ]);
+
+      const min1Sec = Math.floor(fakeNowMs / 60_000) * 60;
+      await internal.recordAtmStraddleMinute(fakeNowMs, '2026-12-07');
+
+      const [spx1, spy1, sndk1, googl1] = await Promise.all([
+        marketStore.getStraddleRange('SPX', min1Sec, min1Sec),
+        marketStore.getStraddleRange('SPY', min1Sec, min1Sec),
+        marketStore.getStraddleRange('SNDK', min1Sec, min1Sec),
+        marketStore.getStraddleRange('GOOGL', min1Sec, min1Sec),
+      ]);
+
+      assert.equal(spx1.length, 1, 'SPX must fallback to flowNbboBook when /v1/stream nbboBook is empty');
+      assert.equal(spx1[0]!.source, 'do-flow-nbbo');
+      assert.equal(spx1[0]!.strike, 7225);
+      assert.equal(spx1[0]!.straddle, 23.2);
+      assert.ok(spx1[0]!.spot > 7223 && spx1[0]!.spot < 7225, 'Put-Call Parity inferred SPX spot ~7224.2');
+      assert.ok(spx1[0]!.callIv !== null && spx1[0]!.putIv !== null);
+
+      assert.equal(spy1.length, 1);
+      assert.equal(spy1[0]!.source, 'do-flow-nbbo');
+      assert.equal(spy1[0]!.straddle, 2.11);
+
+      assert.equal(sndk1.length, 1, 'SNDK must select Friday front expiry 2026-12-11 automatically');
+      assert.equal(sndk1[0]!.source, 'do-flow-nbbo');
+      assert.equal(sndk1[0]!.straddle, 4.2);
+
+      assert.equal(googl1.length, 0, 'async spot-drifted legs (>0.35%) must be rejected');
+
+      // 2. Next minute with primary nbboBook populated: SPX must prefer primary 'do-nbbo'
+      fakeNowMs += 60_000;
+      const min2Sec = Math.floor(fakeNowMs / 60_000) * 60;
+      internal.latestSpot = 7226;
+      internal.nbboBook.set('SPXW261207C07225000', {
+        occNoPrefix: 'SPXW261207C07225000',
+        expiry: '2026-12-07',
+        right: 'CALL',
+        strike: 7225,
+        bid: 12.0,
+        ask: 12.4,
+        mid: 12.2,
+        bidSize: 5,
+        askSize: 5,
+        eventTsMs: fakeNowMs - 1000,
+        recvTsMs: fakeNowMs - 1000,
+      });
+      internal.nbboBook.set('SPXW261207P07225000', {
+        occNoPrefix: 'SPXW261207P07225000',
+        expiry: '2026-12-07',
+        right: 'PUT',
+        strike: 7225,
+        bid: 11.0,
+        ask: 11.4,
+        mid: 11.2,
+        bidSize: 5,
+        askSize: 5,
+        eventTsMs: fakeNowMs - 1000,
+        recvTsMs: fakeNowMs - 1000,
+      });
+      await internal.recordAtmStraddleMinute(fakeNowMs, '2026-12-07');
+      const spx2 = await marketStore.getStraddleRange('SPX', min2Sec, min2Sec);
+      assert.equal(spx2.length, 1);
+      assert.equal(spx2[0]!.source, 'do-nbbo', 'SPX must prefer primary /v1/stream NBBO over flow fallback');
+      assert.equal(spx2[0]!.straddle, 23.4);
     } finally {
       for (const inst of doInstances) {
         inst.stopInMemoryIntervals();

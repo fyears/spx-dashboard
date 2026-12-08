@@ -519,6 +519,119 @@ describe('StockFeed Futu session-coverage merge boundary', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('supplements Futu overnight ext=2 bars when single stock is requested in yehangshe provider mode during OVERNIGHT', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-stockfeed-overnight-'));
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    try {
+      // 2026-12-08 01:30:00 UTC = 2026-12-07 20:30:00 EST (OVERNIGHT)
+      const nowMs = Date.UTC(2026, 11, 8, 1, 30, 0);
+      Date.now = () => nowMs;
+
+      const store = new SqliteMarketStore(join(dir, 'market.db'));
+      await store.init();
+      await store.registerInstrument({
+        symbol: 'US.NVDA',
+        name: 'NVDA',
+        assetClass: 'stock',
+        underlying: null,
+        extendedTime: 1,
+        tickSize: 0.01,
+      });
+
+      // Seed >30 recent after-hours bars ending at 19:59 ET (00:59 UTC) so YHS catchup skips during OVERNIGHT
+      const seedBars: CandleBar[] = [];
+      const firstSeedSec = Date.UTC(2026, 11, 8, 0, 20, 0) / 1000;
+      for (let i = 0; i < 40; i++) {
+        seedBars.push({
+          time: firstSeedSec + i * 60,
+          open: 185,
+          high: 185.2,
+          low: 184.9,
+          close: 185.1,
+          volume: 1000,
+        });
+      }
+      await store.upsertBars('US.NVDA', 1, seedBars, 'yehangshe-1m');
+
+      const ov1Sec = Date.UTC(2026, 11, 8, 1, 10, 0) / 1000; // 20:10 EST (Blue Ocean overnight)
+      const ov2Sec = Date.UTC(2026, 11, 8, 1, 29, 0) / 1000; // 20:29 EST
+      let futuCalls = 0;
+      let yhsOhlc1mCalls = 0;
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (urlStr.includes('/api/v1.0/quote/US.NVDA/cur-kline')) {
+          futuCalls += 1;
+          const u = new URL(urlStr);
+          assert.equal(u.searchParams.get('extended_time'), '2');
+          return new Response(
+            JSON.stringify({
+              ret_code: 0,
+              data: {
+                kline_list: [
+                  // Daytime/after-hours bar in ext=2 window should be filtered out as ext=1 session
+                  { time_key: firstSeedSec + 60, open_price: 184, high_price: 184, low_price: 184, close_price: 184, volume: 10 },
+                  { time_key: ov1Sec + 60, open_price: 186.1, high_price: 186.3, low_price: 186.0, close_price: 186.2, volume: 500 },
+                  { time_key: ov2Sec + 60, open_price: 186.2, high_price: 186.5, low_price: 186.2, close_price: 186.4, volume: 700 },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (urlStr.includes('yehangshe.com')) {
+          if (
+            urlStr.includes('/ohlc') ||
+            urlStr.includes('candle_size=1m') ||
+            urlStr.includes('timeframe=1m')
+          ) {
+            yhsOhlc1mCalls += 1;
+          }
+          return Response.json({ data: [] });
+        }
+        throw new Error(`Unexpected fetch: ${urlStr}`);
+      }) as typeof fetch;
+
+      const rest = new FutuCloudRestClient(async () => 'test-access-token');
+      const transport: TransportStatus = {
+        mode: 'rest-cloud',
+        oauthAuthorized: true,
+        oauthScope: 'quote:read',
+        oauthExpiresAtMs: nowMs + 3600_000,
+        wsState: 'disconnected',
+        wsSubscribed: [],
+        wsLastPushMs: null,
+        wsError: null,
+      };
+      const polling: PollingConfig = {
+        intervalMs: 8000,
+        marketActive: true,
+        reason: 'overnight',
+      };
+      const feed = new StockFeed(rest, store, new YehangsheRestClient(), () => transport, () => polling);
+
+      const snap = await feed.getSnapshot('US.NVDA', false, {
+        provider: 'yehangshe',
+        yehangsheApiKey: 'test-yhs-key',
+        hasFutuAuth: true,
+      });
+
+      assert.equal(futuCalls, 1, 'must supplement Futu ext=2 overnight bars even in yehangshe provider mode');
+      assert.equal(yhsOhlc1mCalls, 0, 'must skip redundant YHS 1m OHLC poll during OVERNIGHT when seed bars exist');
+      assert.equal(snap.live.marketPhase, 'OVERNIGHT');
+      assert.equal(snap.live.spyPrice, 186.4);
+      assert.ok(snap.bars.some((b) => b.time === ov1Sec));
+      assert.ok(snap.bars.some((b) => b.time === ov2Sec));
+      const storedAfter = await store.getLatestBars('US.NVDA', 1, 100);
+      assert.ok(storedAfter.some((b) => b.time === ov2Sec), 'supplemented overnight bar must persist to store');
+    } finally {
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('MarketCollectorDO stock-trades condition & outlier broadcast gating', () => {

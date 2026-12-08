@@ -187,7 +187,7 @@ interface DailyCollectorStats {
 
 const DAILY_LIMITS = {
   activeSecLimit: 90_000,
-  estEgressLimitBytes: 100 * 1024 * 1024 * 1024, // 100 GiB uncompressed JSON runaway guard (upstream 4009 meters 20 GB compressed wire bytes)
+  estEgressLimitBytes: 0, // Observational telemetry only; upstream /v1/stream 20 GB/day compressed quota is enforced authoritatively via code 4009
   d1RowsLimit: 300_000,
   r2PutsLimit: 40_000,
 } as const;
@@ -401,6 +401,193 @@ function toChartSymbolFromTicker(ticker: string): ChartSymbol | null {
   return null;
 }
 
+function addCalendarDaysIso(dateStr: string, deltaDays: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return dateStr;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
+export interface FlowNbboQuote {
+  ticker: string;
+  expiry: string;
+  right: 'CALL' | 'PUT';
+  strike: number;
+  bid: number;
+  ask: number;
+  mid: number;
+  spotAtRecv: number | null;
+  ivDecimal: number | null;
+  eventTsMs: number;
+  recvTsMs: number;
+}
+
+/**
+ * Computes a causal 1-minute ATM Straddle snapshot from paired single-leg `/v1/flow/stream`
+ * NBBO quotes (`nbbo_bid_usd`/`nbbo_ask_usd`), supporting SPX fallback when `/v1/stream`
+ * is paused and on-the-fly multi-ticker straddles for SPY/QQQ/watchlist equities.
+ */
+export function computeAtmStraddleFromFlowQuotes(opts: {
+  ticker: string;
+  etDate: string;
+  nowMs: number;
+  minSec: number;
+  quotes: Iterable<FlowNbboQuote>;
+  latestSpot: number | null;
+  requireExact0dte?: boolean;
+  maxQuoteAgeMs?: number;
+  maxPairTimeGapMs?: number;
+  maxSpotDriftPct?: number;
+  maxAtmDistPct?: number;
+  maxAtmDistAbs?: number;
+}): AtmStraddlePoint | null {
+  const {
+    ticker,
+    etDate,
+    nowMs,
+    minSec,
+    quotes,
+    latestSpot,
+    requireExact0dte = false,
+    maxQuoteAgeMs = 180_000,
+    maxPairTimeGapMs = 180_000,
+    maxSpotDriftPct = 0.0035,
+    maxAtmDistPct = 0.03,
+    maxAtmDistAbs,
+  } = opts;
+
+  const byExp = new Map<string, Map<number, { call?: FlowNbboQuote; put?: FlowNbboQuote }>>();
+  for (const q of quotes) {
+    if (requireExact0dte ? q.expiry !== etDate : q.expiry < etDate) continue;
+    if (nowMs - q.recvTsMs > maxQuoteAgeMs) continue;
+    if (!(q.bid > 0 && q.ask > 0 && q.ask >= q.bid && q.mid > 0)) continue;
+    let byStrike = byExp.get(q.expiry);
+    if (!byStrike) {
+      byStrike = new Map();
+      byExp.set(q.expiry, byStrike);
+    }
+    const entry = byStrike.get(q.strike) ?? {};
+    if (q.right === 'CALL') {
+      if (!entry.call || q.eventTsMs >= entry.call.eventTsMs) entry.call = q;
+    } else {
+      if (!entry.put || q.eventTsMs >= entry.put.eventTsMs) entry.put = q;
+    }
+    byStrike.set(q.strike, entry);
+  }
+
+  const sortedExps = Array.from(byExp.keys()).sort();
+  let chosenExpiry: string | null = null;
+  let chosenPairs: Array<[number, { call: FlowNbboQuote; put: FlowNbboQuote }]> = [];
+  for (const exp of sortedExps) {
+    const pairs: Array<[number, { call: FlowNbboQuote; put: FlowNbboQuote }]> = [];
+    for (const [k, pair] of byExp.get(exp)!.entries()) {
+      if (pair.call && pair.put) {
+        pairs.push([k, { call: pair.call, put: pair.put }]);
+      }
+    }
+    if (pairs.length > 0) {
+      chosenExpiry = exp;
+      chosenPairs = pairs;
+      break;
+    }
+  }
+  if (!chosenExpiry || chosenPairs.length === 0) return null;
+
+  let spot =
+    typeof latestSpot === 'number' && Number.isFinite(latestSpot) && latestSpot > 0
+      ? latestSpot
+      : 0;
+  if (!(spot > 0)) {
+    let freshestTs = -1;
+    for (const [, pair] of chosenPairs) {
+      for (const leg of [pair.call, pair.put]) {
+        if (leg.spotAtRecv !== null && leg.spotAtRecv > 0 && leg.recvTsMs > freshestTs) {
+          freshestTs = leg.recvTsMs;
+          spot = leg.spotAtRecv;
+        }
+      }
+    }
+  }
+  if (!(spot > 0)) {
+    let bestPcpDiff = Infinity;
+    for (const [k, pair] of chosenPairs) {
+      const diff = Math.abs(pair.call.mid - pair.put.mid);
+      if (diff < bestPcpDiff) {
+        bestPcpDiff = diff;
+        const paritySpot = k + (pair.call.mid - pair.put.mid);
+        if (Number.isFinite(paritySpot) && paritySpot > 0) {
+          spot = paritySpot;
+        }
+      }
+    }
+  }
+  if (!(spot > 0)) return null;
+
+  let bestStrike = 0;
+  let bestDist = Infinity;
+  let bestPair: { call: FlowNbboQuote; put: FlowNbboQuote } | null = null;
+  for (const [k, pair] of chosenPairs) {
+    const dist = Math.abs(k - spot);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestStrike = k;
+      bestPair = pair;
+    }
+  }
+  if (!bestPair) return null;
+
+  if (Math.abs(bestPair.call.eventTsMs - bestPair.put.eventTsMs) > maxPairTimeGapMs) {
+    return null;
+  }
+  if (maxAtmDistAbs !== undefined) {
+    if (bestDist > maxAtmDistAbs) return null;
+  } else if (bestDist / spot > maxAtmDistPct) {
+    return null;
+  }
+  if (
+    bestPair.call.spotAtRecv !== null &&
+    bestPair.call.spotAtRecv > 0 &&
+    bestPair.put.spotAtRecv !== null &&
+    bestPair.put.spotAtRecv > 0 &&
+    Math.abs(bestPair.call.spotAtRecv - bestPair.put.spotAtRecv) / spot > maxSpotDriftPct
+  ) {
+    return null;
+  }
+
+  const effectiveSpot =
+    bestPair.call.spotAtRecv !== null &&
+    bestPair.call.spotAtRecv > 0 &&
+    bestPair.put.spotAtRecv !== null &&
+    bestPair.put.spotAtRecv > 0
+      ? (bestPair.call.spotAtRecv + bestPair.put.spotAtRecv) / 2
+      : spot;
+
+  const tYears = expiryToYears(chosenExpiry, nowMs, 0);
+  const callIv =
+    solveImpliedVol(bestPair.call.mid, effectiveSpot, bestStrike, tYears, 'CALL') ??
+    bestPair.call.ivDecimal;
+  const putIv =
+    solveImpliedVol(bestPair.put.mid, effectiveSpot, bestStrike, tYears, 'PUT') ??
+    bestPair.put.ivDecimal;
+
+  return {
+    ticker,
+    timeSec: minSec,
+    sessionDate: etDate,
+    strike: bestStrike,
+    spot: +effectiveSpot.toFixed(4),
+    callPrice: +bestPair.call.mid.toFixed(4),
+    putPrice: +bestPair.put.mid.toFixed(4),
+    straddle: +(bestPair.call.mid + bestPair.put.mid).toFixed(4),
+    callIv: callIv !== null && Number.isFinite(callIv) ? +callIv.toFixed(6) : null,
+    putIv: putIv !== null && Number.isFinite(putIv) ? +putIv.toFixed(6) : null,
+    eventTsMs: Math.max(bestPair.call.eventTsMs, bestPair.put.eventTsMs),
+    recvTsMs: nowMs,
+    source: 'do-flow-nbbo',
+  };
+}
+
 function normalizeWsEventTimeMs(raw: unknown, fallbackMs: number): number {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return raw < 10_000_000_000 ? raw * 1000 : raw;
@@ -578,6 +765,9 @@ export class MarketCollectorDO {
 
   // 1m Straddle & Heatmap & GEX state
   private lastStraddleMinuteSec = 0;
+  private readonly flowNbboBook = new Map<string, Map<string, FlowNbboQuote>>();
+  private readonly lastSpotByTicker = new Map<string, { price: number; tsMs: number }>();
+  private readonly lastStraddleMinuteByTicker = new Map<string, number>();
   private lastHeatmapBucketPolledSec = 0;
   private lastHeatmapAtMs: number | null = null;
   private readonly heatmapEtags = new Map<string, string>();
@@ -675,13 +865,7 @@ export class MarketCollectorDO {
           this.streamWsState = 'paused-cap';
           this.streamWsDetail = `Daily /v1/stream cap reached: ${savedStats.capTrippedReason}`.slice(0, 140);
         } else {
-          const activeCap = this.checkDoWideSafetyCaps() ?? this.checkStreamEgressCap();
-          this.dailyStats.capTrippedReason = activeCap;
-          if (activeCap && activeCap.startsWith('estEgressBytes')) {
-            this.streamCapTrippedReason = activeCap;
-            this.streamWsState = 'paused-cap';
-            this.streamWsDetail = `Daily /v1/stream cap reached: ${activeCap}`.slice(0, 140);
-          }
+          this.dailyStats.capTrippedReason = this.checkDoWideSafetyCaps();
         }
       } else {
         this.dailyStats = emptyDailyStats(todayEt);
@@ -757,6 +941,9 @@ export class MarketCollectorDO {
     this.streamEgressBytes = 0;
     this.nbboBook.clear();
     this.nbboLastArchived.clear();
+    this.flowNbboBook.clear();
+    this.lastSpotByTicker.clear();
+    this.lastStraddleMinuteByTicker.clear();
     this.subscribedContracts = [];
     this.subscribedCenterStrike = null;
     this.recentFlowEvents = [];
@@ -828,6 +1015,7 @@ export class MarketCollectorDO {
       this.refreshFlowSubscriptionSets();
       return;
     }
+    const prevYhsKey = this.yehangsheApiKey;
     const secret = this.getMasterSecret();
     const [yhsKey, hmKey] = await Promise.all([
       decryptSecret(acc.yehangsheKeyEnc, secret),
@@ -836,6 +1024,18 @@ export class MarketCollectorDO {
 
     this.yehangsheApiKey = yhsKey?.trim() || null;
     this.yehangsheHeatmapKey = hmKey?.trim() || null;
+
+    if (this.yehangsheApiKey && prevYhsKey && this.yehangsheApiKey !== prevYhsKey) {
+      this.streamCapTrippedReason = null;
+      if (MarketCollectorDO.isUpstreamStream4009Reason(this.dailyStats.capTrippedReason)) {
+        this.dailyStats.capTrippedReason = this.checkDoWideSafetyCaps();
+      }
+      if (this.streamWsState === 'paused-cap') {
+        this.streamWsState = 'sleeping';
+        this.streamWsDetail = 'API key updated';
+      }
+      this.streamRetryAfterMs = 0;
+    }
 
     const prevUpdatedAt = this.futuOAuth.getStoredData()?.updatedAtMs ?? 0;
     await this.futuOAuth.reload();
@@ -933,11 +1133,7 @@ export class MarketCollectorDO {
   }
 
   private checkStreamEgressCap(): string | null {
-    if (this.streamCapTrippedReason) return this.streamCapTrippedReason;
-    if (this.dailyStats.estEgressBytes >= DAILY_LIMITS.estEgressLimitBytes) {
-      return `estEgressBytes >= ${DAILY_LIMITS.estEgressLimitBytes}`;
-    }
-    return null;
+    return this.streamCapTrippedReason;
   }
 
   private checkDoWideSafetyCaps(): string | null {
@@ -1698,6 +1894,11 @@ export class MarketCollectorDO {
 
     if (!accepted) return;
 
+    const cleanTicker = ticker.trim().toUpperCase();
+    if (cleanTicker && price > 0) {
+      this.lastSpotByTicker.set(cleanTicker, { price, tsMs: recvTsMs });
+    }
+
     const lastSent = this.lastTickBroadcastAt.get(symbol) ?? 0;
     if (recvTsMs - lastSent >= 250) {
       this.lastTickBroadcastAt.set(symbol, recvTsMs);
@@ -1868,6 +2069,99 @@ export class MarketCollectorDO {
         eventTsMs,
         recvTsMs,
       );
+
+      // Collect single-leg NBBO quotes across watched equity/ETF/SPXW tickers for live ATM Straddle fallback & multi-ticker straddles
+      const flowTicker = classified.archiveTicker;
+      const rightRawFlow = String(row.right ?? '').toUpperCase();
+      const kindLowerFlow = String(row.kind ?? '').trim().toLowerCase();
+      const stratLowerFlow = String(row.strategy ?? '').trim().toLowerCase();
+      const isSingleLegFlow =
+        kindLowerFlow !== 'package' &&
+        !(Number(row.leg_count ?? 0) > 1) &&
+        (stratLowerFlow === '' || stratLowerFlow === 'single') &&
+        !row.contains_stock_leg;
+      const isEligibleStraddleTicker =
+        flowTicker !== '' &&
+        flowTicker !== 'ALL' &&
+        flowTicker !== 'VIX' &&
+        flowTicker !== 'SPXO' &&
+        (flowTicker !== 'SPX' ||
+          (classified.occParsed
+            ? classified.occParsed.root === 'SPXW'
+            : String(row.ticker ?? '').trim().toUpperCase() === 'SPXW'));
+
+      if (isSingleLegFlow && isEligibleStraddleTicker && (rightRawFlow === 'C' || rightRawFlow === 'P')) {
+        const expStr = String(row.expiration ?? classified.occParsed?.expiry ?? '').trim();
+        const maxFrontExp = addCalendarDaysIso(activeDate, 7);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(expStr) && expStr >= activeDate && expStr <= maxFrontExp) {
+          let flowStrike = Number(row.max_strike_usd ?? row.min_strike_usd ?? 0);
+          if (!(flowStrike > 0) && classified.occParsed) {
+            flowStrike = classified.occParsed.strike;
+          }
+          const nbboBid = Number(row.nbbo_bid_usd ?? 0);
+          const nbboAsk = Number(row.nbbo_ask_usd ?? 0);
+          const underlying = Number(row.underlying_price_usd ?? 0);
+          if (Number.isFinite(underlying) && underlying > 0) {
+            this.lastSpotByTicker.set(flowTicker, { price: underlying, tsMs: recvTsMs });
+          }
+          const cachedSpotEntry = this.lastSpotByTicker.get(flowTicker);
+          const freshCachedSpot =
+            cachedSpotEntry && cachedSpotEntry.price > 0 && recvTsMs - cachedSpotEntry.tsMs <= 300_000
+              ? cachedSpotEntry.price
+              : null;
+          const knownSpot =
+            Number.isFinite(underlying) && underlying > 0
+              ? underlying
+              : flowTicker === 'SPX'
+                ? freshCachedSpot
+                : freshCachedSpot;
+
+          if (
+            Number.isFinite(flowStrike) &&
+            flowStrike > 0 &&
+            Number.isFinite(nbboBid) &&
+            Number.isFinite(nbboAsk) &&
+            nbboBid > 0 &&
+            nbboAsk >= nbboBid &&
+            (knownSpot === null ||
+              !(knownSpot > 0) ||
+              Math.abs(flowStrike - knownSpot) / knownSpot <= 0.05)
+          ) {
+            const minIvFlow = Number(row.min_iv_pct);
+            const maxIvFlow = Number(row.max_iv_pct);
+            const ivSamplesFlow = [minIvFlow, maxIvFlow].filter((v) => Number.isFinite(v) && v > 0);
+            let ivFlowDec: number | null = null;
+            if (ivSamplesFlow.length > 0) {
+              const avg = ivSamplesFlow.reduce((a, b) => a + b, 0) / ivSamplesFlow.length;
+              ivFlowDec = avg > 3 ? avg / 100 : avg;
+              if (!(ivFlowDec > 0.01 && ivFlowDec < 5.0)) ivFlowDec = null;
+            }
+            let tBook = this.flowNbboBook.get(flowTicker);
+            if (!tBook) {
+              tBook = new Map();
+              this.flowNbboBook.set(flowTicker, tBook);
+            }
+            const rightSide: 'CALL' | 'PUT' = rightRawFlow === 'C' ? 'CALL' : 'PUT';
+            const qKey = `${expStr}|${flowStrike}|${rightRawFlow}`;
+            const prevQ = tBook.get(qKey);
+            if (!prevQ || eventTsMs >= prevQ.eventTsMs) {
+              tBook.set(qKey, {
+                ticker: flowTicker,
+                expiry: expStr,
+                right: rightSide,
+                strike: flowStrike,
+                bid: nbboBid,
+                ask: nbboAsk,
+                mid: (nbboBid + nbboAsk) / 2,
+                spotAtRecv: knownSpot !== null && knownSpot > 0 ? knownSpot : null,
+                ivDecimal: ivFlowDec,
+                eventTsMs,
+                recvTsMs,
+              });
+            }
+          }
+        }
+      }
 
       // Only clean single-leg SPXW 0DTE flow enters Skewbot Taker/Txn Flex and SPX Flow Pulse accumulators
       if (!classified.entersSpx0dteAnalytics) {
@@ -2940,11 +3234,13 @@ export class MarketCollectorDO {
     this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
   }
 
-  private async recordAtmStraddleMinute(nowMs: number, etDate: string): Promise<void> {
+  private computePrimarySpxNbboStraddle(
+    nowMs: number,
+    etDate: string,
+    minSec: number,
+  ): AtmStraddlePoint | null {
     const spot = this.latestSpot;
-    if (!spot || !(spot > 0) || this.nbboBook.size < 2) return;
-    const minSec = Math.floor(nowMs / 60_000) * 60;
-    if (minSec <= this.lastStraddleMinuteSec) return;
+    if (!spot || !(spot > 0) || this.nbboBook.size < 2) return null;
 
     const byStrike = new Map<number, { call?: NbboQuote; put?: NbboQuote }>();
     for (const q of this.nbboBook.values()) {
@@ -2970,13 +3266,12 @@ export class MarketCollectorDO {
         bestPut = pair.put;
       }
     }
-    if (!bestCall || !bestPut || bestDist > 25) return;
+    if (!bestCall || !bestPut || bestDist > 25) return null;
 
-    this.lastStraddleMinuteSec = minSec;
     const tYears = expiryToYears(etDate, nowMs, 0);
     const callIv = solveImpliedVol(bestCall.mid, spot, bestStrike, tYears, 'CALL');
     const putIv = solveImpliedVol(bestPut.mid, spot, bestStrike, tYears, 'PUT');
-    const point: AtmStraddlePoint = {
+    return {
       ticker: 'SPX',
       timeSec: minSec,
       sessionDate: etDate,
@@ -2991,9 +3286,97 @@ export class MarketCollectorDO {
       recvTsMs: nowMs,
       source: 'do-nbbo',
     };
+  }
+
+  private async recordAtmStraddleMinute(nowMs: number, etDate: string): Promise<void> {
+    const minSec = Math.floor(nowMs / 60_000) * 60;
+
+    // Prune stale flowNbboBook entries (>240s) so DO memory stays strictly bounded
+    const flowPruneCutoff = nowMs - 240_000;
+    for (const [tk, book] of this.flowNbboBook.entries()) {
+      for (const [qKey, q] of book.entries()) {
+        if (q.recvTsMs < flowPruneCutoff || q.expiry < etDate) {
+          book.delete(qKey);
+        }
+      }
+      if (book.size === 0) {
+        this.flowNbboBook.delete(tk);
+      }
+    }
+
+    const targets: string[] = ['SPX', 'SPY', 'QQQ'];
+    const targetSet = new Set<string>(targets);
+    for (const raw of this.spotWatchlist) {
+      const clean = raw.trim().toUpperCase();
+      if (clean && clean !== 'SPX' && clean !== 'NDX' && !targetSet.has(clean)) {
+        targetSet.add(clean);
+        targets.push(clean);
+      }
+    }
+
+    const pointsToWrite: AtmStraddlePoint[] = [];
+
+    if ((this.lastStraddleMinuteByTicker.get('SPX') ?? 0) < minSec && this.lastStraddleMinuteSec < minSec) {
+      const spxSpotEntry = this.lastSpotByTicker.get('SPX');
+      const freshSpxSpot =
+        spxSpotEntry && spxSpotEntry.price > 0 && nowMs - spxSpotEntry.tsMs <= 180_000
+          ? spxSpotEntry.price
+          : null;
+      const spxPoint =
+        this.computePrimarySpxNbboStraddle(nowMs, etDate, minSec) ??
+        computeAtmStraddleFromFlowQuotes({
+          ticker: 'SPX',
+          etDate,
+          nowMs,
+          minSec,
+          quotes: this.flowNbboBook.get('SPX')?.values() ?? [],
+          latestSpot: freshSpxSpot,
+          requireExact0dte: true,
+          maxQuoteAgeMs: 180_000,
+          maxPairTimeGapMs: 120_000,
+          maxAtmDistAbs: 25,
+        });
+      if (spxPoint) {
+        this.lastStraddleMinuteSec = minSec;
+        this.lastStraddleMinuteByTicker.set('SPX', minSec);
+        pointsToWrite.push(spxPoint);
+      }
+    }
+
+    for (const tk of targets) {
+      if (tk === 'SPX') continue;
+      if ((this.lastStraddleMinuteByTicker.get(tk) ?? 0) >= minSec) continue;
+      const tBook = this.flowNbboBook.get(tk);
+      if (!tBook || tBook.size < 2) continue;
+      const spotEntry = this.lastSpotByTicker.get(tk);
+      const freshSpot =
+        spotEntry && spotEntry.price > 0 && nowMs - spotEntry.tsMs <= 180_000
+          ? spotEntry.price
+          : null;
+      const point = computeAtmStraddleFromFlowQuotes({
+        ticker: tk,
+        etDate,
+        nowMs,
+        minSec,
+        quotes: tBook.values(),
+        latestSpot: freshSpot,
+        requireExact0dte: false,
+        maxQuoteAgeMs: 180_000,
+        maxPairTimeGapMs: 180_000,
+        maxSpotDriftPct: 0.0035,
+        maxAtmDistPct: 0.03,
+      });
+      if (point) {
+        this.lastStraddleMinuteByTicker.set(tk, minSec);
+        pointsToWrite.push(point);
+      }
+    }
+
+    if (pointsToWrite.length === 0) return;
+
     try {
-      await this.store.upsertStraddlePoints([point]);
-      this.dailyStats.d1RowsWritten += 1;
+      await this.store.upsertStraddlePoints(pointsToWrite);
+      this.dailyStats.d1RowsWritten += pointsToWrite.length;
     } catch (err) {
       console.warn('[collector:straddle]', err instanceof Error ? err.message : err);
     }

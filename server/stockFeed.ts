@@ -34,6 +34,7 @@ const QUOTE_TTL_MS = 3_000;
 const BARS_TTL_MS = 5_000;
 const DAILY_TTL_MS = 10 * 60_000;
 const YHS_CATCHUP_COOLDOWN_MS = 30_000;
+const FUTU_OVERNIGHT_COOLDOWN_MS = 15_000;
 const MAX_CACHED_TICKERS = 24;
 /** Futu `extended_time`: 1 = pre + regular + after-hours, 2 = overnight + regular. Union is the full 24h session. */
 const EXT_MODES = [1, 2] as const;
@@ -51,6 +52,7 @@ interface StockCache {
   daily?: { at: number; bars: CandleBar[] };
   yhsCatchupAt?: number;
   yhsDailyAt?: number;
+  futuOvernightAt?: number;
   touchedAt: number;
 }
 
@@ -222,6 +224,7 @@ export class StockFeed {
     code: StockSymbol,
     yehangsheApiKey?: string,
     force = false,
+    hasFutuAuth = false,
   ): Promise<{ bars1m: CandleBar[]; dailyBars: CandleBar[] }> {
     const c = this.slot(code);
     const [stored1m, stored1d] = await Promise.all([
@@ -232,11 +235,14 @@ export class StockFeed {
     let bars1m = stored1m;
     let dailyBars = stored1d;
     const nowMs = Date.now();
+    const phase = inferUsMarketPhaseFromClock(nowMs);
     const todayEt = formatEtDate(nowMs);
     const latestSec = bars1m.length > 0 ? bars1m[bars1m.length - 1]!.time : 0;
     const staleSec = nowMs / 1000 - latestSec;
+    const skipRedundantOvernightYhs = phase === 'OVERNIGHT' && !force && bars1m.length >= 30 && staleSec < 12 * 3600;
     const shouldCatchup =
       Boolean(yehangsheApiKey) &&
+      !skipRedundantOvernightYhs &&
       (force ||
         bars1m.length < 30 ||
         (staleSec > 120 && (!c.yhsCatchupAt || nowMs - c.yhsCatchupAt >= YHS_CATCHUP_COOLDOWN_MS)));
@@ -270,6 +276,25 @@ export class StockFeed {
         if (bars1m.length === 0) {
           console.warn(`[stockFeed:1m:${code}]`, err instanceof Error ? err.message : err);
         }
+      }
+    }
+
+    if (
+      hasFutuAuth &&
+      (phase === 'OVERNIGHT' || force) &&
+      (force || !c.futuOvernightAt || nowMs - c.futuOvernightAt >= FUTU_OVERNIGHT_COOLDOWN_MS)
+    ) {
+      c.futuOvernightAt = nowMs;
+      try {
+        const ext2Bars = await this.rest.fetchIntradayKlines(code, 480, 2);
+        const overnightBars = ext2Bars.filter((b) => !isUsExtended1Session(b.time));
+        if (overnightBars.length > 0) {
+          await this.ensureInstrumentRegistered(code);
+          await this.store.upsertBars(code, 1, overnightBars, 'futu-cur-1m');
+          bars1m = mergeBarLists(bars1m, overnightBars);
+        }
+      } catch {
+        // Non-fatal if Futu overnight REST is temporarily unavailable
       }
     }
 
@@ -430,6 +455,7 @@ export class StockFeed {
         code,
         opts?.yehangsheApiKey,
         force,
+        Boolean(opts?.hasFutuAuth),
       );
       const sanitized1m = sanitize1mBarSpikes(bars1m).bars;
       const marked = markReal(sanitized1m);

@@ -1232,7 +1232,8 @@ export async function buildHealthOverview(
     });
   } else {
     const ds = collector.dailyStats;
-    const egressPct = Math.round((ds.estEgressBytes / Math.max(1, ds.estEgressLimitBytes)) * 100);
+    const egressPct =
+      ds.estEgressLimitBytes > 0 ? Math.round((ds.estEgressBytes / ds.estEgressLimitBytes) * 100) : 0;
     const d1Pct = Math.round((ds.d1RowsWritten / Math.max(1, ds.d1RowsLimit)) * 100);
     const r2Pct = Math.round((ds.r2Puts / Math.max(1, ds.r2PutsLimit)) * 100);
     const maxPct = Math.max(egressPct, d1Pct, r2Pct);
@@ -1256,7 +1257,9 @@ export async function buildHealthOverview(
         ? isStreamOnlyCap
           ? `仅 /v1/stream 熔断: ${ds.capTrippedReason}`
           : `触发熔断: ${ds.capTrippedReason}`
-        : `Egress ${egressPct}% · D1 ${d1Pct}% · R2 PUT ${r2Pct}%`,
+        : ds.estEgressLimitBytes > 0
+          ? `Egress ${egressPct}% · D1 ${d1Pct}% · R2 PUT ${r2Pct}%`
+          : `Stream 上游4009 · D1 ${d1Pct}% · R2 PUT ${r2Pct}%`,
       detail: ds.capTrippedReason
         ? isStreamOnlyCap
           ? '仅暂停 /v1/stream 至次日；Heatmap、/v1/flow/stream 与 Futu 同步仍继续运行。'

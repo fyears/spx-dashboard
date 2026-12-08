@@ -567,7 +567,7 @@ async function bootstrap(): Promise<void> {
         activeSec: 0,
         activeSecLimit: 90_000,
         estEgressBytes: 0,
-        estEgressLimitBytes: 100 * 1024 * 1024 * 1024,
+        estEgressLimitBytes: 0,
         flowEgressBytes: 0,
         d1RowsWritten: 0,
         d1RowsLimit: 300_000,
