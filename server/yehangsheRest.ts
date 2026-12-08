@@ -719,6 +719,7 @@ export class YehangsheRestClient {
     callWallStrikeUsd?: number | null;
     putWallStrikeUsd?: number | null;
     regime?: GammaRegime;
+    state?: string | null;
   }> {
     const key = apiKey.trim();
     if (!key) {
@@ -741,6 +742,7 @@ export class YehangsheRestClient {
       ticker?: string;
       snapshot_at?: string;
       session_date_et?: string | null;
+      state?: string | null;
       spot_usd?: number | null;
       summary?: {
         total_gex_usd?: number | null;
@@ -816,6 +818,7 @@ export class YehangsheRestClient {
           ? d.summary.put_wall_strike_usd
           : null,
       regime: classifyGammaRegime(totalGex),
+      state: typeof d?.state === 'string' ? d.state : null,
     };
   }
 
@@ -827,6 +830,7 @@ export class YehangsheRestClient {
     apiKey: string,
     ticker: HeatmapTicker,
     sessionDate: string,
+    nowMs?: number,
   ): Promise<{
     status: 'fetched' | 'unavailable' | 'not-found';
     record: OpeningDealerGexRecord | null;
@@ -856,6 +860,7 @@ export class YehangsheRestClient {
       minute_at?: string;
       snapshot_at?: string;
       session_date_et?: string | null;
+      state?: string | null;
       spot_usd?: number | null;
       summary?: {
         total_gex_usd?: number | null;
@@ -914,6 +919,7 @@ export class YehangsheRestClient {
           ms,
           timeEt: formatEtTimeHms(ms),
           total,
+          state: typeof r.state === 'string' ? r.state : null,
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null)
@@ -923,9 +929,30 @@ export class YehangsheRestClient {
     const fallbackEarly = normalized.find(
       (x) => x.timeEt >= '09:32:00' && x.timeEt <= '09:45:59' && x.total !== 0,
     );
-    const chosen = exact0931 ?? fallbackEarly;
+    let chosen = exact0931 ?? fallbackEarly;
     if (!chosen) {
-      return { status: 'unavailable', record: null, creditsUsed, retryAfterSec: 15 };
+      const allNo0dteOrZero =
+        normalized.length > 0 && normalized.every((x) => x.state === 'no-0dte' || x.total === 0);
+      const hasExplicitNo0dte = normalized.some((x) => x.state === 'no-0dte');
+      const evalNowMs = nowMs ?? recvTsMs;
+      const evalEtDate = formatEtDate(evalNowMs);
+      const evalEtTime = formatEtTimeHms(evalNowMs);
+      const pastOpeningWindow =
+        normalized.some((x) => x.timeEt >= '09:46:00') ||
+        sessionDate < evalEtDate ||
+        (sessionDate === evalEtDate && evalEtTime >= '09:46:00');
+      if (hasExplicitNo0dte || (allNo0dteOrZero && pastOpeningWindow)) {
+        chosen =
+          normalized.find((x) => x.timeEt >= '09:31:00' && x.timeEt <= '09:45:59') ??
+          normalized[0];
+      } else if (pastOpeningWindow || normalized.length === 0) {
+        return { status: 'not-found', record: null, creditsUsed };
+      } else {
+        return { status: 'unavailable', record: null, creditsUsed, retryAfterSec: 15 };
+      }
+    }
+    if (!chosen) {
+      return { status: 'not-found', record: null, creditsUsed };
     }
 
     const d = chosen.row;

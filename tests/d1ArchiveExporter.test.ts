@@ -729,4 +729,59 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('never re-defers finalized historical bars_1m partitions that contain residual -partial bars', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-d1-finalized-partial-'));
+    let db: SqliteD1Adapter | null = null;
+    let heatmapDb: SqliteD1Adapter | null = null;
+    try {
+      const setup = await setupStores(dir);
+      db = setup.db;
+      heatmapDb = setup.heatmapDb;
+      const r2 = createMemoryR2WithCounters();
+
+      const tHistGood = Math.floor(Date.UTC(2026, 11, 3, 15, 0, 0) / 1000);
+      const tHistPartial = Math.floor(Date.UTC(2026, 11, 3, 15, 1, 0) / 1000);
+      const tSeed = Date.UTC(2026, 11, 3, 21, 0, 0);
+
+      await db.db
+        .prepare(
+          `INSERT INTO bars (symbol, ktype, time_sec, trade_date, open, high, low, close, volume, source, updated_at, recv_ts_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run('US.AAPL', 1, tHistGood, '2026-12-03', 240, 241, 239, 240.5, 5000, 'yehangshe-ws-1m', tSeed, tSeed);
+      await db.db
+        .prepare(
+          `INSERT INTO bars (symbol, ktype, time_sec, trade_date, open, high, low, close, volume, source, updated_at, recv_ts_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run('US.AAPL', 1, tHistPartial, '2026-12-03', 240.5, 241, 240, 240.8, 300, 'yehangshe-ws-1m-partial', tSeed, tSeed);
+
+      // Run incremental export on 2026-12-04 (2026-12-03 is finalized historical date)
+      const nowMs = Date.UTC(2026, 11, 4, 15, 15, 0);
+      const res1 = await exportD1ArchiveToR2(
+        { db, heatmapDb, bucket: r2.bucket },
+        { mode: 'incremental', streams: ['bars_1m'], nowMs },
+      );
+      assert.equal(res1.partitionsWritten, 1);
+      assert.equal(res1.rowsWritten, 1);
+      assert.deepEqual(res1.state.streams.bars_1m.deferredPartitions, []);
+      const obj = r2.stored.get('bars_1m/AAPL/2026-12-03/bars_1m-AAPL-20261203.ndjson.gz')!;
+      assert.equal(obj.customMetadata.finalized, 'true');
+
+      // Subsequent run with no changes performs 0 R2 PUTs
+      r2.resetCounters();
+      const res2 = await exportD1ArchiveToR2(
+        { db, heatmapDb, bucket: r2.bucket },
+        { mode: 'incremental', streams: ['bars_1m'], nowMs: nowMs + 3600_000 },
+      );
+      assert.equal(res2.partitionsWritten, 0);
+      assert.equal(r2.counters.puts, 0);
+      assert.deepEqual(res2.state.streams.bars_1m.deferredPartitions, []);
+    } finally {
+      db?.close();
+      heatmapDb?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

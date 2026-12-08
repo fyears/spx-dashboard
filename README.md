@@ -16,7 +16,7 @@
 - **`/skewbot`（[`skewbot.html`](./skewbot.html)）**：SPX 0DTE（及多到期日）期权隐波曲面定量分析与日内回放终端（Black-76 / Put-Call Parity、FDV 固定 Delta 曲线、`0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX`；支持 Cboe GTH 早夜盘 + RTH + Curb 全时段实时采集与 `仅RTH / 含GTH` 视图切换，因果 Peak 摸顶信号严限 RTH）。
 - **`/hiro`（[`hiro.html`](./hiro.html)）**：SPX HIRO（做市商实时对冲影响）监控与历史重建终端（All / 0DTE / Rest 拆分、Call vs Put 拆分、5m/15m 速度与 30m ±2σ 严格因果脉冲、GEX 墙位叠加、RTH + `16:00–17:00 ET` Cboe Curb 实时采集、R2 一键含 Curb 历史补录与 `含Curb / 仅RTH` 视图切换）。
 - **`/visits`（[`visits.html`](./visits.html)）**：需登录后访问的站点访客与 18 类账号行为审计统计面板（基于独立库 `VISITS_DB`，统计口径剥离敏感原值并排除原始 IP 暴露）。
-- **`/health`（[`health.html`](./health.html)）**：需登录后访问的系统健康、数据流、10 流归档水位线、D1/R2 存储容量与夜航社 Credit 监控终端（盘中 WS+轮询实时刷新，盘后自动跳转至最新有量交易日，支持任意历史日期查看）。
+- **`/health`（[`health.html`](./health.html)）**：需登录后访问的系统健康（9 项诊断含 HIRO 5s）、数据流、10 流归档水位线、D1/R2 存储容量与夜航社 Credit 监控终端（盘中 WS+轮询实时刷新，盘后自动跳转至最新有量交易日，支持任意历史日期查看）。
 
 ### 2. 全服务端鉴权与零浏览器凭证落盘
 - **Fail-Closed 全站门控（[`server/siteAuth.ts`](./server/siteAuth.ts)）**：

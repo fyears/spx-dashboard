@@ -1231,6 +1231,17 @@ export interface HealthOverviewResponse {
     maxGapSec: number | null;
     gapsOver30sCount: number;
   };
+  hiro: {
+    totalPoints: number;
+    firstTimeSec: number | null;
+    lastTimeSec: number | null;
+    lastUpdatedAtMs: number | null;
+    maxGapSec: number | null;
+    gapsOver30sCount: number;
+    latestHiroAll: number | null;
+    latestHiro0dte: number | null;
+    sources: Record<string, number>;
+  };
   straddle: Array<{
     ticker: string;
     source: string;

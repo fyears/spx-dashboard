@@ -53,6 +53,7 @@ import {
   isFutuIndexSyncWindow,
   isFutuOvernightStocksSyncWindow,
   parseOccContract,
+  type EtClockSnapshot,
   type UsMarketWindowState,
 } from './marketSchedule.ts';
 import {
@@ -797,6 +798,8 @@ export class MarketCollectorDO {
   private readonly heatmapEtags = new Map<string, string>();
   private readonly openingGexChecked = new Set<string>();
   private readonly closingGexChecked = new Set<string>();
+  private readonly openingGexAttempts = new Map<string, { attempts: number; nextRetryAtMs: number }>();
+  private readonly closingGexAttempts = new Map<string, { attempts: number; nextRetryAtMs: number }>();
 
   // Bi-temporal R2 archive buffers (per-ticker queues allow selective early flush without fragmenting quiet tickers)
   private readonly archiveQueues: Record<ArchiveStreamName, Map<string, TickerArchiveQueue>> = {
@@ -975,6 +978,8 @@ export class MarketCollectorDO {
     this.pendingD1Hiro = [];
     this.openingGexChecked.clear();
     this.closingGexChecked.clear();
+    this.openingGexAttempts.clear();
+    this.closingGexAttempts.clear();
     this.heatmapEtags.clear();
     this.lastStraddleMinuteSec = 0;
     this.lastStraddleMinuteByTicker.clear();
@@ -3808,11 +3813,11 @@ export class MarketCollectorDO {
       await this.pollStaggeredHeatmaps(now);
     }
     if (win.isYehangsheHours && hasHeatmapOrMarketKey) {
-      if (win.clock.mins >= 9 * 60 + 32 && win.clock.mins <= 16 * 60 + 15) {
-        await this.pollOpeningDealerGexBatch(win.clock.dateStr);
+      if (win.clock.mins >= 9 * 60 + 31 && win.clock.mins <= 16 * 60 + 15) {
+        await this.pollOpeningDealerGexBatch(win.clock.dateStr, now, win.clock);
       }
       if (win.clock.mins >= 16 * 60 && win.clock.mins <= 16 * 60 + 8) {
-        await this.pollClosingDealerGexBatch(win.clock.dateStr);
+        await this.pollClosingDealerGexBatch(win.clock.dateStr, now);
       }
     }
 
@@ -4097,16 +4102,120 @@ export class MarketCollectorDO {
     }
   }
 
-  private async pollOpeningDealerGexBatch(sessionDate: string): Promise<void> {
+  private recordDealerGexRetryOrStop(
+    attemptsMap: Map<string, { attempts: number; nextRetryAtMs: number }>,
+    checkedSet: Set<string>,
+    key: string,
+    nowMs: number,
+    creditsUsed: number,
+  ): void {
+    // Hard safety stop: metered retries (e.g. 10u history-1m returning unavailable) must never loop
+    if (creditsUsed > 0) {
+      checkedSet.add(key);
+      attemptsMap.delete(key);
+      return;
+    }
+    const nextAttempts = (attemptsMap.get(key)?.attempts ?? 0) + 1;
+    if (nextAttempts >= 3) {
+      checkedSet.add(key);
+      attemptsMap.delete(key);
+    } else {
+      attemptsMap.set(key, {
+        attempts: nextAttempts,
+        nextRetryAtMs: nowMs + nextAttempts * 120_000,
+      });
+    }
+  }
+
+  private async pollOpeningDealerGexBatch(
+    sessionDate: string,
+    nowMs = Date.now(),
+    clock?: EtClockSnapshot,
+  ): Promise<void> {
     const apiKey = this.yehangsheHeatmapKey || this.yehangsheApiKey;
     if (!apiKey) return;
+
+    const isOpeningLiveMinute = Boolean(clock && clock.mins === 9 * 60 + 31);
+    if (isOpeningLiveMinute) {
+      // Wait until at least 09:31:05 ET so the 09:31 opening bucket has a chance to publish
+      if (clock!.second < 5) return;
+      const livePending: HeatmapTicker[] = [];
+      for (const t of this.heatmapWatchlist) {
+        const k = `${sessionDate}|${t}`;
+        if (!this.openingGexChecked.has(k)) {
+          livePending.push(t);
+        }
+      }
+      if (livePending.length === 0) return;
+
+      for (let i = 0; i < livePending.length; i += 4) {
+        const chunk = livePending.slice(i, i + 4);
+        await Promise.allSettled(
+          chunk.map(async (ticker) => {
+            const key = `${sessionDate}|${ticker}`;
+            try {
+              const existing = await this.heatmapStore.getOpeningDealerGex(ticker, sessionDate);
+              if (existing) {
+                this.openingGexChecked.add(key);
+                this.openingGexAttempts.delete(key);
+                return;
+              }
+              const res = await this.yehangshe.fetchDealerGexLive(apiKey, ticker);
+              this.dailyStats.heatmapCreditsUsed += res.creditsUsed;
+              if (
+                res.status === 'fetched' &&
+                res.sessionDate === sessionDate &&
+                (res.snapshotTimeEt?.startsWith('09:31') || res.state === 'no-0dte') &&
+                typeof res.totalGexUsd === 'number' &&
+                res.snapshotAt
+              ) {
+                const openRecord: OpeningDealerGexRecord = {
+                  ticker,
+                  sessionDate,
+                  snapshotAt: res.snapshotAt,
+                  snapshotTimeEt: res.snapshotTimeEt ?? '09:31:00',
+                  totalGexUsd: res.totalGexUsd,
+                  spotUsd: res.spotUsd ?? null,
+                  gammaFlipUsd: res.gammaFlipUsd ?? null,
+                  kingStrikeUsd: res.kingStrikeUsd ?? null,
+                  callWallStrikeUsd: res.callWallStrikeUsd ?? null,
+                  putWallStrikeUsd: res.putWallStrikeUsd ?? null,
+                  regime: res.regime ?? classifyGammaRegime(res.totalGexUsd),
+                  source: 'yehangshe-1m-live',
+                  recvTsMs: nowMs,
+                  closeSnapshotAt: null,
+                  closeSnapshotTimeEt: null,
+                  closeTotalGexUsd: null,
+                  closeSpotUsd: null,
+                  closeRegime: null,
+                  closeSource: null,
+                  closeRecvTsMs: null,
+                };
+                await this.heatmapStore.upsertOpeningDealerGex([openRecord]);
+                this.dailyStats.d1RowsWritten += 1;
+                this.openingGexChecked.add(key);
+                this.openingGexAttempts.delete(key);
+              } else if (res.status === 'not-found') {
+                this.openingGexChecked.add(key);
+                this.openingGexAttempts.delete(key);
+              }
+            } catch (err) {
+              console.warn(`[collector:openGexLive:${ticker}]`, err instanceof Error ? err.message : err);
+            }
+          }),
+        );
+      }
+      return;
+    }
+
     const pending: HeatmapTicker[] = [];
     for (const t of this.heatmapWatchlist) {
       const k = `${sessionDate}|${t}`;
-      if (!this.openingGexChecked.has(k)) {
-        pending.push(t);
-        if (pending.length >= 3) break;
-      }
+      if (this.openingGexChecked.has(k)) continue;
+      const attempt = this.openingGexAttempts.get(k);
+      if (attempt && nowMs < attempt.nextRetryAtMs) continue;
+      pending.push(t);
+      if (pending.length >= 3) break;
     }
     if (pending.length === 0) return;
 
@@ -4117,34 +4226,53 @@ export class MarketCollectorDO {
           const existing = await this.heatmapStore.getOpeningDealerGex(ticker, sessionDate);
           if (existing) {
             this.openingGexChecked.add(key);
+            this.openingGexAttempts.delete(key);
             return;
           }
-          const res = await this.yehangshe.fetchOpeningDealerGex1m(apiKey, ticker, sessionDate);
+          const res = await this.yehangshe.fetchOpeningDealerGex1m(apiKey, ticker, sessionDate, nowMs);
           this.dailyStats.heatmapCreditsUsed += res.creditsUsed;
           if (res.status === 'fetched' && res.record) {
             await this.heatmapStore.upsertOpeningDealerGex([res.record]);
             this.dailyStats.d1RowsWritten += 1;
             this.openingGexChecked.add(key);
+            this.openingGexAttempts.delete(key);
           } else if (res.status === 'not-found') {
             this.openingGexChecked.add(key);
+            this.openingGexAttempts.delete(key);
+          } else {
+            this.recordDealerGexRetryOrStop(
+              this.openingGexAttempts,
+              this.openingGexChecked,
+              key,
+              nowMs,
+              res.creditsUsed,
+            );
           }
         } catch (err) {
           console.warn(`[collector:openGex:${ticker}]`, err instanceof Error ? err.message : err);
+          this.recordDealerGexRetryOrStop(
+            this.openingGexAttempts,
+            this.openingGexChecked,
+            key,
+            nowMs,
+            0,
+          );
         }
       }),
     );
   }
 
-  private async pollClosingDealerGexBatch(sessionDate: string): Promise<void> {
+  private async pollClosingDealerGexBatch(sessionDate: string, nowMs = Date.now()): Promise<void> {
     const apiKey = this.yehangsheHeatmapKey || this.yehangsheApiKey;
     if (!apiKey) return;
     const pending: HeatmapTicker[] = [];
     for (const t of this.heatmapWatchlist) {
       const k = `${sessionDate}|${t}`;
-      if (!this.closingGexChecked.has(k)) {
-        pending.push(t);
-        if (pending.length >= 4) break;
-      }
+      if (this.closingGexChecked.has(k)) continue;
+      const attempt = this.closingGexAttempts.get(k);
+      if (attempt && nowMs < attempt.nextRetryAtMs) continue;
+      pending.push(t);
+      if (pending.length >= 4) break;
     }
     if (pending.length === 0) return;
 
@@ -4155,6 +4283,7 @@ export class MarketCollectorDO {
           const existing = await this.heatmapStore.getOpeningDealerGex(ticker, sessionDate);
           if (existing?.closeTotalGexUsd != null) {
             this.closingGexChecked.add(key);
+            this.closingGexAttempts.delete(key);
             return;
           }
           const res = await this.yehangshe.fetchDealerGexLive(apiKey, ticker);
@@ -4201,11 +4330,28 @@ export class MarketCollectorDO {
             await this.heatmapStore.upsertOpeningDealerGex([record]);
             this.dailyStats.d1RowsWritten += 1;
             this.closingGexChecked.add(key);
+            this.closingGexAttempts.delete(key);
           } else if (res.status === 'not-found') {
             this.closingGexChecked.add(key);
+            this.closingGexAttempts.delete(key);
+          } else {
+            this.recordDealerGexRetryOrStop(
+              this.closingGexAttempts,
+              this.closingGexChecked,
+              key,
+              nowMs,
+              res.creditsUsed,
+            );
           }
         } catch (err) {
           console.warn(`[collector:closeGex:${ticker}]`, err instanceof Error ? err.message : err);
+          this.recordDealerGexRetryOrStop(
+            this.closingGexAttempts,
+            this.closingGexChecked,
+            key,
+            nowMs,
+            0,
+          );
         }
       }),
     );

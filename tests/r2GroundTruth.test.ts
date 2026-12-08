@@ -26,6 +26,7 @@ import {
   R2_RAW_COMPACTION_STATE_KV_KEY,
   compactRawStreamsToR2,
   loadRawCompactionState,
+  runRawCompactionIfDue,
   writeGroundTruthManifest,
 } from '../server/r2Compactor.ts';
 import { reconcileD1WithR2, rehydrateD1FromR2 } from '../server/r2Rehydrator.ts';
@@ -1051,6 +1052,91 @@ describe('R2 raw stream compactor & ground-truth manifest', () => {
         resDefer.keys.includes('curated/flow/TSLA/2026-12-07/10/flow-TSLA-20261207T10.ndjson.gz'),
         'small partition after oversized shard-budget partition must not be head-of-line starved',
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists compact compaction wire state, skips open hours in cron, and prunes >10d finalized partitions into archivedSummary', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-r2-compact-prune-'));
+    try {
+      const store = new SqliteMarketStore(join(dir, 'market.db'));
+      await store.init();
+      const db = store.getD1Adapter();
+      const { bucket, stored } = createMemoryR2Full();
+
+      // Seed >10-day-old partition (2026-11-20 10:00 ET), recent closed hour (2026-12-08 08:00 ET), and open hour (2026-12-08 11:00 ET)
+      const oldMs = Date.UTC(2026, 10, 20, 15, 10, 0);
+      const closedMs = Date.UTC(2026, 11, 8, 13, 10, 0); // 08:10 ET
+      const openMs = Date.UTC(2026, 11, 8, 16, 10, 0); // 11:10 ET
+      const nowMs = Date.UTC(2026, 11, 8, 16, 30, 0); // 11:30 ET (hour 08 finalized, hour 11 open)
+
+      await writeArchiveBatch(
+        bucket,
+        'nbbo',
+        [{ ticker: 'SPX', eventTsMs: oldMs, recvTsMs: oldMs + 5, line: JSON.stringify({ c: 'SPXW261120C06000000', b: 10, a: 10.2, bs: 1, as: 1, event_ts_ms: oldMs, recv_ts_ms: oldMs + 5 }) }],
+        oldMs + 5,
+        'SPX',
+      );
+      await writeArchiveBatch(
+        bucket,
+        'ticks',
+        [{ ticker: 'SPX', eventTsMs: closedMs, recvTsMs: closedMs + 5, line: JSON.stringify({ symbol: 'US..SPX', price: 6050, size: 1, event_ts_ms: closedMs, recv_ts_ms: closedMs + 5 }) }],
+        closedMs + 5,
+        'SPX',
+      );
+      await writeArchiveBatch(
+        bucket,
+        'ticks',
+        [{ ticker: 'SPX', eventTsMs: openMs, recvTsMs: openMs + 5, line: JSON.stringify({ symbol: 'US..SPX', price: 6055, size: 1, event_ts_ms: openMs, recv_ts_ms: openMs + 5 }) }],
+        openMs + 5,
+        'SPX',
+      );
+
+      // Cron run skips open hour 11, compacts old 11-20 & closed 08, then prunes 2026-11-20 into archivedSummary
+      const cronRes = await runRawCompactionIfDue({ db, bucket }, nowMs);
+      assert.equal(cronRes.skipped, false);
+      assert.equal(cronRes.result?.done, true);
+      assert.equal(cronRes.result?.partitionsCompacted, 2);
+      assert.equal(
+        stored.has('curated/ticks/SPX/2026-12-08/11/ticks-SPX-20261208T11.ndjson.gz'),
+        false,
+        'cron must skip in-progress unfinalized hour',
+      );
+
+      const loaded = await loadRawCompactionState(db);
+      assert.equal(loaded.partitions['nbbo|SPX|2026-11-20|10'], undefined, '>10d partition pruned from hot kv map');
+      assert.ok(loaded.partitions['ticks|SPX|2026-12-08|08']);
+      assert.ok(loaded.archivedSummary);
+      assert.equal(loaded.archivedSummary.beforeDate, '2026-11-28');
+      assert.equal(loaded.archivedSummary.partitions, 1);
+      assert.equal(loaded.archivedSummary.finalized, 1);
+      assert.equal(loaded.archivedSummary.rows, 1);
+
+      // Verify compact wire keys in kv_store
+      const rawKv = await db
+        .prepare('SELECT value FROM kv_store WHERE key = ? LIMIT 1')
+        .bind(R2_RAW_COMPACTION_STATE_KV_KEY)
+        .first<{ value: string }>();
+      const rawJson = JSON.parse(rawKv!.value) as { partitions: Record<string, Record<string, unknown>> };
+      const hotWire = rawJson.partitions['ticks|SPX|2026-12-08|08']!;
+      assert.equal('key' in hotWire, false);
+      assert.equal('d' in hotWire, true);
+      assert.equal(hotWire.f, 1);
+
+      // Manifest counts retain archivedSummary totals
+      await writeGroundTruthManifest({ db, bucket }, { nowMs });
+      const manJson = JSON.parse(new TextDecoder().decode(stored.get(GROUND_TRUTH_MANIFEST_KEY)!.bytes)) as {
+        curatedRaw: { partitionCount: number; finalizedCount: number; archivedSummary?: { beforeDate: string } };
+      };
+      assert.equal(manJson.curatedRaw.partitionCount, 2);
+      assert.equal(manJson.curatedRaw.finalizedCount, 2);
+      assert.equal(manJson.curatedRaw.archivedSummary?.beforeDate, '2026-11-28');
+
+      // Second cron run in same slot / later slot must NOT re-compact pruned 2026-11-20!
+      const resAgain = await compactRawStreamsToR2({ db, bucket }, { nowMs: nowMs + 60_000, onlyFinalized: true });
+      assert.equal(resAgain.partitionsCompacted, 0);
+      assert.equal(resAgain.done, true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

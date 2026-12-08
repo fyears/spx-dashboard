@@ -3,6 +3,7 @@ import { getEtClockSnapshot, type EtClockSnapshot } from './marketSchedule.ts';
 import {
   CURATED_RAW_STREAMS,
   GROUND_TRUTH_MANIFEST_KEY,
+  buildCuratedRawKey,
   createStreamingGzipSha256Writer,
   forEachGunzipLine,
   isValidCuratedRawKey,
@@ -19,15 +20,16 @@ export const R2_RAW_COMPACTION_STATE_KV_KEY = 'r2_raw_compaction_state_v1';
 export const R2_GROUND_TRUTH_MANIFEST_KV_KEY = 'r2_ground_truth_manifest_v1';
 const R2_RECONCILE_STATE_KV_KEY_REF = 'r2_ground_truth_reconcile_v1';
 
-const DEFAULT_MAX_PARTITIONS = 16;
-const DEFAULT_MAX_SHARD_READS = 250;
-const DEFAULT_MAX_RUN_GZ_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_PARTITIONS = 24;
+const DEFAULT_MAX_SHARD_READS = 400;
+const DEFAULT_MAX_RUN_GZ_BYTES = 32 * 1024 * 1024;
 const DEFAULT_SINGLE_PASS_GZ_BYTES = 2 * 1024 * 1024;
 const DEFAULT_SLICE_TARGET_GZ_BYTES = Math.floor(1.5 * 1024 * 1024);
 const DEFAULT_MAX_PARTITION_GZ_BYTES = 48 * 1024 * 1024;
 const HOUR_FINALIZE_GRACE_MINS = 10;
 const FLUSH_BATCH_CHARS = 65_536;
 const EOD_FINALIZE_MINS = 20 * 60 + 30;
+const HOT_PARTITION_RETAIN_DAYS = 10;
 
 export interface RawCompactedPartitionState {
   sourceDigest: string;
@@ -38,12 +40,21 @@ export interface RawCompactedPartitionState {
   key: string;
 }
 
+export interface RawCompactionArchivedSummary {
+  beforeDate: string;
+  partitions: number;
+  finalized: number;
+  rows: number;
+  rawGzBytes: number;
+}
+
 export interface RawCompactionGlobalState {
   version: 2;
   lastRunAtMs: number | null;
   lastHourlyCronSlot: string | null;
   lastEodFinalizedDate: string | null;
   pendingBacklog?: boolean;
+  archivedSummary?: RawCompactionArchivedSummary | null;
   partitions: Record<string, RawCompactedPartitionState>;
 }
 
@@ -61,6 +72,7 @@ export interface RawCompactionOptions {
   maxPartitionBytes?: number;
   maxRunGzBytes?: number;
   singlePassMaxGzBytes?: number;
+  onlyFinalized?: boolean;
   force?: boolean;
   nowMs?: number;
   source?: string;
@@ -116,6 +128,15 @@ interface RawShardGroup {
   finalized: boolean;
 }
 
+interface CompactRawPartitionWire {
+  d: string;
+  t: number;
+  r: number;
+  h: string;
+  f: 0 | 1;
+  k?: string;
+}
+
 function createDefaultCompactionState(): RawCompactionGlobalState {
   return {
     version: 2,
@@ -123,8 +144,49 @@ function createDefaultCompactionState(): RawCompactionGlobalState {
     lastHourlyCronSlot: null,
     lastEodFinalizedDate: null,
     pendingBacklog: false,
+    archivedSummary: null,
     partitions: {},
   };
+}
+
+function deriveCuratedKeyFromPartId(partId: string): string | null {
+  const parts = partId.split('|');
+  if (parts.length !== 4) return null;
+  const [stream, ticker, dateStr, hourStr] = parts;
+  if (stream !== 'nbbo' && stream !== 'flow' && stream !== 'ticks') return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr!) || !/^(?:[01]\d|2[0-3])$/.test(hourStr!)) {
+    return null;
+  }
+  try {
+    return buildCuratedRawKey(stream, ticker!, dateStr!, hourStr!);
+  } catch {
+    return null;
+  }
+}
+
+function compactSourceDigest(digest: string): string {
+  const prefix = digest.startsWith('v2:') ? 'v2:' : '';
+  const body = prefix ? digest.slice(3) : digest;
+  const firstColon = body.indexOf(':');
+  const secondColon = firstColon >= 0 ? body.indexOf(':', firstColon + 1) : -1;
+  if (firstColon < 0 || secondColon < 0) return digest;
+  const lastKeyOrBase = body.slice(secondColon + 1);
+  const slashIdx = lastKeyOrBase.lastIndexOf('/');
+  const tail = slashIdx >= 0 ? lastKeyOrBase.slice(slashIdx + 1) : lastKeyOrBase;
+  return `${prefix}${body.slice(0, secondColon + 1)}${tail}`;
+}
+
+function parseDigestGzBytes(digest: string): number {
+  const clean = digest.startsWith('v2:') ? digest.slice(3) : digest;
+  const gzBytes = Number(clean.split(':')[1] ?? 0);
+  return Number.isFinite(gzBytes) && gzBytes > 0 ? Math.floor(gzBytes) : 0;
+}
+
+function subtractCalendarDays(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y!, m! - 1, d!));
+  dt.setUTCDate(dt.getUTCDate() - days);
+  return dt.toISOString().slice(0, 10);
 }
 
 /** Loads raw-to-curated compaction cursor & partition digests from `kv_store`. */
@@ -151,18 +213,44 @@ export async function loadRawCompactionState(
         ? parsed.lastEodFinalizedDate
         : null;
     def.pendingBacklog = Boolean(parsed.pendingBacklog);
+    if (parsed.archivedSummary && typeof parsed.archivedSummary === 'object') {
+      const a = parsed.archivedSummary as Partial<RawCompactionArchivedSummary>;
+      if (typeof a.beforeDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(a.beforeDate)) {
+        def.archivedSummary = {
+          beforeDate: a.beforeDate,
+          partitions: Math.max(0, Math.floor(Number(a.partitions ?? 0) || 0)),
+          finalized: Math.max(0, Math.floor(Number(a.finalized ?? 0) || 0)),
+          rows: Math.max(0, Math.floor(Number(a.rows ?? 0) || 0)),
+          rawGzBytes: Math.max(0, Math.floor(Number(a.rawGzBytes ?? 0) || 0)),
+        };
+      }
+    }
     if (parsed.partitions && typeof parsed.partitions === 'object') {
       for (const [k, v] of Object.entries(parsed.partitions)) {
         if (!v || typeof v !== 'object') continue;
-        const p = v as Partial<RawCompactedPartitionState>;
-        if (typeof p.sourceDigest === 'string' && typeof p.key === 'string') {
+        const p = v as Partial<RawCompactedPartitionState & CompactRawPartitionWire>;
+        const rawDigest =
+          typeof p.sourceDigest === 'string' ? p.sourceDigest : typeof p.d === 'string' ? p.d : null;
+        const resolvedKey =
+          typeof p.key === 'string'
+            ? p.key
+            : typeof p.k === 'string'
+              ? p.k
+              : deriveCuratedKeyFromPartId(k);
+        if (rawDigest !== null && resolvedKey) {
           def.partitions[k] = {
-            sourceDigest: p.sourceDigest,
-            compactedAtMs: typeof p.compactedAtMs === 'number' ? p.compactedAtMs : 0,
-            rows: typeof p.rows === 'number' ? p.rows : 0,
-            sha256: typeof p.sha256 === 'string' ? p.sha256 : '',
-            finalized: Boolean(p.finalized),
-            key: p.key,
+            sourceDigest: compactSourceDigest(rawDigest),
+            compactedAtMs:
+              typeof p.compactedAtMs === 'number'
+                ? p.compactedAtMs
+                : typeof p.t === 'number'
+                  ? p.t
+                  : 0,
+            rows: typeof p.rows === 'number' ? p.rows : typeof p.r === 'number' ? p.r : 0,
+            sha256: typeof p.sha256 === 'string' ? p.sha256 : typeof p.h === 'string' ? p.h : '',
+            finalized:
+              typeof p.finalized === 'boolean' ? p.finalized : p.f === 1 || Boolean(p.f),
+            key: resolvedKey,
           };
         }
       }
@@ -178,9 +266,33 @@ async function saveRawCompactionState(
   state: RawCompactionGlobalState,
   nowMs: number,
 ): Promise<void> {
+  const wirePartitions: Record<string, CompactRawPartitionWire> = {};
+  for (const [partId, p] of Object.entries(state.partitions)) {
+    const derivedKey = deriveCuratedKeyFromPartId(partId);
+    const entry: CompactRawPartitionWire = {
+      d: compactSourceDigest(p.sourceDigest),
+      t: p.compactedAtMs,
+      r: p.rows,
+      h: p.sha256,
+      f: p.finalized ? 1 : 0,
+    };
+    if (derivedKey !== p.key) {
+      entry.k = p.key;
+    }
+    wirePartitions[partId] = entry;
+  }
+  const wireState = {
+    version: state.version,
+    lastRunAtMs: state.lastRunAtMs,
+    lastHourlyCronSlot: state.lastHourlyCronSlot,
+    lastEodFinalizedDate: state.lastEodFinalizedDate,
+    pendingBacklog: Boolean(state.pendingBacklog),
+    ...(state.archivedSummary ? { archivedSummary: state.archivedSummary } : {}),
+    partitions: wirePartitions,
+  };
   await db
     .prepare('INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES (?, ?, ?)')
-    .bind(R2_RAW_COMPACTION_STATE_KV_KEY, JSON.stringify(state), Math.floor(nowMs))
+    .bind(R2_RAW_COMPACTION_STATE_KV_KEY, JSON.stringify(wireState), Math.floor(nowMs))
     .run();
 }
 
@@ -268,7 +380,7 @@ async function listRawShards(
     grp.shards.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const totalGzBytes = grp.shards.reduce((sum, s) => sum + s.size, 0);
     const lastKey = grp.shards[grp.shards.length - 1]?.key ?? '';
-    const baseDigest = `${grp.shards.length}:${totalGzBytes}:${lastKey}`;
+    const baseDigest = compactSourceDigest(`${grp.shards.length}:${totalGzBytes}:${lastKey}`);
     const sourceDigest = grp.stream === 'flow' ? `v2:${baseDigest}` : baseDigest;
     out.push({
       partId,
@@ -526,15 +638,21 @@ export async function compactRawStreamsToR2(
     await saveRawCompactionState(deps.db, state, nowMs);
   }
 
+  const effectiveFromDate =
+    opts?.fromDate ??
+    (!opts?.toDate && !opts?.force && state.archivedSummary?.beforeDate
+      ? state.archivedSummary.beforeDate
+      : undefined);
   const groups = await listRawShards(
     deps.bucket,
     streams,
-    opts?.fromDate,
+    effectiveFromDate,
     opts?.toDate,
     etClock,
   );
 
   const dirtyGroups = groups.filter((g) => {
+    if (opts?.onlyFinalized && !g.finalized) return false;
     if (opts?.force) return true;
     const prev = state.partitions[g.partId];
     if (!prev) return true;
@@ -687,6 +805,56 @@ export async function compactRawStreamsToR2(
 
   const done =
     !stoppedByBudget && partitionsCompacted + skippedOversized.length >= dirtyGroups.length;
+
+  const fullScopeRun =
+    !opts?.fromDate &&
+    !opts?.toDate &&
+    !opts?.force &&
+    streams.length === CURATED_RAW_STREAMS.length;
+  if (fullScopeRun) {
+    const pruneBeforeDate = subtractCalendarDays(etClock.dateStr, HOT_PARTITION_RETAIN_DAYS);
+    const hasRemainingDirtyBeforePrune = dirtyGroups.some(
+      (g) =>
+        g.dateStr < pruneBeforeDate &&
+        !(
+          state.partitions[g.partId]?.sourceDigest === g.sourceDigest &&
+          state.partitions[g.partId]?.finalized === g.finalized
+        ),
+    );
+    const hasSkippedBeforePrune = skippedOversized.some(
+      (s) => s.dateStr.slice(0, 10) < pruneBeforeDate,
+    );
+    if (!hasRemainingDirtyBeforePrune && !hasSkippedBeforePrune) {
+      const prevArch = state.archivedSummary ?? null;
+      const nextArch: RawCompactionArchivedSummary = {
+        beforeDate:
+          prevArch && prevArch.beforeDate > pruneBeforeDate
+            ? prevArch.beforeDate
+            : pruneBeforeDate,
+        partitions: prevArch?.partitions ?? 0,
+        finalized: prevArch?.finalized ?? 0,
+        rows: prevArch?.rows ?? 0,
+        rawGzBytes: prevArch?.rawGzBytes ?? 0,
+      };
+      let prunedAny = false;
+      for (const [partId, p] of Object.entries(state.partitions)) {
+        const dateStr = partId.split('|')[2] ?? '';
+        if (!p.finalized || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || dateStr >= pruneBeforeDate) {
+          continue;
+        }
+        nextArch.partitions += 1;
+        nextArch.finalized += 1;
+        nextArch.rows += Number(p.rows ?? 0) || 0;
+        nextArch.rawGzBytes += parseDigestGzBytes(p.sourceDigest);
+        delete state.partitions[partId];
+        prunedAny = true;
+      }
+      if (prunedAny || prevArch) {
+        state.archivedSummary = nextArch;
+      }
+    }
+  }
+
   state.lastRunAtMs = nowMs;
   state.pendingBacklog = !done;
   await saveRawCompactionState(deps.db, state, nowMs);
@@ -732,6 +900,7 @@ export async function runRawCompactionIfDue(
 
   const result = await compactRawStreamsToR2(deps, {
     nowMs: scheduledMs,
+    onlyFinalized: true,
     source: eodDue ? 'r2-raw-compactor-eod' : 'r2-raw-compactor-hourly',
   });
 
@@ -778,8 +947,11 @@ export async function writeGroundTruthManifest(
     }
   }
 
-  const rawPartitionCount = Object.keys(rawState.partitions).length;
-  const rawFinalizedCount = Object.values(rawState.partitions).filter((p) => p.finalized).length;
+  const archPartitions = rawState.archivedSummary?.partitions ?? 0;
+  const archFinalized = rawState.archivedSummary?.finalized ?? 0;
+  const rawPartitionCount = archPartitions + Object.keys(rawState.partitions).length;
+  const rawFinalizedCount =
+    archFinalized + Object.values(rawState.partitions).filter((p) => p.finalized).length;
 
   const manifest = {
     schemaVersion: 2,
@@ -811,6 +983,7 @@ export async function writeGroundTruthManifest(
       lastRunAtMs: rawState.lastRunAtMs,
       lastHourlyCronSlot: rawState.lastHourlyCronSlot,
       lastEodFinalizedDate: rawState.lastEodFinalizedDate,
+      ...(rawState.archivedSummary ? { archivedSummary: rawState.archivedSummary } : {}),
       partitionCount: rawPartitionCount,
       finalizedCount: rawFinalizedCount,
       partitions: rawState.partitions,

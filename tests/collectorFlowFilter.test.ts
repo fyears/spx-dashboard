@@ -15,11 +15,13 @@ import {
 } from '../server/collectorDo.ts';
 import {
   etWallTimeToEpochMs,
+  getEtClockSnapshot,
   getUsMarketWindowState,
   type UsMarketWindowState,
 } from '../server/marketSchedule.ts';
+import { SqliteHeatmapStore } from '../server/store/heatmapSqliteStore.ts';
 import { SqliteMarketStore } from '../server/store/sqliteStore.ts';
-import { formatEtDate } from '../server/yehangsheRest.ts';
+import { YehangsheRestClient, formatEtDate } from '../server/yehangsheRest.ts';
 import type { CollectorStatusResponse } from '../shared/types.ts';
 
 describe('Yehangshe /v1/flow/stream filter construction & row classification', () => {
@@ -1976,6 +1978,222 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
         inst.stopInMemoryIntervals();
       }
       Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents infinite Opening GEX retries on no-0dte / metered-unavailable ticks and prefers 1-credit /live at 09:31 ET', async () => {
+    const origFetch = globalThis.fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'spx-open-gex-guard-'));
+    try {
+      // 1. YehangsheRestClient.fetchOpeningDealerGex1m: no-0dte rows -> status 'fetched' with 0 GEX (not 'unavailable')
+      const client = new YehangsheRestClient();
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                minute_at: '2026-12-08T14:32:00Z', // 09:32 ET (missing 09:31 row)
+                session_date_et: '2026-12-08',
+                state: 'no-0dte',
+                spot_usd: 348.5,
+                summary: { total_gex_usd: 0 },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+
+      const no0dteRes = await client.fetchOpeningDealerGex1m('test-key', 'AAPL', '2026-12-08');
+      assert.equal(no0dteRes.status, 'fetched');
+      assert.equal(no0dteRes.creditsUsed, 10);
+      assert.equal(no0dteRes.record?.totalGexUsd, 0);
+      assert.equal(no0dteRes.record?.regime, 'UNKNOWN');
+
+      // Past 09:46 ET with non-matching rows (e.g. non-zero rows only at 10:00) -> 'not-found' (not 'unavailable')
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                minute_at: '2026-12-08T15:00:00Z', // 10:00 ET
+                session_date_et: '2026-12-08',
+                spot_usd: 349.0,
+                summary: { total_gex_usd: 12345 },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+      const pastWindowRes = await client.fetchOpeningDealerGex1m('test-key', 'AAPL', '2026-12-08');
+      assert.equal(pastWindowRes.status, 'not-found');
+      assert.equal(pastWindowRes.record, null);
+
+      // Single 09:30:00 ET row with state:'fresh', strikes:[], total_gex_usd:0 (exact Tuesday AAPL live payload):
+      // - at 09:33 ET -> 'unavailable' (still inside opening window)
+      // - at 10:00 ET -> 'fetched' (past wall-clock opening window, persists 0-GEX row so restarts spend 0u)
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                minute_at: '2026-12-08T14:30:00.000Z', // 09:30:00 ET
+                session_date_et: '2026-12-08',
+                state: 'fresh',
+                spot_usd: 350.48,
+                strikes: [],
+                summary: { total_gex_usd: 0 },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+      const inWindowFreshZero = await client.fetchOpeningDealerGex1m(
+        'test-key',
+        'AAPL',
+        '2026-12-08',
+        etWallTimeToEpochMs('2026-12-08', 9, 33),
+      );
+      assert.equal(inWindowFreshZero.status, 'unavailable');
+      assert.equal(inWindowFreshZero.record, null);
+
+      const postWindowFreshZero = await client.fetchOpeningDealerGex1m(
+        'test-key',
+        'AAPL',
+        '2026-12-08',
+        etWallTimeToEpochMs('2026-12-08', 10, 0),
+      );
+      assert.equal(postWindowFreshZero.status, 'fetched');
+      assert.equal(postWindowFreshZero.record?.totalGexUsd, 0);
+      assert.equal(postWindowFreshZero.record?.snapshotTimeEt, '09:30:00');
+      assert.equal(postWindowFreshZero.record?.regime, 'UNKNOWN');
+
+      // 2. MarketCollectorDO.pollOpeningDealerGexBatch:
+      //    - at 09:31:15 ET uses /live (1 credit) and records source 'yehangshe-1m-live'
+      //    - at >= 09:32 ET stops immediately when metered unavailable (creditsUsed > 0) and caps unmetered 202 retries at 3
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      const heatmapStore = new SqliteHeatmapStore(join(dir, 'heatmap.db'));
+      await Promise.all([marketStore.init(), heatmapStore.init()]);
+
+      const masterSecret = 'open-gex-test-secret';
+      await marketStore.upsertAccount({
+        username: 'gex-user',
+        passwordHash: await hashPassword('pw-gex-99999', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-key-gex-test', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'AAPL', 'NVDA'],
+          heatmapWatchlist: ['SPX', 'AAPL', 'NVDA'],
+        }),
+        updatedAt: Date.now(),
+      });
+
+      const storageMap = new Map<string, unknown>();
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-open-gex-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets() {
+          return [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+
+      const doInst = new MarketCollectorDO(ctx, {
+        DB: marketStore.getD1Adapter(),
+        HEATMAP_DB: heatmapStore.getD1Adapter(),
+        ACCOUNT_SECRET: masterSecret,
+      } as CollectorDoEnv);
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        pollOpeningDealerGexBatch: (
+          sessionDate: string,
+          nowMs: number,
+          clock: ReturnType<typeof getEtClockSnapshot>,
+        ) => Promise<void>;
+        yehangshe: YehangsheRestClient;
+        dailyStats: { heatmapCreditsUsed: number };
+      };
+
+      let liveCalls = 0;
+      let histCalls = 0;
+      let nvdaCalls = 0;
+
+      internal.yehangshe.fetchDealerGexLive = async (_apiKey, ticker) => {
+        liveCalls += 1;
+        if (ticker === 'SPX') {
+          return {
+            status: 'fetched',
+            creditsUsed: 1,
+            sessionDate: '2026-12-08',
+            snapshotAt: '2026-12-08T14:31:15Z',
+            snapshotTimeEt: '09:31:15',
+            totalGexUsd: 1_500_000_000,
+            spotUsd: 6050,
+            gammaFlipUsd: 6025,
+            kingStrikeUsd: 6050,
+            callWallStrikeUsd: 6100,
+            putWallStrikeUsd: 6000,
+            regime: 'POS_GAMMA',
+            state: 'fresh',
+          };
+        }
+        return { status: 'unavailable', creditsUsed: 0, retryAfterSec: 5 };
+      };
+
+      internal.yehangshe.fetchOpeningDealerGex1m = async (_apiKey, ticker) => {
+        histCalls += 1;
+        if (ticker === 'AAPL') {
+          // Simulate a weird metered unavailable response: MUST stop immediately after 1 call
+          return { status: 'unavailable', record: null, creditsUsed: 10, retryAfterSec: 15 };
+        }
+        nvdaCalls += 1;
+        // Simulate unmetered 202 materializing: MUST stop after 3 attempts
+        return { status: 'unavailable', record: null, creditsUsed: 0, retryAfterSec: 5 };
+      };
+
+      // Step A: 09:31:15 ET -> calls /live once per ticker (3 live calls, 0 history-1m calls), persists SPX as yehangshe-1m-live
+      const t0931 = etWallTimeToEpochMs('2026-12-08', 9, 31) + 15_000;
+      await internal.pollOpeningDealerGexBatch('2026-12-08', t0931, getEtClockSnapshot(t0931));
+      assert.equal(liveCalls, 3);
+      assert.equal(histCalls, 0);
+      assert.equal(internal.dailyStats.heatmapCreditsUsed, 1);
+      const spxOpen = await heatmapStore.getOpeningDealerGex('SPX', '2026-12-08');
+      assert.equal(spxOpen?.source, 'yehangshe-1m-live');
+      assert.equal(spxOpen?.totalGexUsd, 1_500_000_000);
+
+      // Step B: 09:35..10:00 ET across 6 spaced ticks -> AAPL called ONCE (stopped by creditsUsed>0 guard), NVDA capped at 3 attempts
+      const base0935 = etWallTimeToEpochMs('2026-12-08', 9, 35);
+      for (let i = 0; i < 6; i++) {
+        const tickMs = base0935 + i * 10 * 60_000;
+        await internal.pollOpeningDealerGexBatch('2026-12-08', tickMs, getEtClockSnapshot(tickMs));
+      }
+      assert.equal(histCalls, 4, '1 metered AAPL call + max 3 unmetered NVDA retries = 4 total calls');
+      assert.equal(nvdaCalls, 3);
+      assert.equal(internal.dailyStats.heatmapCreditsUsed, 11);
+
+      doInst.stopInMemoryIntervals();
+    } finally {
       globalThis.fetch = origFetch;
       rmSync(dir, { recursive: true, force: true });
     }

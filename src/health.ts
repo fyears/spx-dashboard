@@ -385,8 +385,11 @@ function renderKpis(data: HealthOverviewResponse): void {
   if (data.storage.reconcileCheckedAtMs) {
     const matched = data.storage.reconcileMatchedPartitions ?? 0;
     const total = data.storage.reconcileTotalD1Partitions ?? 0;
+    const recCheck = data.checks.find((c) => c.id === 'd1_r2_reconcile');
+    const recLevel: HealthStatusLevel =
+      recCheck?.status ?? (data.storage.reconcileOk ? 'ok' : 'warn');
     kpiReconcile.textContent = `${matched} / ${total} 分区一致`;
-    kpiReconcile.className = `h-kpi-value h-kpi-sm ${data.storage.reconcileOk ? 'ok' : 'warn'}`;
+    kpiReconcile.className = `h-kpi-value h-kpi-sm ${recLevel}`;
     kpiReconcileSub.textContent = `对账 ${formatEpoch(data.storage.reconcileCheckedAtMs, tzMode)} · 融合 ${formatEpoch(data.storage.compactionLastRunAtMs, tzMode)}`;
   } else {
     kpiReconcile.textContent = '待首次对账';
@@ -468,9 +471,15 @@ function renderPipelineStrip(data: HealthOverviewResponse): void {
     },
     {
       title: '5. Cron 15m Ground Truth',
-      badge: data.storage.r2Configured
-        ? `<span class="h-mini-badge ${data.storage.reconcileOk ? 'ok' : 'warn'}">${data.storage.reconcileOk ? '已对齐' : '待收敛'}</span>`
-        : wsStateBadge('idle'),
+      badge: (() => {
+        if (!data.storage.r2Configured) return wsStateBadge('idle');
+        const recCheck = data.checks.find((c) => c.id === 'd1_r2_reconcile');
+        const level: HealthStatusLevel =
+          recCheck?.status ?? (data.storage.reconcileOk ? 'ok' : 'warn');
+        const text =
+          level === 'ok' ? (data.storage.reconcileOk ? '已对齐' : '盘中同步') : level === 'error' ? '异常' : '待收敛';
+        return `<span class="h-mini-badge ${level}">${text}</span>`;
+      })(),
       rows: [
         ['D1↔R2 对账', `${data.storage.reconcileMatchedPartitions ?? 0}/${data.storage.reconcileTotalD1Partitions ?? 0}`],
         ['最近 Raw 融合', formatEpoch(data.storage.compactionLastRunAtMs, tzMode)],
@@ -505,7 +514,7 @@ function renderWatermarks(data: HealthOverviewResponse): void {
   const matched = data.storage.reconcileMatchedPartitions ?? 0;
   const total = data.storage.reconcileTotalD1Partitions ?? 0;
   watermarksMeta.textContent = data.storage.r2Configured
-    ? `9 条确定性流 · 全量对账 ${matched}/${total}`
+    ? `10 条确定性流 · 全量对账 ${matched}/${total}`
     : '未挂载 R2';
 
   const renderRecBadge = (w: HealthD1StreamWatermark) => {
@@ -690,7 +699,8 @@ function renderR2Table(data: HealthOverviewResponse): void {
 
 function renderDerivedPanel(data: HealthOverviewResponse): void {
   const sk = data.skewbot;
-  derivedMeta.textContent = `${data.selectedDate} · Skewbot ${sk.totalPoints}p · Straddle ${data.straddle.reduce((a, x) => a + x.count, 0)}m`;
+  const hiro = data.hiro;
+  derivedMeta.textContent = `${data.selectedDate} · Skewbot ${sk.totalPoints}p · HIRO ${hiro.totalPoints}p · Straddle ${data.straddle.reduce((a, x) => a + x.count, 0)}m`;
 
   const skHtml = `
     <div class="h-metric-box">
@@ -699,6 +709,21 @@ function renderDerivedPanel(data: HealthOverviewResponse): void {
       <div class="h-kv-row"><span>Liquidity / 15s曲面 / GEX非零</span><strong>${sk.liquidityPoints} / ${sk.curvePoints} / ${sk.gexPoints}</strong></div>
       <div class="h-kv-row"><span>时间跨度</span><strong>${escapeHtml(formatEpoch(sk.firstTimeSec, tzMode, true, true))} ~ ${escapeHtml(formatEpoch(sk.lastTimeSec, tzMode, true, true))}</strong></div>
       <div class="h-kv-row"><span>最大点间距 / &gt;30s断档</span><strong>${sk.maxGapSec ?? '--'}s / ${sk.gapsOver30sCount} 次</strong></div>
+    </div>
+  `;
+
+  const fmtHiroMillions = (v: number | null) =>
+    v === null ? '--' : `${v >= 0 ? '+' : '-'}$${(Math.abs(v) / 1e6).toFixed(1)}M`;
+  const hiroSourcesTxt = Object.entries(hiro.sources)
+    .map(([src, cnt]) => `${src}: ${cnt}`)
+    .join(', ');
+  const hiroHtml = `
+    <div class="h-metric-box">
+      <div class="h-metric-title">HIRO 5s 对冲流 (${escapeHtml(data.selectedDate)})</div>
+      <div class="h-kv-row"><span>总点 / 最新 All / 0DTE</span><strong>${hiro.totalPoints.toLocaleString()} / ${fmtHiroMillions(hiro.latestHiroAll)} / ${fmtHiroMillions(hiro.latestHiro0dte)}</strong></div>
+      <div class="h-kv-row"><span>数据源分布</span><strong>${escapeHtml(hiroSourcesTxt || '--')}</strong></div>
+      <div class="h-kv-row"><span>时间跨度</span><strong>${escapeHtml(formatEpoch(hiro.firstTimeSec, tzMode, true, true))} ~ ${escapeHtml(formatEpoch(hiro.lastTimeSec, tzMode, true, true))}</strong></div>
+      <div class="h-kv-row"><span>最大点间距 / &gt;30s断档</span><strong>${hiro.maxGapSec ?? '--'}s / ${hiro.gapsOver30sCount} 次</strong></div>
     </div>
   `;
 
@@ -757,7 +782,7 @@ function renderDerivedPanel(data: HealthOverviewResponse): void {
     </div>
   `;
 
-  derivedPanel.innerHTML = `<div class="h-sub-grid">${skHtml}${strHtml}</div>${mapHtml}`;
+  derivedPanel.innerHTML = `<div class="h-sub-grid">${skHtml}${hiroHtml}</div>${strHtml}${mapHtml}`;
 }
 
 function renderHeatmapTable(data: HealthOverviewResponse): void {

@@ -14,7 +14,7 @@
 | `/skewbot` 或 `/skewbot.html` | [`skewbot.html`](../skewbot.html) | [`src/skewbot.ts`](../src/skewbot.ts), [`src/skewbotCharts.ts`](../src/skewbotCharts.ts) | SPX 0DTE Skewbot 终端（0d Tilt / Flex / Shear / FDV / Liquidity / Smile Curve / Term Structure；支持 Cboe GTH 早夜盘 + RTH + Curb 全时段实时采集与 `仅RTH / 含GTH` 切换，`30m +2σ` 摸顶信号严限 RTH） | 同全站门控 |
 | `/hiro` 或 `/hiro.html` | [`hiro.html`](../hiro.html) | [`src/hiro.ts`](../src/hiro.ts), [`src/hiroCharts.ts`](../src/hiroCharts.ts) | SPX HIRO 实时做市商对冲流终端（All / 0DTE / Rest 累计对冲流、Call vs Put、5m/15m 速度与 30m ±2σ 脉冲、GEX 墙位、RTH + `16:00–17:00 ET` Cboe Curb 实时采集、一键 R2 含 Curb 历史补录与 `含Curb / 仅RTH` 切换） | 同全站门控 |
 | `/visits` 或 `/visits.html` | [`visits.html`](../visits.html) | [`src/visits.ts`](../src/visits.ts) | 访客与行为审计终端（按 `<ip, ua>` 聚合人数、按小时/天/国家/UA/动作/账号统计，严禁向浏览器返回原始 IP） | **仅登录账号可访问**（未登录返回 `401`） |
-| `/health` 或 `/health.html` | [`health.html`](../health.html) | [`src/health.ts`](../src/health.ts) | 系统健康与数仓监控终端（8 项端到端诊断、DO 安全水位线、10 流 D1→R2 水位线与对账、D1/R2 存储容量、YHS Credit 账单与余额；盘中 WS+自动刷新、盘后自动跳最新有量日、支持任意历史日期查看） | **仅登录账号可访问**（未登录返回 `401`） |
+| `/health` 或 `/health.html` | [`health.html`](../health.html) | [`src/health.ts`](../src/health.ts) | 系统健康与数仓监控终端（9 项端到端诊断含 HIRO 5s 连续性、DO 安全水位线、10 流 D1→R2 水位线与对账、D1/R2 存储容量、YHS Credit 账单与余额；跳过 Cboe 计划休市段误报与盘中合法漂移；盘中 WS+自动刷新、盘后自动跳最新有量日、支持任意历史日期查看） | **仅登录账号可访问**（未登录返回 `401`） |
 
 > [!NOTE]
 > 在 Worker 生产模式下，[`server/worker.ts`](../server/worker.ts) 对 `/visits`、`/skewbot`、`/hiro` 与 `/health` 使用干净路径从 `env.ASSETS` 读取 HTML 并统一注入 `Cache-Control: private, no-store` 与 `X-Robots-Tag: noindex, nofollow`；Node 模式下由 [`server/index.ts`](../server/index.ts) 对 `.html` 返回 `Cache-Control: no-cache, no-store, must-revalidate`。
@@ -139,7 +139,7 @@ flowchart TB
 | `/api/auth/login` | `POST` | 验证账号+PBKDF2 密码（或本地单密码模式），触发 IP 阶梯锁定与全局熔断，签发 `spx_site_auth` Cookie |
 | `/api/auth/logout` | `POST` | 记录 `auth_logout` 审计日志并清除 `spx_site_auth` Cookie |
 | `/api/visits/stats` | `GET` | **仅登录态可调用**；查询 `VISITS_DB` 聚合访客与用户行为统计（支持 `days`, `tzOffsetMin`, `action`, `country`, `user`） |
-| `/api/health/overview` | `GET` | **仅登录态可调用**（[`server/healthApi.ts`](../server/healthApi.ts)）；聚合全链路健康检查、DO 安全水位、10 流 D1→R2 水位线、D1/R2 存储容量与 YHS Credit 消耗（支持 `date=YYYY-MM-DD`, `includeR2Scan=1`, `includeQuota=1`） |
+| `/api/health/overview` | `GET` | **仅登录态可调用**（[`server/healthApi.ts`](../server/healthApi.ts)）；聚合 9 项全链路健康检查（含 HIRO 5s、Cboe 休市免误报、盘中合法对账漂移）、DO 安全水位、10 流 D1→R2 水位线、D1/R2 存储容量与 YHS Credit 消耗（支持 `date=YYYY-MM-DD`, `includeR2Scan=1`, `includeQuota=1`） |
 | `/api/ws/live` | `WS` | **Worker 专属**：转接至 `MarketCollectorDO` Hibernation WS，支持 `channels=ticks,skewbot,flow,hiro,heatmap,status`；`ping` 零算力回复 `pong` |
 | `/api/futu/ws` | `WS` | **Worker 专属**：服务端代理连接 `wss://webapi-quote.futunn.com/ws`，服务端读取 D1 OAuth Token 发送 `auth`，并屏蔽浏览器侧任何 `auth` 帧 |
 | `/api/stream` | `GET (SSE)` | **Node 主用 / Worker 轻量兼容**：Node 下持久推送 `snapshot`/`tick`/`storage`/`levels`/`heartbeat`；Worker 下执行一次同步后返回单帧 `snapshot` SSE 响应 |

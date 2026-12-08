@@ -817,4 +817,202 @@ describe('/health subpage auth gate & healthApi backend', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('ignores Cboe scheduled breaks in Skewbot/HIRO gaps, accepts live-session reconcile drift as ok, avoids false GEX warn on non-0DTE stocks, and includes Check #9 HIRO', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-health-p2-'));
+    try {
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      const hmStore = new SqliteHeatmapStore(join(dir, 'hm.db'));
+      await Promise.all([marketStore.init(), hmStore.init()]);
+
+      const db = marketStore.getD1Adapter();
+      const hmDb = hmStore.getD1Adapter();
+      const { bucket } = createMemoryR2Bucket();
+
+      // Seed 2026-12-08 (Tuesday):
+      // - Skewbot points across GTH->RTH break (09:24:58 -> 09:30:08 ET = 310s) + normal 5s ticks
+      // - HIRO points in RTH (09:30:03 -> 09:30:08)
+      // - Heatmap for SPX, SPY, QQQ, AAPL; Opening GEX only for SPX, SPY, QQQ (1u yehangshe-1m-live)
+      const gthLastSec = Math.floor(Date.UTC(2026, 11, 8, 14, 24, 58) / 1000); // 09:24:58 EST
+      const rthFirstSec = Math.floor(Date.UTC(2026, 11, 8, 14, 30, 8) / 1000); // 09:30:08 EST
+      const rthMinSec = Math.floor(Date.UTC(2026, 11, 8, 14, 35, 0) / 1000); // 09:35:00 EST
+
+      await marketStore.upsertBars(
+        'US..SPX',
+        1,
+        [{ time: rthMinSec, open: 6050, high: 6052, low: 6049, close: 6051, volume: 1000 }],
+        'futu-cur-1m',
+      );
+      await marketStore.upsertSkewbotPoints([
+        {
+          sessionDate: '2026-12-08',
+          frontExpiry: '2026-12-08',
+          timeSec: gthLastSec,
+          spot: 6048,
+          payloadJson: JSON.stringify({ spot: 6048, tilt: { callDealer: -0.1, putDealer: -0.2 } }),
+        },
+        {
+          sessionDate: '2026-12-08',
+          frontExpiry: '2026-12-08',
+          timeSec: rthFirstSec,
+          spot: 6050,
+          payloadJson: JSON.stringify({ spot: 6050, tilt: { callDealer: -0.1, putDealer: -0.2 } }),
+        },
+        {
+          sessionDate: '2026-12-08',
+          frontExpiry: '2026-12-08',
+          timeSec: rthFirstSec + 5,
+          spot: 6050.5,
+          payloadJson: JSON.stringify({ spot: 6050.5, tilt: { callDealer: -0.1, putDealer: -0.2 } }),
+        },
+      ]);
+      await marketStore.upsertHiroPoints([
+        {
+          ticker: 'SPX',
+          sessionDate: '2026-12-08',
+          timeSec: rthFirstSec - 5,
+          spot: 6049.5,
+          hiroAll: 50_000_000,
+          hiro0dte: 35_000_000,
+          payloadJson: JSON.stringify({ hiroAll: 50_000_000, hiro0dte: 35_000_000 }),
+          source: 'do-flow',
+        },
+        {
+          ticker: 'SPX',
+          sessionDate: '2026-12-08',
+          timeSec: rthFirstSec,
+          spot: 6050,
+          hiroAll: 65_000_000,
+          hiro0dte: 45_000_000,
+          payloadJson: JSON.stringify({ hiroAll: 65_000_000, hiro0dte: 45_000_000 }),
+          source: 'do-flow',
+        },
+      ]);
+
+      await hmStore.upsertBuckets(
+        (['SPX', 'SPY', 'QQQ', 'AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'META', 'TSLA', 'SNDK', 'MU'] as const).map((ticker) => ({
+          ticker,
+          intervalSec: 300,
+          timeSec: rthMinSec,
+          sessionDate: '2026-12-08',
+          expiration: '2026-12-08',
+          dteTd: 0,
+          spotUsd: 6050,
+          source: 'yehangshe-5m-live',
+          cells: [{ strike: 6050, gex: 1000 }],
+        })),
+      );
+      await hmStore.upsertOpeningDealerGex(
+        (['SPX', 'SPY', 'QQQ'] as const).map((ticker) => ({
+          ticker,
+          sessionDate: '2026-12-08',
+          snapshotAt: '2026-12-08T14:31:05Z',
+          snapshotTimeEt: '09:31:05',
+          totalGexUsd: 100_000,
+          spotUsd: 6050,
+          gammaFlipUsd: 6020,
+          kingStrikeUsd: 6050,
+          callWallStrikeUsd: 6100,
+          putWallStrikeUsd: 6000,
+          regime: 'POS_GAMMA',
+          source: 'yehangshe-1m-live',
+          closeSnapshotAt: null,
+          closeSnapshotTimeEt: null,
+          closeTotalGexUsd: null,
+          closeSpotUsd: null,
+          closeRegime: null,
+          closeSource: null,
+        })),
+      );
+
+      // Seed live-session intraday reconcile report (3 today-only active stream mismatches)
+      await marketStore.setKv(
+        R2_RECONCILE_STATE_KV_KEY,
+        JSON.stringify({
+          ok: false,
+          checkedAtMs: Date.UTC(2026, 11, 8, 16, 15, 0),
+          etDate: '2026-12-08',
+          totalD1Partitions: 100,
+          totalR2Objects: 100,
+          matchedPartitions: 97,
+          mismatchedPartitions: 3,
+          missingInR2: 0,
+          extraInR2: 0,
+          unfinalizedHistorical: 0,
+          missingSha256: 0,
+          byStream: {},
+          samples: [
+            { stream: 'atm_straddle_1m', key: 'atm_straddle_1m/SPX/2026-12-08/atm_straddle_1m-SPX-20261208.ndjson.gz', d1Count: 20, r2Count: 18, reason: 'mismatch' },
+            { stream: 'skewbot_points', key: 'skewbot_points/SPX/2026-12-08/skewbot_points-SPX-20261208.ndjson.gz', d1Count: 500, r2Count: 480, reason: 'mismatch' },
+            { stream: 'hiro_points', key: 'hiro_points/SPX/2026-12-08/hiro_points-SPX-20261208.ndjson.gz', d1Count: 200, r2Count: 180, reason: 'mismatch' },
+          ],
+        }),
+      );
+      await marketStore.setKv(
+        R2_RAW_COMPACTION_STATE_KV_KEY,
+        JSON.stringify({
+          version: 2,
+          lastRunAtMs: Date.UTC(2026, 11, 8, 16, 0, 0),
+          lastHourlyCronSlot: '2026-12-08T15',
+          lastEodFinalizedDate: '2026-12-07',
+          pendingBacklog: false,
+          archivedSummary: {
+            beforeDate: '2026-11-28',
+            partitions: 40,
+            finalized: 40,
+            rows: 50_000,
+            rawGzBytes: 1_200_000,
+          },
+          partitions: {},
+        }),
+      );
+
+      const res = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+          accountSummary: {
+            username: 'tester',
+            hasYehangsheKey: true,
+            hasYehangsheHeatmapKey: false,
+            hasFutuOAuth: false,
+            spotWatchlist: ['SPX'],
+            heatmapWatchlist: ['SPX', 'SPY', 'QQQ', 'AAPL'],
+          },
+        },
+        { nowMs: Date.UTC(2026, 11, 8, 16, 20, 0) }, // 11:20 EST (RTH)
+      );
+
+      assert.equal(res.checks.length, 9);
+      // Skewbot ignored GTH->RTH 310s break -> maxGapSec = 5, gapsOver30sCount = 0, status = 'ok'
+      assert.equal(res.skewbot.maxGapSec, 5);
+      assert.equal(res.skewbot.gapsOver30sCount, 0);
+      assert.equal(res.checks.find((c) => c.id === 'skewbot')?.status, 'ok');
+
+      // Heatmap/GEX: core SPX/SPY/QQQ present even though AAPL has no Opening GEX -> 'ok', 1u/live credit est
+      assert.equal(res.checks.find((c) => c.id === 'heatmap')?.status, 'ok');
+      assert.equal(res.credits.estimatedOpeningGexCredits, 3);
+
+      // Reconcile: today-only live drift during RTH -> 'ok'
+      assert.equal(res.checks.find((c) => c.id === 'd1_r2_reconcile')?.status, 'ok');
+
+      // Check #9 HIRO: 2 points, gap=5s, status='ok'
+      const hiroCheck = res.checks.find((c) => c.id === 'hiro');
+      assert.ok(hiroCheck);
+      assert.equal(hiroCheck.status, 'ok');
+      assert.equal(res.hiro.totalPoints, 2);
+      assert.equal(res.hiro.latestHiroAll, 65_000_000);
+      assert.equal(res.hiro.latestHiro0dte, 45_000_000);
+
+      // Storage includes archivedSummary totals
+      assert.equal(res.storage.cumulativeCuratedPartitions, 40);
+      assert.equal(res.storage.cumulativeCuratedRows, 50_000);
+      assert.equal(res.storage.cumulativeCuratedRawGzBytes, 1_200_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

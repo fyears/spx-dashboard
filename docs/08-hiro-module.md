@@ -74,7 +74,7 @@ HIRO 模块完全复用现有 `/v1/flow/stream`、`curated/` R2 流与 `MarketCo
 | `/api/hiro/spx/backfill` | `POST` | 鉴权后调用 [`reconstructHiroFromR2Date`](../server/hiroBackfill.ts) 重建指定或全部 R2 历史日写入 D1，并后台触发 `exportD1ArchiveToR2(..., { streams: ['hiro_points'] })` |
 | `/api/hiro/spx/points` | `POST` | 支持外部/回放批量写入 `hiro_points`（单次上限 `5,000` 点、单点 JSON 上限 `16 KB`） |
 
-前端提供三联同步可交互画布：**主累计曲线**（`All / 0DTE / Rest` 对比 `SPX Spot` + 可选 GEX Walls 与背离三角）、**Call vs Put 期权类型拆分**（可切 `All / 0DTE / Rest`）、**5m/15m 滚动速度与严格因果 30m ±2σ 脉冲包络**；配套时间轴拖拽回放、尾盘 `-5m / -30m` 过滤、**`盘后: 含Curb / 仅RTH` 切换**（`spx-hiro.includeCurb.v1`，默认含 Curb，当选 `-5m/-30m` 尾盘截断时自动收敛回 RTH）、R2 可补录日期识别与右上角 **「⚡ 补录当日」** 一键重建。
+前端提供三联同步可交互画布：**主累计曲线**（`All / 0DTE / Rest` 对比 `SPX Spot` + 可选 GEX Walls 与背离三角）、**Call vs Put 期权类型拆分**（可切 `All / 0DTE / Rest`）、**5m/15m 滚动速度与严格因果 30m ±2σ 脉冲包络**；配套时间轴拖拽回放、尾盘 `-5m / -30m` 过滤、**`盘后: 含Curb / 仅RTH` 切换**（`spx-hiro.includeCurb.v1`，默认含 Curb，当选 `-5m/-30m` 尾盘截断时自动收敛回 RTH）、R2 可补录日期识别与右上角 **「⚡ 补录当日」** 一键重建；同时 `/health` 与 [`/api/health/overview`](../server/healthApi.ts) 已接入第 9 项 **HIRO 5s 对冲流连续性** 实时诊断（自动剔除 Cboe 计划休市停盘间隔）。
 
 ---
 

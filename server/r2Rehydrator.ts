@@ -807,7 +807,7 @@ export async function reconcileD1WithR2(
 
   const samples: ReconcileDiffSample[] = [];
   const pushSample = (sample: ReconcileDiffSample) => {
-    if (samples.length < 30) samples.push(sample);
+    if (samples.length < 50) samples.push(sample);
   };
 
   let totalD1Partitions = 0;

@@ -17,7 +17,7 @@ import {
 } from '../shared/types.ts';
 import { COLLECTOR_DAILY_STATS_HISTORY_KV_KEY } from './collectorDo.ts';
 import { D1_ARCHIVE_STATE_KV_KEY, loadD1ArchiveState } from './d1ArchiveExporter.ts';
-import { getUsMarketWindowState } from './marketSchedule.ts';
+import { getEtClockSnapshot, getUsMarketWindowState } from './marketSchedule.ts';
 import {
   D1_ARCHIVE_STREAMS,
   buildD1ArchiveKey,
@@ -203,6 +203,80 @@ function computeWorstLevel(levels: readonly HealthStatusLevel[]): HealthStatusLe
   if (levels.includes('warn')) return 'warn';
   if (levels.includes('ok')) return 'ok';
   return 'idle';
+}
+
+const DAILY_0DTE_HEATMAP_TICKERS = new Set<string>(['SPX', 'SPY', 'QQQ']);
+
+function estimateOpeningGexCredits(source: string | null | undefined): number {
+  return source === 'yehangshe-live' || source === 'yehangshe-1m-live' ? 1 : 10;
+}
+
+function isScheduledSpxOptionBreak(prevSec: number, nextSec: number): boolean {
+  const prevClock = getEtClockSnapshot(prevSec * 1000);
+  const nextClock = getEtClockSnapshot(nextSec * 1000);
+  if (prevClock.dateStr !== nextClock.dateStr) return false;
+  // Cboe GTH Morning (ends 09:15 ET) -> RTH (opens 09:30 ET) scheduled break
+  if (
+    prevClock.mins >= 9 * 60 + 14 &&
+    prevClock.mins <= 9 * 60 + 27 &&
+    nextClock.mins >= 9 * 60 + 28 &&
+    nextClock.mins <= 9 * 60 + 33
+  ) {
+    return true;
+  }
+  // Cboe RTH (ends 16:00 ET) -> Curb (opens 16:15 ET) scheduled break
+  if (
+    prevClock.mins >= 15 * 60 + 58 &&
+    prevClock.mins <= 16 * 60 + 4 &&
+    nextClock.mins >= 16 * 60 + 13 &&
+    nextClock.mins <= 16 * 60 + 20
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function computeSeriesGapStats(timeSecs: readonly number[]): {
+  maxGapSec: number | null;
+  gapsOver30sCount: number;
+} {
+  let maxGapSec: number | null = null;
+  let gapsOver30sCount = 0;
+  for (let i = 1; i < timeSecs.length; i++) {
+    const prev = Number(timeSecs[i - 1]!);
+    const next = Number(timeSecs[i]!);
+    if (isScheduledSpxOptionBreak(prev, next)) continue;
+    const gap = next - prev;
+    if (maxGapSec === null || gap > maxGapSec) maxGapSec = gap;
+    if (gap > 30) gapsOver30sCount += 1;
+  }
+  return { maxGapSec, gapsOver30sCount };
+}
+
+function isOnlyLiveSessionDrift(
+  reconcile: ReconcileResult,
+  todayEt: string,
+  isLiveSession: boolean,
+): boolean {
+  if (!isLiveSession || reconcile.etDate !== todayEt) return false;
+  if (
+    reconcile.missingInR2 > 0 ||
+    reconcile.missingSha256 > 0 ||
+    reconcile.unfinalizedHistorical > 0 ||
+    reconcile.mismatchedPartitions <= 0
+  ) {
+    return false;
+  }
+  if (!Array.isArray(reconcile.samples) || reconcile.samples.length !== reconcile.mismatchedPartitions) {
+    return false;
+  }
+  return reconcile.samples.every(
+    (s) =>
+      s.reason === 'mismatch' &&
+      s.key.includes(`/${todayEt}/`) &&
+      s.r2Count !== null &&
+      s.d1Count >= s.r2Count,
+  );
 }
 
 interface RawPrefixScanStats {
@@ -521,10 +595,10 @@ export async function buildHealthOverview(
     if (ISO_DATE_RE.test(r.d)) ensureDateAcc(r.d).heatmapCount = Number(r.cnt ?? 0) || 0;
   }
 
-  let cumulativeCuratedPartitions = 0;
-  let cumulativeCuratedFinalizedPartitions = 0;
-  let cumulativeCuratedRows = 0;
-  let cumulativeCuratedRawGzBytes = 0;
+  let cumulativeCuratedPartitions = rawCompactionState.archivedSummary?.partitions ?? 0;
+  let cumulativeCuratedFinalizedPartitions = rawCompactionState.archivedSummary?.finalized ?? 0;
+  let cumulativeCuratedRows = rawCompactionState.archivedSummary?.rows ?? 0;
+  let cumulativeCuratedRawGzBytes = rawCompactionState.archivedSummary?.rawGzBytes ?? 0;
 
   for (const [partId, p] of Object.entries(rawCompactionState.partitions)) {
     const parts = partId.split('|');
@@ -596,7 +670,7 @@ export async function buildHealthOverview(
     for (const r of gexTrendRows) {
       let c = 0;
       if (r.total_gex_usd !== null && r.total_gex_usd !== undefined) {
-        c += r.source === 'yehangshe-live' ? 1 : 10;
+        c += estimateOpeningGexCredits(r.source);
       }
       if (r.close_total_gex_usd !== null && r.close_total_gex_usd !== undefined) {
         c += 1;
@@ -681,6 +755,7 @@ export async function buildHealthOverview(
     barsRawRows,
     skewbotAggRows,
     skewbotTimeRows,
+    hiroRows,
     straddleRows,
     mappingRows,
     keyLevelRows,
@@ -737,6 +812,20 @@ export async function buildHealthOverview(
     safeQueryAll<{ time_sec: number }>(
       db,
       'SELECT time_sec FROM skewbot_points WHERE session_date = ? ORDER BY time_sec ASC',
+      [selectedDate],
+    ),
+    safeQueryAll<{
+      time_sec: number;
+      source: string;
+      hiro_all: number;
+      hiro_0dte: number;
+      updated_at: number;
+    }>(
+      db,
+      `SELECT time_sec, source, hiro_all, hiro_0dte, updated_at
+       FROM hiro_points
+       WHERE ticker = 'SPX' AND session_date = ?
+       ORDER BY time_sec ASC`,
       [selectedDate],
     ),
     safeQueryAll<{
@@ -867,15 +956,11 @@ export async function buildHealthOverview(
     return a.symbol < b.symbol ? -1 : 1;
   });
 
-  // Compute Skewbot stats & gaps
+  // Compute Skewbot stats & gaps (excluding planned Cboe GTH->RTH & RTH->Curb transitions)
   const skAgg = skewbotAggRows[0];
-  let maxGapSec: number | null = null;
-  let gapsOver30sCount = 0;
-  for (let i = 1; i < skewbotTimeRows.length; i++) {
-    const gap = Number(skewbotTimeRows[i]!.time_sec) - Number(skewbotTimeRows[i - 1]!.time_sec);
-    if (maxGapSec === null || gap > maxGapSec) maxGapSec = gap;
-    if (gap > 30) gapsOver30sCount += 1;
-  }
+  const { maxGapSec, gapsOver30sCount } = computeSeriesGapStats(
+    skewbotTimeRows.map((r) => Number(r.time_sec)),
+  );
   const skewbotStats: HealthOverviewResponse['skewbot'] = {
     totalPoints: Number(skAgg?.total_points ?? 0) || 0,
     paperPoints: Number(skAgg?.paper_points ?? 0) || 0,
@@ -888,6 +973,31 @@ export async function buildHealthOverview(
     lastUpdatedAtMs: skAgg?.max_u ?? null,
     maxGapSec,
     gapsOver30sCount,
+  };
+
+  // Compute HIRO stats & gaps
+  const hiroGap = computeSeriesGapStats(hiroRows.map((r) => Number(r.time_sec)));
+  const hiroSources: Record<string, number> = {};
+  let hiroLastUpdatedAtMs: number | null = null;
+  for (const r of hiroRows) {
+    const src = r.source || 'do-flow';
+    hiroSources[src] = (hiroSources[src] ?? 0) + 1;
+    const u = Number(r.updated_at ?? 0);
+    if (Number.isFinite(u) && u > 0 && (hiroLastUpdatedAtMs === null || u > hiroLastUpdatedAtMs)) {
+      hiroLastUpdatedAtMs = u;
+    }
+  }
+  const latestHiroRow = hiroRows.length > 0 ? hiroRows[hiroRows.length - 1]! : null;
+  const hiroStats: HealthOverviewResponse['hiro'] = {
+    totalPoints: hiroRows.length,
+    firstTimeSec: hiroRows.length > 0 ? Number(hiroRows[0]!.time_sec) : null,
+    lastTimeSec: latestHiroRow ? Number(latestHiroRow.time_sec) : null,
+    lastUpdatedAtMs: hiroLastUpdatedAtMs,
+    maxGapSec: hiroGap.maxGapSec,
+    gapsOver30sCount: hiroGap.gapsOver30sCount,
+    latestHiroAll: latestHiroRow ? Number(latestHiroRow.hiro_all) : null,
+    latestHiro0dte: latestHiroRow ? Number(latestHiroRow.hiro_0dte) : null,
+    sources: hiroSources,
   };
 
   const straddle = straddleRows.map((r) => ({
@@ -934,7 +1044,7 @@ export async function buildHealthOverview(
       const gex = gexByTicker.get(ticker);
       estimatedHeatmapCredits += Number(hm?.yhs_bucket_cnt ?? 0) || 0;
       if (gex && gex.total_gex_usd !== null && gex.total_gex_usd !== undefined) {
-        estimatedOpeningGexCredits += gex.source === 'yehangshe-live' ? 1 : 10;
+        estimatedOpeningGexCredits += estimateOpeningGexCredits(gex.source);
       }
       if (gex && gex.close_total_gex_usd !== null && gex.close_total_gex_usd !== undefined) {
         estimatedClosingGexCredits += 1;
@@ -1137,7 +1247,7 @@ export async function buildHealthOverview(
       return a.ticker < b.ticker ? -1 : 1;
     });
 
-  // Assemble 9-stream D1 -> R2 Watermarks
+  // Assemble 10-stream D1 -> R2 Watermarks
   const d1Watermarks: HealthD1StreamWatermark[] = D1_ARCHIVE_STREAMS.map((stream) => {
     const st = d1ArchiveState?.streams?.[stream];
     const rec = reconcile?.byStream?.[stream];
@@ -1173,6 +1283,7 @@ export async function buildHealthOverview(
   const totalD1RowsOnSelectedDate =
     totalBarsRowsSelected +
     skewbotStats.totalPoints +
+    hiroStats.totalPoints +
     totalStraddleSelected +
     dailyMappings.length +
     totalKeyLevelsSelected +
@@ -1365,15 +1476,22 @@ export async function buildHealthOverview(
         : `最大点间隔 ${maxGapSec ?? 0}s（>30s 断档 ${skewbotStats.gapsOver30sCount} 次），ATM Straddle ${totalStraddleSelected} 分钟点`,
   });
 
-  // 5. Heatmap & Opening/Closing GEX
+  // 5. Heatmap & Opening/Closing GEX (require Opening GEX only for daily 0DTE core tickers)
   const emptyHmCount = heatmapByTicker.filter((h) => h.bucketCount === 0).length;
   const gexCount = openingGexRows.length;
+  const expectOpeningGex = selectedDate !== todayEt || marketWin.clock.mins >= 9 * 60 + 35;
+  const coreDaily0dteTickers = trackedHeatmapTickers.filter((t) =>
+    DAILY_0DTE_HEATMAP_TICKERS.has(t),
+  );
+  const missingCoreOpeningGex = expectOpeningGex
+    ? coreDaily0dteTickers.filter((t) => gexByTicker.get(t)?.total_gex_usd == null)
+    : [];
   const hmStatus: HealthStatusLevel =
     totalHmRowsSelected === 0
       ? marketWin.isHeatmapWindow || selectedDate !== todayEt
         ? 'warn'
         : 'idle'
-      : emptyHmCount > 0 || gexCount < Math.min(trackedHeatmapTickers.length, heatmapByTicker.length)
+      : emptyHmCount > 0 || missingCoreOpeningGex.length > 0
         ? 'warn'
         : 'ok';
   checks.push({
@@ -1381,7 +1499,10 @@ export async function buildHealthOverview(
     label: 'Heatmap 5m & 开收盘 GEX',
     status: hmStatus,
     summary: `${heatmapByTicker.length - emptyHmCount}/${heatmapByTicker.length} 标的已采集 · Opening GEX ${gexCount} 条`,
-    detail: `当日写入 ${totalHmRowsSelected.toLocaleString()} 条分桶（估算 ${estimatedTotalCredits} credits）`,
+    detail:
+      missingCoreOpeningGex.length > 0
+        ? `核心 0DTE 缺开盘 GEX: ${missingCoreOpeningGex.join(', ')} · 当日分桶 ${totalHmRowsSelected.toLocaleString()} 条（约 ${estimatedTotalCredits} credits）`
+        : `当日写入 ${totalHmRowsSelected.toLocaleString()} 条分桶（估算 ${estimatedTotalCredits} credits）`,
   });
 
   // 6. D1 <-> R2 Ground Truth Reconcile
@@ -1406,21 +1527,23 @@ export async function buildHealthOverview(
       reconcile.missingInR2 > 0 ||
       reconcile.missingSha256 > 0 ||
       reconcile.unfinalizedHistorical > 0;
-    const onlyLiveMismatch = !reconcile.ok && !hasFatal && reconcile.mismatchedPartitions <= 2 && isLiveSession;
+    const onlyLiveDrift = isOnlyLiveSessionDrift(reconcile, todayEt, isLiveSession);
     const recStatus: HealthStatusLevel = reconcile.ok
       ? 'ok'
-      : hasFatal || !onlyLiveMismatch
-        ? hasFatal
-          ? 'error'
-          : 'warn'
-        : 'warn';
+      : hasFatal
+        ? 'error'
+        : onlyLiveDrift
+          ? 'ok'
+          : 'warn';
     checks.push({
       id: 'd1_r2_reconcile',
       label: 'D1 ↔ R2 Ground Truth 对账',
       status: recStatus,
-      summary: `${reconcile.matchedPartitions}/${reconcile.totalD1Partitions} 分区校验一致（缺 ${reconcile.missingInR2} · 差异 ${reconcile.mismatchedPartitions}）`,
-      detail: onlyLiveMismatch
-        ? '盘中实时写入与小时导出存在秒级正常差，将在整点/20:30 ET EOD 自动抹平。'
+      summary: onlyLiveDrift
+        ? `${reconcile.matchedPartitions}/${reconcile.totalD1Partitions} 分区一致（盘中 ${reconcile.mismatchedPartitions} 个活跃流正常增量中）`
+        : `${reconcile.matchedPartitions}/${reconcile.totalD1Partitions} 分区校验一致（缺 ${reconcile.missingInR2} · 差异 ${reconcile.mismatchedPartitions}）`,
+      detail: onlyLiveDrift
+        ? '历史分区 100% 校验一致（缺 0 · 缺 SHA-256 0 · 未终态 0）；当日盘中实时写入将在下轮整点与 20:30 ET EOD 自动抹平。'
         : `未终态历史分区 ${reconcile.unfinalizedHistorical} · 缺 SHA-256 ${reconcile.missingSha256}`,
     });
   }
@@ -1472,6 +1595,32 @@ export async function buildHealthOverview(
     detail: quotaError ?? 'WS 行情/NBBO/Flow 通道为 0 credits，消耗主要来自 Heatmap 5m 与开收盘 GEX。',
   });
 
+  // 9. HIRO 5s Continuity & Hedge Flow
+  const hiroStatus: HealthStatusLevel =
+    hiroStats.totalPoints === 0
+      ? selectedDate === todayEt && (marketWin.isRth || marketWin.isSpxCurbWindow)
+        ? 'warn'
+        : 'idle'
+      : hiroStats.gapsOver30sCount > 3 ||
+          (hiroStats.maxGapSec !== null && hiroStats.maxGapSec > 180)
+        ? 'warn'
+        : 'ok';
+  const fmtHiroMillions = (v: number | null) =>
+    v === null ? '--' : `${v >= 0 ? '+' : '-'}$${(Math.abs(v) / 1e6).toFixed(1)}M`;
+  checks.push({
+    id: 'hiro',
+    label: 'HIRO 5s 对冲流连续性',
+    status: hiroStatus,
+    summary:
+      hiroStats.totalPoints === 0
+        ? `${selectedDate} 暂无 HIRO 序列点`
+        : `${hiroStats.totalPoints.toLocaleString()} 点（All ${fmtHiroMillions(hiroStats.latestHiroAll)} · 0DTE ${fmtHiroMillions(hiroStats.latestHiro0dte)}）`,
+    detail:
+      hiroStats.totalPoints === 0
+        ? 'RTH 与 16:00–17:00 ET Curb 期间由 DO 5s 实时写入，或通过 R2 历史补录'
+        : `最大点间隔 ${hiroStats.maxGapSec ?? 0}s（>30s 断档 ${hiroStats.gapsOver30sCount} 次 · 源 ${Object.keys(hiroStats.sources).join(', ') || '--'}）`,
+  });
+
   const healthStatus = computeWorstLevel(checks.map((c) => c.status));
 
   const dailyTrend = [...availableDates]
@@ -1519,6 +1668,7 @@ export async function buildHealthOverview(
     r2Streams,
     barsBySymbol,
     skewbot: skewbotStats,
+    hiro: hiroStats,
     straddle,
     dailyMappings,
     keyLevels,

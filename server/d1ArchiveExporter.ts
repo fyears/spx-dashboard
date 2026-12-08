@@ -988,13 +988,14 @@ async function runWatermarkStream(
     const chunk = toProcess.slice(i, i + concurrency);
     const chunkOut = await Promise.all(
       chunk.map(async (item) => {
+        const finalized = isPartitionFinalized(spec.stream, item.part, opts.etClock);
         const fetched = await spec.fetchEntries(
           db,
           item.rawSym,
           item.part,
           opts.openMinuteCutoffSec,
         );
-        if (fetched.skippedCount > 0) {
+        if (fetched.skippedCount > 0 && !finalized) {
           addDeferredPartition(nextDeferred, item.rawSym, item.part);
         }
         if (fetched.entries.length === 0) {
@@ -1005,7 +1006,6 @@ async function runWatermarkStream(
           }
           return null;
         }
-        const finalized = isPartitionFinalized(spec.stream, item.part, opts.etClock);
         const w = await writeDeterministicArchiveBatch(
           deps.bucket,
           spec.stream,

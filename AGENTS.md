@@ -92,7 +92,7 @@
 | `docs/01`–`08` 增删文档标题或新开 `09+` 章节 | `docs/README.md` + `AGENTS.md` | 同步导航目录表与本文第 1 节“任务启动前必读索引” |
 
 ### 4.2 若修复了“已知审计问题”，如何回填
-在 [docs/01-architecture-overview.md](./docs/01-architecture-overview.md)、[docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) 与 [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) 中已明确标注了当前架构审计发现的已知问题（如 DO `pollOpeningDealerGexBatch` `10u` vs `1u`、DO Flow Pulse 缺少 `topGexNodes` 传参、`US_HOLIDAYS` 重复等；其中 `README.md` 同步与 `heatmapSchema.sql` 缺列已解决）。**一旦你在代码 PR 中解决了其中任意一项，请同步将其状态在对应文档中改为“已解决”并写明新行为。**
+在 [docs/01-architecture-overview.md](./docs/01-architecture-overview.md)、[docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) 与 [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) 中已明确标注了当前架构审计发现的已知问题（如 DO Flow Pulse 缺少 `topGexNodes` 传参、`US_HOLIDAYS` 重复等；其中 `README.md` 同步、`heatmapSchema.sql` 缺列、以及 DO `pollOpeningDealerGexBatch` `10u` vs `1u` 优先 `/live` 与 `no-0dte` 防空转均已解决）。**一旦你在代码 PR 中解决了其中任意一项，请同步将其状态在对应文档中改为“已解决”并写明新行为。**
 
 ---
 
