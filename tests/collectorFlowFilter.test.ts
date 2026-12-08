@@ -822,4 +822,286 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('isolates /v1/stream 4009 close & local egress cap from flow/Futu/Heatmap, auto-clears stale local cap, and polls heatmap with heatmap-only key', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-do-cap-isolation-'));
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    let fakeNowMs = Date.UTC(2026, 11, 7, 15, 36, 0); // 2026-12-07 10:36:00 EST (RTH)
+    Date.now = () => fakeNowMs;
+
+    const createCtx = (storageMap = new Map<string, unknown>()) => {
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-cap-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets() {
+          return [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+      return { ctx, waitBoot: () => blockPromise, storageMap };
+    };
+
+    const doInstances: Array<{ stopInMemoryIntervals: () => void }> = [];
+
+    try {
+      const masterSecret = 'cap-isolation-secret-1234';
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      await marketStore.init();
+      await marketStore.upsertAccount({
+        username: 'cap-user',
+        passwordHash: await hashPassword('pw-cap-99999', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-market-key-0001', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'SPY', 'QQQ'],
+          heatmapWatchlist: ['SPX'],
+        }),
+        updatedAt: fakeNowMs,
+      });
+
+      const d1 = marketStore.getD1Adapter();
+
+      // Test A: Stale local capTrippedReason from old 15 GiB limit auto-clears on boot for same ET date
+      const storageA = new Map<string, unknown>();
+      storageA.set('dailyStats', {
+        date: '2026-12-07',
+        activeSec: 43_570,
+        estEgressBytes: 16_108_214_757,
+        flowEgressBytes: 629_807_838,
+        d1RowsWritten: 34_464,
+        r2Puts: 6_252,
+        r2BytesWritten: 412_015_763,
+        nbboRowsArchived: 10_295_897,
+        flowRowsArchived: 2_810_830,
+        tickRowsArchived: 5_919_371,
+        futuBarsWritten: 2_929,
+        heatmapCreditsUsed: 528,
+        r2DroppedEntries: 0,
+        capTrippedReason: 'estEgressBytes >= 16106127360',
+      });
+      const envA = createCtx(storageA);
+      const doA = new MarketCollectorDO(envA.ctx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doA as unknown as { stopInMemoryIntervals: () => void });
+      await envA.waitBoot();
+
+      const statusA = (await (await doA.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(statusA.dailyStats.capTrippedReason, null, 'stale 15 GiB local cap must auto-clear under 100 GiB limit');
+      assert.equal(statusA.dailyStats.estEgressLimitBytes, 100 * 1024 * 1024 * 1024);
+      assert.equal(statusA.dailyStats.d1RowsLimit, 300_000);
+      assert.equal(statusA.dailyStats.r2PutsLimit, 40_000);
+      assert.equal(statusA.dailyStats.activeSecLimit, 90_000);
+      assert.equal(statusA.mode, 'active');
+
+      // Test B: Persisted Upstream 4009 cap on boot keeps stream paused-cap while DO stays active
+      const storageB = new Map<string, unknown>();
+      storageB.set('dailyStats', {
+        date: '2026-12-07',
+        activeSec: 1_000,
+        estEgressBytes: 21_474_836_480,
+        flowEgressBytes: 100_000,
+        d1RowsWritten: 1_000,
+        r2Puts: 100,
+        r2BytesWritten: 10_000,
+        nbboRowsArchived: 100,
+        flowRowsArchived: 100,
+        tickRowsArchived: 100,
+        futuBarsWritten: 0,
+        heatmapCreditsUsed: 12,
+        r2DroppedEntries: 0,
+        capTrippedReason: 'Upstream Yehangshe 4009 close: daily quota exceeded',
+      });
+      const envB = createCtx(storageB);
+      const doB = new MarketCollectorDO(envB.ctx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doB as unknown as { stopInMemoryIntervals: () => void });
+      await envB.waitBoot();
+      const statusB = (await (await doB.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(statusB.streamWsState, 'paused-cap');
+      assert.equal(statusB.mode, 'active');
+      assert.equal(statusB.dailyStats.capTrippedReason, 'Upstream Yehangshe 4009 close: daily quota exceeded');
+
+      // Test C: Runtime WebSocket close code 4009 pauses ONLY /v1/stream, leaves flowWs/Heatmap/Futu running, and clears on next ET day
+      const listenersByKind: Record<string, Map<string, Array<(ev: unknown) => void>>> = {
+        stream: new Map(),
+        flow: new Map(),
+      };
+      let streamConnectCount = 0;
+      let flowConnectCount = 0;
+      let flowClosed = false;
+      let heatmapPolls = 0;
+
+      const makeMockWs = (kind: 'stream' | 'flow') => ({
+        accept() {},
+        send() {},
+        close() {
+          if (kind === 'flow') flowClosed = true;
+        },
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const map = listenersByKind[kind]!;
+          const arr = map.get(type) ?? [];
+          arr.push(fn);
+          map.set(type, arr);
+        },
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://stream.yehangshe.com/v1/stream') {
+          streamConnectCount += 1;
+          listenersByKind.stream = new Map();
+          return { status: 101, webSocket: makeMockWs('stream'), text: async () => '' } as unknown as Response;
+        }
+        if (url === 'https://stream.yehangshe.com/v1/flow/stream') {
+          flowConnectCount += 1;
+          listenersByKind.flow = new Map();
+          return { status: 101, webSocket: makeMockWs('flow'), text: async () => '' } as unknown as Response;
+        }
+        if (url.startsWith('https://api.yehangshe.com/v1/derived/heatmap/')) {
+          heatmapPolls += 1;
+          return Response.json({
+            data: {
+              ticker: 'SPX',
+              generated_at: '2026-12-07T15:35:00Z',
+              session_date_et: '2026-12-07',
+              spot_usd: 7225,
+              cells: [{ expiration: '2026-12-07', strike_usd: 7225, net_dealer_gex_usd: 1_000_000 }],
+            },
+          });
+        }
+        if (url.startsWith('https://api.yehangshe.com/v1/derived/dealer-gex/')) {
+          return new Response(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'none' } }), { status: 404 });
+        }
+        if (url.startsWith('https://api.yehangshe.com/v1/stocks/index-price/')) {
+          return Response.json({ data: { price: 7225, as_of: '2026-12-07T15:36:00Z' } });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const envC = createCtx();
+      const doC = new MarketCollectorDO(envC.ctx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doC as unknown as { stopInMemoryIntervals: () => void });
+      await envC.waitBoot();
+
+      const internalC = doC as unknown as {
+        ensureScheduleState: (allowSleep?: boolean) => Promise<void>;
+        onFast5sTick: () => Promise<void>;
+        onSlow60sTick: () => Promise<void>;
+        reconnectActiveStreamsIfDue: (now: number, win: unknown) => void;
+        checkDoWideSafetyCaps: () => string | null;
+        checkStreamEgressCap: () => string | null;
+        dailyStats: { estEgressBytes: number; capTrippedReason: string | null };
+        streamRetryAfterMs: number;
+      };
+
+      const waitFor = async (cond: () => boolean, label: string) => {
+        for (let i = 0; i < 60; i++) {
+          if (cond()) return;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        throw new Error(`Timed out waiting for: ${label}`);
+      };
+
+      await internalC.ensureScheduleState(true);
+      await waitFor(
+        () => streamConnectCount === 1 && flowConnectCount === 1 && (listenersByKind.stream?.get('message')?.length ?? 0) > 0 && (listenersByKind.flow?.get('message')?.length ?? 0) > 0,
+        'initial stream & flow WS attach',
+      );
+      assert.equal(streamConnectCount, 1);
+      assert.equal(flowConnectCount, 1);
+
+      for (const fn of listenersByKind.stream!.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'hello' }) });
+      }
+      for (const fn of listenersByKind.flow!.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'hello' }) });
+      }
+
+      // Close /v1/stream with code 4009
+      for (const fn of listenersByKind.stream!.get('close') ?? []) {
+        fn({ code: 4009, reason: 'daily 20 GB limit' });
+      }
+
+      const statusAfter4009 = (await (await doC.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(statusAfter4009.streamWsState, 'paused-cap');
+      assert.equal(statusAfter4009.flowWsState, 'connected', 'flow WS must remain connected on 4009');
+      assert.equal(statusAfter4009.mode, 'active', 'DO must remain active on stream 4009');
+      assert.equal(flowClosed, false, '4009 must NOT close flow WS or call enterSleepMode');
+      assert.equal(internalC.streamRetryAfterMs, 0, '4009 must NOT schedule stream retry backoff');
+      assert.equal(internalC.checkDoWideSafetyCaps(), null, 'DO-wide cap must not trip on 4009');
+
+      // Watchdog + 5s tick + 60s tick must NOT reconnect /v1/stream, MUST continue Heatmap polling
+      await internalC.ensureScheduleState(true);
+      await internalC.onFast5sTick();
+      await internalC.onSlow60sTick();
+      assert.equal(streamConnectCount, 1, '/v1/stream must stay paused for rest of ET date');
+      assert.equal(heatmapPolls, 1, 'Heatmap polling must continue when only /v1/stream is capped');
+
+      // Test D: Local estEgressBytes >= 100 GiB cap also isolates cleanly to /v1/stream without sleeping DO
+      fakeNowMs = Date.UTC(2026, 11, 8, 15, 36, 0); // Next ET trading day 2026-12-08
+      await internalC.ensureScheduleState(true);
+      await waitFor(
+        () => streamConnectCount === 2 && (listenersByKind.stream?.get('message')?.length ?? 0) > 0,
+        'next-day stream WS resume',
+      );
+      assert.equal(streamConnectCount, 2, 'stream must auto-resume on next ET trading day');
+      for (const fn of listenersByKind.stream!.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'hello' }) });
+      }
+      internalC.dailyStats.estEgressBytes = 100 * 1024 * 1024 * 1024;
+      await internalC.onFast5sTick();
+      const statusLocalCap = (await (await doC.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(statusLocalCap.streamWsState, 'paused-cap');
+      assert.equal(statusLocalCap.mode, 'active');
+      assert.equal(statusLocalCap.flowWsState, 'connected');
+
+      // Test E: onSlow60sTick polls Heatmap/GEX when only yehangsheHeatmapKey (no yehangsheKey) is set
+      const hmOnlyStore = new SqliteMarketStore(join(dir, 'market-hm-only.db'));
+      await hmOnlyStore.init();
+      await hmOnlyStore.upsertAccount({
+        username: 'hm-only-user',
+        passwordHash: await hashPassword('pw-hm-99999', 10_000),
+        yehangsheKeyEnc: null,
+        yehangsheHeatmapKeyEnc: await encryptSecret('yhs-heatmap-only-0001', masterSecret),
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({ spotWatchlist: ['SPX'], heatmapWatchlist: ['SPX'] }),
+        updatedAt: fakeNowMs,
+      });
+      const envE = createCtx();
+      const doE = new MarketCollectorDO(envE.ctx, {
+        DB: hmOnlyStore.getD1Adapter(),
+        ACCOUNT_SECRET: masterSecret,
+      } as CollectorDoEnv);
+      doInstances.push(doE as unknown as { stopInMemoryIntervals: () => void });
+      await envE.waitBoot();
+      heatmapPolls = 0;
+      await (doE as unknown as { onSlow60sTick: () => Promise<void> }).onSlow60sTick();
+      assert.equal(heatmapPolls, 1, 'Heatmap must poll when only yehangsheHeatmapKey is configured');
+    } finally {
+      for (const inst of doInstances) {
+        inst.stopInMemoryIntervals();
+      }
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

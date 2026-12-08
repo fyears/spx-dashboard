@@ -1237,8 +1237,14 @@ export async function buildHealthOverview(
     const r2Pct = Math.round((ds.r2Puts / Math.max(1, ds.r2PutsLimit)) * 100);
     const maxPct = Math.max(egressPct, d1Pct, r2Pct);
     const dropped = ds.r2DroppedEntries ?? 0;
+    const isStreamOnlyCap =
+      typeof ds.capTrippedReason === 'string' &&
+      (ds.capTrippedReason.startsWith('estEgressBytes') ||
+        ds.capTrippedReason.startsWith('Upstream Yehangshe 4009'));
     const capStatus: HealthStatusLevel = ds.capTrippedReason
-      ? 'error'
+      ? isStreamOnlyCap
+        ? 'warn'
+        : 'error'
       : dropped > 0 || maxPct >= 80
         ? 'warn'
         : 'ok';
@@ -1247,10 +1253,15 @@ export async function buildHealthOverview(
       label: 'DO 安全配额熔断与丢包',
       status: capStatus,
       summary: ds.capTrippedReason
-        ? `触发熔断: ${ds.capTrippedReason}`
+        ? isStreamOnlyCap
+          ? `仅 /v1/stream 熔断: ${ds.capTrippedReason}`
+          : `触发熔断: ${ds.capTrippedReason}`
         : `Egress ${egressPct}% · D1 ${d1Pct}% · R2 PUT ${r2Pct}%`,
-      detail:
-        dropped > 0
+      detail: ds.capTrippedReason
+        ? isStreamOnlyCap
+          ? '仅暂停 /v1/stream 至次日；Heatmap、/v1/flow/stream 与 Futu 同步仍继续运行。'
+          : `触发全实例保护熔断（丢包 ${dropped} 条），今日 R2 PUT ${ds.r2Puts}/${ds.r2PutsLimit}，D1 写 ${ds.d1RowsWritten}/${ds.d1RowsLimit}。`
+        : dropped > 0
           ? `今日 R2 重试队列溢出丢弃 ${dropped} 条`
           : `今日 R2 PUT ${ds.r2Puts}/${ds.r2PutsLimit}，D1 写 ${ds.d1RowsWritten}/${ds.d1RowsLimit}，无熔断`,
     });

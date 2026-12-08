@@ -567,10 +567,10 @@ function renderStorageQuotaPanel(data: HealthOverviewResponse): void {
     limitsHtml = `
       <div class="h-metric-box">
         <div class="h-metric-title">DO 今日安全水位线 (${escapeHtml(stats.date)})</div>
-        ${formatPctBar('Active 时长 (上限 86,400s)', stats.activeSec, stats.activeSecLimit, `${Math.round(stats.activeSec)}s`)}
-        ${formatPctBar('/v1/stream 流量 (上限 15 GB)', stats.estEgressBytes, stats.estEgressLimitBytes, formatBytes(stats.estEgressBytes))}
-        ${formatPctBar('D1 写入行数 (上限 80,000)', stats.d1RowsWritten, stats.d1RowsLimit, stats.d1RowsWritten.toLocaleString())}
-        ${formatPctBar('R2 Class A PUT (上限 25,000)', stats.r2Puts, stats.r2PutsLimit, stats.r2Puts.toLocaleString())}
+        ${formatPctBar(`Active 时长 (上限 ${stats.activeSecLimit.toLocaleString()}s)`, stats.activeSec, stats.activeSecLimit, `${Math.round(stats.activeSec)}s`)}
+        ${formatPctBar(`/v1/stream 解压流量 (上限 ${formatBytes(stats.estEgressLimitBytes)})`, stats.estEgressBytes, stats.estEgressLimitBytes, formatBytes(stats.estEgressBytes))}
+        ${formatPctBar(`D1 写入行数 (上限 ${stats.d1RowsLimit.toLocaleString()})`, stats.d1RowsWritten, stats.d1RowsLimit, stats.d1RowsWritten.toLocaleString())}
+        ${formatPctBar(`R2 Class A PUT (上限 ${stats.r2PutsLimit.toLocaleString()})`, stats.r2Puts, stats.r2PutsLimit, stats.r2Puts.toLocaleString())}
         <div class="h-kv-row"><span>/v1/flow/stream 观测流量</span><strong>${formatBytes(stats.flowEgressBytes ?? 0)}</strong></div>
         <div class="h-kv-row"><span>R2 重试溢出丢包</span><strong>${stats.r2DroppedEntries ?? 0}</strong></div>
       </div>

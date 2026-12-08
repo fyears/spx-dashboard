@@ -186,10 +186,10 @@ interface DailyCollectorStats {
 }
 
 const DAILY_LIMITS = {
-  activeSecLimit: 86_400,
-  estEgressLimitBytes: 15 * 1024 * 1024 * 1024, // 15 GB safety margin under Yehangshe 20 GB/day
-  d1RowsLimit: 80_000,
-  r2PutsLimit: 25_000,
+  activeSecLimit: 90_000,
+  estEgressLimitBytes: 100 * 1024 * 1024 * 1024, // 100 GiB uncompressed JSON runaway guard (upstream 4009 meters 20 GB compressed wire bytes)
+  d1RowsLimit: 300_000,
+  r2PutsLimit: 40_000,
 } as const;
 
 const VALID_CHANNELS = new Set(['ticks', 'skewbot', 'flow', 'heatmap', 'status']);
@@ -202,9 +202,9 @@ const FUTU_REST_SYNC_INTERVAL_MS = 5 * 60_000;
 const R2_RETRY_BACKOFF_MS = 15_000;
 const MAX_R2_RETRY_ENTRIES = 100_000;
 const MAX_R2_RETRY_BYTES = 16 * 1024 * 1024;
-const R2_EARLY_FLUSH_STREAM_ENTRIES = 50_000;
+const R2_EARLY_FLUSH_STREAM_ENTRIES = 60_000;
 const R2_EARLY_FLUSH_STREAM_BYTES = 10 * 1024 * 1024;
-const R2_EARLY_FLUSH_TICKER_ENTRIES = 12_000;
+const R2_EARLY_FLUSH_TICKER_ENTRIES = 40_000;
 const R2_EARLY_FLUSH_TICKER_BYTES = 3 * 1024 * 1024;
 const R2_EARLY_FLUSH_TARGET_STREAM_BYTES = 6 * 1024 * 1024;
 const SPX0DTE_FLOW_DEDUPE_TTL_MS = 5 * 60_000;
@@ -513,6 +513,7 @@ export class MarketCollectorDO {
   private slowFlushTimer: ReturnType<typeof setInterval> | null = null;
   private activeLoopTickAtMs = 0;
   private dailyStats: DailyCollectorStats = emptyDailyStats(formatEtDate(Date.now()));
+  private streamCapTrippedReason: string | null = null;
 
   // Outbound WS handles
   private streamWs: WebSocket | null = null;
@@ -668,6 +669,20 @@ export class MarketCollectorDO {
           r2DroppedEntries: Number(savedStats.r2DroppedEntries) || 0,
         };
         this.flowEgressBytes = Math.max(this.flowEgressBytes, this.dailyStats.flowEgressBytes);
+        if (MarketCollectorDO.isUpstreamStream4009Reason(savedStats.capTrippedReason)) {
+          this.streamCapTrippedReason = savedStats.capTrippedReason!;
+          this.dailyStats.capTrippedReason = savedStats.capTrippedReason!;
+          this.streamWsState = 'paused-cap';
+          this.streamWsDetail = `Daily /v1/stream cap reached: ${savedStats.capTrippedReason}`.slice(0, 140);
+        } else {
+          const activeCap = this.checkDoWideSafetyCaps() ?? this.checkStreamEgressCap();
+          this.dailyStats.capTrippedReason = activeCap;
+          if (activeCap && activeCap.startsWith('estEgressBytes')) {
+            this.streamCapTrippedReason = activeCap;
+            this.streamWsState = 'paused-cap';
+            this.streamWsDetail = `Daily /v1/stream cap reached: ${activeCap}`.slice(0, 140);
+          }
+        }
       } else {
         this.dailyStats = emptyDailyStats(todayEt);
       }
@@ -729,6 +744,15 @@ export class MarketCollectorDO {
       void this.persistDailyStatsHistorySnapshot(prevSnapshot);
     }
     this.dailyStats = emptyDailyStats(etDate);
+    this.streamCapTrippedReason = null;
+    if (this.streamWsState === 'paused-cap') {
+      this.streamWsState = 'sleeping';
+      this.streamWsDetail = 'Daily cap reset';
+    }
+    if (this.flowWsState === 'paused-cap') {
+      this.flowWsState = 'sleeping';
+      this.flowWsDetail = 'Daily cap reset';
+    }
     this.flowEgressBytes = 0;
     this.streamEgressBytes = 0;
     this.nbboBook.clear();
@@ -904,13 +928,21 @@ export class MarketCollectorDO {
     }
   }
 
-  private checkDailySafetyCaps(): string | null {
-    if (this.dailyStats.capTrippedReason) return this.dailyStats.capTrippedReason;
-    if (this.dailyStats.activeSec >= DAILY_LIMITS.activeSecLimit) {
-      return `activeSec >= ${DAILY_LIMITS.activeSecLimit}`;
-    }
+  private static isUpstreamStream4009Reason(reason: string | null | undefined): boolean {
+    return typeof reason === 'string' && reason.startsWith('Upstream Yehangshe 4009');
+  }
+
+  private checkStreamEgressCap(): string | null {
+    if (this.streamCapTrippedReason) return this.streamCapTrippedReason;
     if (this.dailyStats.estEgressBytes >= DAILY_LIMITS.estEgressLimitBytes) {
       return `estEgressBytes >= ${DAILY_LIMITS.estEgressLimitBytes}`;
+    }
+    return null;
+  }
+
+  private checkDoWideSafetyCaps(): string | null {
+    if (this.dailyStats.activeSec >= DAILY_LIMITS.activeSecLimit) {
+      return `activeSec >= ${DAILY_LIMITS.activeSecLimit}`;
     }
     if (this.dailyStats.d1RowsWritten >= DAILY_LIMITS.d1RowsLimit) {
       return `d1RowsWritten >= ${DAILY_LIMITS.d1RowsLimit}`;
@@ -921,14 +953,24 @@ export class MarketCollectorDO {
     return null;
   }
 
+  private applyStreamCapPause(reason: string): void {
+    this.streamCapTrippedReason = reason;
+    this.dailyStats.capTrippedReason = this.checkDoWideSafetyCaps() ?? reason;
+    this.streamWsState = 'paused-cap';
+    this.streamWsDetail = `Daily /v1/stream cap reached: ${reason}`.slice(0, 140);
+    this.streamRetryAfterMs = 0;
+    this.closeStreamWs(this.streamWsDetail);
+  }
+
   private buildStatusResponse(): CollectorStatusResponse {
     const now = Date.now();
     const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
     this.resetDailyStatsIfNeeded(win.clock.dateStr);
+    const doWideCap = this.checkDoWideSafetyCaps();
     const mode: CollectorStatusResponse['mode'] =
       now < this.forceWakeUntilMs
         ? 'force-awake'
-        : win.shouldBeAwake && !this.dailyStats.capTrippedReason
+        : win.shouldBeAwake && !doWideCap
           ? 'active'
           : 'sleeping';
 
@@ -1051,15 +1093,30 @@ export class MarketCollectorDO {
     const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
     this.resetDailyStatsIfNeeded(win.clock.dateStr);
 
-    const capReason = this.checkDailySafetyCaps();
-    if (capReason) {
-      this.dailyStats.capTrippedReason = capReason;
+    const doCapReason = this.checkDoWideSafetyCaps();
+    if (doCapReason) {
+      this.dailyStats.capTrippedReason = doCapReason;
       this.streamWsState = 'paused-cap';
-      this.streamWsDetail = `Daily cap reached: ${capReason}`;
+      this.streamWsDetail = `Daily cap reached: ${doCapReason}`;
       this.flowWsState = 'paused-cap';
-      this.flowWsDetail = `Daily cap reached: ${capReason}`;
+      this.flowWsDetail = `Daily cap reached: ${doCapReason}`;
       await this.enterSleepMode(now, win.clock.dateStr);
       return;
+    }
+
+    const streamCapReason = this.checkStreamEgressCap();
+    if (streamCapReason) {
+      this.applyStreamCapPause(streamCapReason);
+    } else if (this.dailyStats.capTrippedReason) {
+      this.dailyStats.capTrippedReason = null;
+      if (this.streamWsState === 'paused-cap') {
+        this.streamWsState = 'sleeping';
+        this.streamWsDetail = 'Cap cleared';
+      }
+      if (this.flowWsState === 'paused-cap') {
+        this.flowWsState = 'sleeping';
+        this.flowWsDetail = 'Cap cleared';
+      }
     }
 
     const useYehangshe = win.isYehangsheHours || now < this.forceWakeUntilMs;
@@ -1083,15 +1140,19 @@ export class MarketCollectorDO {
     if (useYehangshe) {
       this.closeFutuWs('Yehangshe window active');
       if (!this.yehangsheApiKey) {
-        this.streamWsState = 'paused-auth';
-        this.streamWsDetail = 'Missing Yehangshe API Key';
+        if (!streamCapReason) {
+          this.streamWsState = 'paused-auth';
+          this.streamWsDetail = 'Missing Yehangshe API Key';
+        }
         this.flowWsState = 'paused-auth';
         this.flowWsDetail = 'Missing Yehangshe API Key';
       } else {
-        if (!this.streamWs && now >= this.streamRetryAfterMs) {
-          void this.connectYehangsheStream(win.isRth, win.clock.dateStr);
-        } else if (this.streamWs && this.streamWsState === 'connected') {
-          this.syncYehangsheRthOptionSubscriptions(win.isRth, win.clock.dateStr);
+        if (!streamCapReason) {
+          if (!this.streamWs && now >= this.streamRetryAfterMs) {
+            void this.connectYehangsheStream(win.isRth, win.clock.dateStr);
+          } else if (this.streamWs && this.streamWsState === 'connected') {
+            this.syncYehangsheRthOptionSubscriptions(win.isRth, win.clock.dateStr);
+          }
         }
 
         if (win.isRth) {
@@ -1178,6 +1239,7 @@ export class MarketCollectorDO {
       if (
         !this.streamWs &&
         !this.streamConnecting &&
+        !this.checkStreamEgressCap() &&
         this.streamWsState !== 'paused-cap' &&
         this.streamWsState !== 'paused-auth' &&
         now >= this.streamRetryAfterMs
@@ -1255,7 +1317,9 @@ export class MarketCollectorDO {
   }
 
   private async connectYehangsheStream(isRth: boolean, etDate: string): Promise<void> {
-    if (!this.yehangsheApiKey || this.streamWs || this.streamConnecting) return;
+    if (!this.yehangsheApiKey || this.streamWs || this.streamConnecting || this.checkStreamEgressCap()) {
+      return;
+    }
     this.streamConnecting = true;
     this.streamWsState = 'connecting';
     this.streamWsDetail = 'Connecting /v1/stream...';
@@ -1317,7 +1381,12 @@ export class MarketCollectorDO {
         if (flushed.length > 0) {
           void this.persistAggregatedBars(flushed, 'yehangshe-ws-1m');
         }
-        if (this.streamWsState !== 'sleeping' && this.streamWsState !== 'paused-cap') {
+        if (closeEv.code === 4009) {
+          this.applyStreamCapPause(
+            `Upstream Yehangshe 4009 close: ${closeEv.reason || 'daily 20 GB compressed egress reached'}`,
+          );
+          void this.ctx.storage.put('dailyStats', this.dailyStats);
+        } else if (this.streamWsState !== 'sleeping' && this.streamWsState !== 'paused-cap') {
           this.streamWsState = 'disconnected';
           this.streamWsDetail = `Closed (${closeEv.code || 1006}) ${closeEv.reason || ''}`.trim();
           const backoffMs = Math.min(60_000, 2000 * Math.pow(2, this.streamConnectAttempt++));
@@ -1477,8 +1546,9 @@ export class MarketCollectorDO {
       if (code === '4409' || text.includes('4409')) {
         this.streamRetryAfterMs = Date.now() + 30_000;
       } else if (code === '4009' || text.includes('4009')) {
-        this.dailyStats.capTrippedReason = `Upstream Yehangshe 4009 cap: ${text}`;
-        this.streamWsState = 'paused-cap';
+        this.applyStreamCapPause(`Upstream Yehangshe 4009 cap: ${text}`);
+        void this.ctx.storage.put('dailyStats', this.dailyStats);
+        this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
       }
       return;
     }
@@ -2177,14 +2247,26 @@ export class MarketCollectorDO {
   private async onFast5sTick(): Promise<void> {
     const now = Date.now();
     const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
-    if (!win.shouldBeAwake || this.checkDailySafetyCaps()) {
+    if (!win.shouldBeAwake || this.checkDoWideSafetyCaps()) {
       await this.ensureScheduleState(true);
       return;
     }
 
+    const streamCapReason = this.checkStreamEgressCap();
+    if (streamCapReason && this.streamWsState !== 'paused-cap') {
+      this.applyStreamCapPause(streamCapReason);
+      void this.ctx.storage.put('dailyStats', this.dailyStats);
+      this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+    }
+
     this.reconnectActiveStreamsIfDue(now, win);
 
-    if (win.isYehangsheHours && win.isRth && this.streamWsState === 'connected') {
+    if (
+      win.isYehangsheHours &&
+      win.isRth &&
+      !streamCapReason &&
+      this.streamWsState === 'connected'
+    ) {
       this.syncYehangsheRthOptionSubscriptions(true, win.clock.dateStr);
     }
 
@@ -2709,7 +2791,7 @@ export class MarketCollectorDO {
     win: UsMarketWindowState,
     force = false,
   ): Promise<void> {
-    if (this.futuRestSyncInFlight || this.checkDailySafetyCaps()) return;
+    if (this.futuRestSyncInFlight || this.checkDoWideSafetyCaps()) return;
     if (!this.hasFutuOAuth) {
       this.futuRestSyncState = 'paused-auth';
       this.futuRestSyncDetail = 'Futu OAuth 未授权';
@@ -2833,10 +2915,11 @@ export class MarketCollectorDO {
     if (win.isRth) {
       await this.recordAtmStraddleMinute(now, win.clock.dateStr);
     }
-    if (win.isHeatmapWindow && this.yehangsheApiKey) {
+    const hasHeatmapOrMarketKey = Boolean(this.yehangsheHeatmapKey || this.yehangsheApiKey);
+    if (win.isHeatmapWindow && hasHeatmapOrMarketKey) {
       await this.pollStaggeredHeatmaps(now);
     }
-    if (win.isYehangsheHours && this.yehangsheApiKey) {
+    if (win.isYehangsheHours && hasHeatmapOrMarketKey) {
       if (win.clock.mins >= 9 * 60 + 32 && win.clock.mins <= 16 * 60 + 15) {
         await this.pollOpeningDealerGexBatch(win.clock.dateStr);
       }

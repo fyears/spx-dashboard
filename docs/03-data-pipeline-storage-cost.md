@@ -33,7 +33,7 @@
 
 | 存储层 | 物理位置 / 键名 / 表名 | 写入与维护周期 | 对应存储信息与用途 | 是否进 Ground Truth / 可重建性 |
 | --- | --- | --- | --- | --- |
-| **R2 Bronze 原始着陆流** | `{nbbo,flow,ticks,heatmap,skewbot}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`（含早期无 ticker 旧前缀只读兼容） | DO 每 **5 分钟**全量刷写；单标的超 **3 MiB / 12,000 行**或整条流达 **10 MiB / 50,000 行**时按分标的选择性提前刷重队列至 6 MiB 目标以下，逐标的串行 PUT（失败 15s 退避、上限 100k 行 / 16 MiB） | DO 流式采集第一现场原始批次（`layer='raw'`，只增不删）；其中 `nbbo/flow/ticks` 会被定期融合进 `curated/`；`heatmap/skewbot` 原始片作流式审计备份（完整分析改读 `heatmap_buckets` / `skewbot_points`） | **原始着陆层，非最终收敛查询入口** |
+| **R2 Bronze 原始着陆流** | `{nbbo,flow,ticks,heatmap,skewbot}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`（含早期无 ticker 旧前缀只读兼容） | DO 每 **5 分钟**全量刷写；单标的超 **3 MiB / 40,000 行**或整条流达 **10 MiB / 60,000 行**时按分标的选择性提前刷重队列至 6 MiB 目标以下，逐标的串行 PUT（失败 15s 退避、上限 100k 行 / 16 MiB） | DO 流式采集第一现场原始批次（`layer='raw'`，只增不删）；其中 `nbbo/flow/ticks` 会被定期融合进 `curated/`；`heatmap/skewbot` 原始片作流式审计备份（完整分析改读 `heatmap_buckets` / `skewbot_points`） | **原始着陆层，非最终收敛查询入口** |
 | **D1 / SQLite 业务热表（8 张表 → 9 条流）** | `DB`: `bars`, `daily_mappings`, `atm_straddle_1m`, `skewbot_points`, `key_levels`, `instruments`<br>`HEATMAP_DB`: `heatmap_buckets`, `opening_dealer_gex`<br>（Node 模式对应本地 `data/market.db` 与 `data/heatmap.db`） | 实时在线低延迟读写（`bars`/`skewbot_points` 30s 刷盘；`atm_straddle` 60s；`heatmap` 5m 边界压缩存储；Futu EOD 日线/映射） | 支撑前端主图、`/skewbot`、Heatmap、Key Levels、跨标的反算实时 API 查询的热数据库 | **可随时通过 [`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 从 R2 9 流强制校 SHA-256 无损重建** |
 | **D1 `kv_store` 运行态控制键** | `r2_d1_archive_state_v1`, `r2_raw_compaction_state_v1`, `r2_ground_truth_reconcile_v1`, `r2_ground_truth_manifest_v1`, `collector_daily_stats_history_v1`<br>`futu_oauth_pending:{state}`, `yhs_ws_lease[:<scopeHash>]` | 每次 Cron 导出/融合/对账更新游标与摘要；DO 每 5m / 换日 / 休眠滚动写入近 60 日 `dailyStats` 历史快照；OAuth PKCE / YHS WS 租约锁 | 分页游标（`resumeCursor`）、`deferredPartitions`、旧日级已清理记录、最近对账 JSON、60 日 DO 配额/Credit 历史账单、临时 OAuth/WS 租约控制状态 | **纯运行时控制态，严禁导出到 R2** |
 | **D1 账号与审计限流表（3 张安全表）** | `DB.accounts`<br>`VISITS_DB.visit_hourly`, `VISITS_DB.auth_rate_limit`<br>（Node 对应 `data/visits.db`） | 登录、改密、绑定凭证、访问 `/visits` 或触发防爆破计数时实时更新 | PBKDF2 密码哈希与 AES-256-GCM 私钥密文、`WITHOUT ROWID` UTC 整点访客统计、IP/全局登录锁定期 | **涉密或运维安全审计表，严禁导出到 R2** |
@@ -153,7 +153,7 @@ flowchart LR
 | --- | --- | --- |
 | **DO 快定时器 (`onFast5sTick`)** | `5s` | 累计 `dailyStats.activeSec`；调 `reconnectActiveStreamsIfDue` 检查并 5s 级触发活跃窗口 WS 重连；检查期权中心行权价；从 `nbboBook`（45s 报价新鲜度）+ 60s `recentFlowEvents`（清理 5m `seenSpx0dteFlowByAggId`）计算 Skewbot Frame，写 `pendingD1Skewbot`、`skewbot` R2 缓冲并广播；更新 `flowPulseGenerations`（保留 16m / 180 帧）计算并广播 Flow Pulse |
 | **DO D1 刷盘器 (`flushD1Batches`)** | `30s` | 将 `WsBarAggregator` 中到期闭合并含 `dirty` 开盘分钟的 1m K 线写入 D1 `bars`；将 `pendingD1Skewbot` 批量写入 D1 `skewbot_points` |
-| **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① RTH 每分钟采集 1 条 `SPX` ATM Straddle 写入 `atm_straddle_1m`；② Heatmap 窗口按 5m 边界轮询 12 标的（并发 4）；③ `09:32–16:15` / `16:00–16:08` 补开收盘 GEX；④ 每 `5 分钟` 触发一次 `syncFutuRestIfDue`；⑤ 每 `5 分钟`全量刷写 R2（平时仅当单标的达 `3 MiB / 12,000 行`或全流达 `10 MiB / 50,000 行`时选择性重排刷出重队列）；⑥ 持久化 `dailyStats` 并广播 `status` |
+| **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① RTH 每分钟采集 1 条 `SPX` ATM Straddle 写入 `atm_straddle_1m`；② Heatmap 窗口按 5m 边界轮询 12 标的（并发 4，兼容独立 `yehangsheHeatmapKey`）；③ `09:32–16:15` / `16:00–16:08` 补开收盘 GEX；④ 每 `5 分钟` 触发一次 `syncFutuRestIfDue`；⑤ 每 `5 分钟`全量刷写 R2（平时仅当单标的达 `3 MiB / 40,000 行`或全流达 `10 MiB / 60,000 行`时选择性重排刷出重队列）；⑥ 持久化 `dailyStats` 并广播 `status` |
 | **DO Alarm 看门狗** | 活跃 `60s` / 休眠至开盘前 2m | 活跃态每 60s 续约一次 `setAlarm(now + 60_000)` 防止 DO 意外回收；休眠态设置下一 `03:58 ET`（或有 Futu OAuth 时的 `19:58 ET`）精确唤醒 |
 | **Worker Cron / Node 15m 周期调度** | `*/15 * * * *`（[`wrangler.example.toml`](../wrangler.example.toml) & [`runGroundTruthCronCycle`](../server/archiveApi.ts)） | 每次触发做三件事：<br>1. `POST https://collector/internal/watchdog`：兜底唤醒/校验 DO 调度状态。<br>2. `runHourlyD1ArchiveIfDue()`：每小时 `:15` 分运行 **9 流** D1→R2 导出（回填批上限 `BACKLOG_MAX_PARTITIONS=80`）；触发每日 `20:30 ET` EOD 终态化扫描（回扫近 3 天历史分区打标 `finalized='true'`）；若上轮留下积压（`fullRunActive`/`resumeCursor`），在 `:30/:45/:00` 自动续跑，否则跳过。<br>3. `runRawCompactionIfDue()` + 自动 `reconcileD1WithR2()` & `writeGroundTruthManifest()`：仅当 D1 未完成重度回填（`!fullRunActive && done && partitionsWritten < 80`）让位，正常 RTH 导出（约 55 分区）同步推进，以**Worker Isolate 隔离调度**执行按小时流式/时间切片融合（将 `nbbo`/`flow`/`ticks` 合并至 `curated/{stream}/{TICKER}/{DATE}/{HH}/`）、对账全量分区并更新 `_manifests/ground-truth-latest.json` |
 
@@ -198,7 +198,7 @@ flowchart LR
 
 #### A. Bronze 原始流式着陆层（5 个 Append-Only 前缀，[`server/r2Archive.ts`](../server/r2Archive.ts)）
 对象 Key 格式：`{stream}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`，附加元数据 `schema_version='2'`, `layer='raw'`, `sha256`。
-- **分标的选择性提前刷盘与无损重试机制**（[`server/collectorDo.ts`](../server/collectorDo.ts) & [`server/r2Archive.ts`](../server/r2Archive.ts)）：DO 按 `(stream, ticker)` 维护独立归档队列 `archiveQueues`；5 分钟定时/强制刷盘统一清空全流，而在高频 RTH 突发仅当单标队列达 **`3 MiB / 12,000 行`** 或整条流达 **`10 MiB / 50,000 行`** 时，才以 `selective = true` **仅将超标重标的队列按大到小串行上传至 R2（压回 `6 MiB` 目标以下，每次只压缩上传 1 个标的以控制 128 MiB DO 峰值内存）**，免除对低流量标的制造无谓碎片与 PUT 风暴（批工具 `writePartitionedArchiveBatch` 并发度亦收紧至 `2`）。当 R2 `put` 失败时，仅将失败标的批次插回各自队列头部并进入 `15s` 退避（全流重试上限 **`100,000` 条 / `16 MiB`**，仅当超出极限上限时按 `recvTsMs` 淘汰最老溢出行并累加 `dailyStats.r2DroppedEntries`；已彻底移除早期 `slice(-1000)` 静默截断）。
+- **分标的选择性提前刷盘与无损重试机制**（[`server/collectorDo.ts`](../server/collectorDo.ts) & [`server/r2Archive.ts`](../server/r2Archive.ts)）：DO 按 `(stream, ticker)` 维护独立归档队列 `archiveQueues`；5 分钟定时/强制刷盘统一清空全流，而在高频 RTH 突发仅当单标队列达 **`3 MiB / 40,000 行`** 或整条流达 **`10 MiB / 60,000 行`** 时，才以 `selective = true` **仅将超标重标的队列按大到小串行上传至 R2（压回 `6 MiB` 目标以下，每次只压缩上传 1 个标的以控制 128 MiB DO 峰值内存）**，免除对低流量标的制造无谓碎片与 PUT 风暴（批工具 `writePartitionedArchiveBatch` 并发度亦收紧至 `2`）。当 R2 `put` 失败时，仅将失败标的批次插回各自队列头部并进入 `15s` 退避（全流重试上限 **`100,000` 条 / `16 MiB`**，仅当超出极限上限时按 `recvTsMs` 淘汰最老溢出行并累加 `dailyStats.r2DroppedEntries`；已彻底移除早期 `slice(-1000)` 静默截断）。
 
 | 流名称 | 涵盖标的 | 采集频率与过滤规则 | 最终落地内容（JSON 行） |
 | --- | --- | --- | --- |
@@ -249,14 +249,14 @@ flowchart LR
 | 资源维度 | 免费/套餐内含额度 | 单交易日实际估算（典型值） | 月度实际估算（21 交易日 + 周末空闲） | DO 安全熔断硬上限 | 预期超额费用 |
 | --- | --- | --- | --- | --- | --- |
 | **Workers 请求** | `1,000 万次 / 月`（Paid 含） | Cron `96 次/日` + 浏览器交互数百~数千次 | `~5万 ~ 20万 次 / 月` | — | **\$0** |
-| **Durable Object Active Duration** | `400,000 GB-s / 月`（128 MB 实例即 ~312.5 万秒 ≈ 868 小时/月） | 仅 YHS 时段(16h)：`57,600s`；开 Futu 夜盘(24h)：`86,400s` | 16h/日：`~1.21M s` ≈ `151k GB-s`<br>24×5：`~1.87M s` ≈ **`234k GB-s`** | `activeSecLimit = 86,400 / 日` | **\$0**（低于 400k 限额；若长期开 2 实例则会超） |
-| **D1 写入行数** | `5,000 万行写 / 月`（Paid 含） | `bars` 1m(~1.2万) + `skewbot_points`(~4.7k) + `straddle`(390) + `heatmap`(~2.8k) + `futu`(~1.5k) ≈ **2万 ~ 5万 行/日** | **45万 ~ 110万 行 / 月** | `d1RowsLimit = 80,000 / 日` | **\$0**（占限额 `< 3%`） |
+| **Durable Object Active Duration** | `400,000 GB-s / 月`（128 MB 实例即 ~312.5 万秒 ≈ 868 小时/月） | 仅 YHS 时段(16h)：`57,600s`；开 Futu 夜盘(24h)：`86,400s` | 16h/日：`~1.21M s` ≈ `151k GB-s`<br>24×5：`~1.87M s` ≈ **`234k GB-s`** | `activeSecLimit = 90,000 / 日` | **\$0**（低于 400k 限额；若长期开 2 实例则会超） |
+| **D1 写入行数** | `5,000 万行写 / 月`（Paid 含） | `bars` 1m(~2万) + `skewbot_points`(~4.7k) + `straddle`(390) + `heatmap`(~2.8k) + `futu`(~1.5k) + `ws` 盘中 ≈ **3万 ~ 7万 行/日** | **65万 ~ 150万 行 / 月** | `d1RowsLimit = 300,000 / 日` | **\$0**（占限额 `< 4%`） |
 | **D1 读取 & 存储** | `250 亿行读 / 月`，`5 GB` 存储 | 看板查询 + 小时归档扫描（带索引） | 远低于限额；Heatmap 已二进制压缩（`codec=2`） | — | **\$0** |
-| **R2 Class A (PUT / LIST)** | `100 万次 / 月`（免费层） | 流式（5m×12h/24h 分桶×多 ticker）：`~2,700 ~ 3,800 PUT/日` + 小时 D1 导出：`~300 ~ 600 PUT/日` ≈ **3,000 ~ 4,500 PUT/日** | **6.5万 ~ 9.5万 次 / 月** | `r2PutsLimit = 25,000 / 日` | **\$0**（占限额 `< 10%`） |
-| **R2 存储与出站流量** | `10 GB / 月`存储，出站 `\$0` | 全部经过 Gzip 压缩（流式 + 镜像合计约 `数 MB ~ 十余 MB / 日`） | 约 `100 ~ 400 MB / 月`（视 Flow/NBBO 活跃度） | 浏览器上传单文件上限 `32 MB` | **\$0** |
+| **R2 Class A (PUT / LIST)** | `100 万次 / 月`（免费层） | 流式（5m×12h/24h 分桶×多 ticker）：`~3,000 ~ 7,000 PUT/日` + 小时 D1 导出：`~300 ~ 600 PUT/日` ≈ **3,500 ~ 8,000 PUT/日** | **7.5万 ~ 17万 次 / 月** | `r2PutsLimit = 40,000 / 日` | **\$0**（占限额 `< 20%`） |
+| **R2 存储与出站流量** | `10 GB / 月`存储，出站 `\$0` | 全部经过 Gzip 压缩（流式 + curated 合计视 NBBO/Flow 活跃度变化） | 约 `数 GB ~ 数十 GB / 月`（超 `10 GB` 部分按 `\$0.015/GB·月` 计费） | 浏览器上传单文件上限 `32 MB` | **极低（<$1/月 量级）** |
 
 > [!TIP]
-> **为什么 R2 流式 PUT 数量可控？** 虽然按多标的分区，但 DO 默认每 `5 分钟`（300s）才全量刷写一次各流队列；在 RTH 开盘等极高并发期触发提前刷盘时，也仅针对达到 **`3 MiB / 12,000 行`**（或全流达 `10 MiB / 50,000 行`）的高流量重标的执行选择性单独刷出，低流量标的继续安心攒够 5 分钟再刷，将 `flow` 高频分片碎片与 R2 PUT 消耗压低 **10–20 倍**。若需进一步压缩 PUT 次数，可将 `R2_FLUSH_INTERVAL_MS` 调大至 10m~15m。
+> **为什么 R2 流式 PUT 数量可控？** 虽然按多标的分区，但 DO 默认每 `5 分钟`（300s）才全量刷写一次各流队列；在 RTH 开盘等极高并发期触发提前刷盘时，也仅针对达到 **`3 MiB / 40,000 行`**（或全流达 `10 MiB / 60,000 行`）的高流量重标的执行选择性单独刷出，低流量标的继续安心攒够 5 分钟再刷，将 `flow` 与高密度 `nbbo` 分片碎片及 R2 PUT 消耗压低 **3–20 倍**。若需进一步压缩 PUT 次数，可将 `R2_FLUSH_INTERVAL_MS` 调大至 10m~15m。
 
 ### 5.2 上游三方 API 额度与限流消耗
 
@@ -264,7 +264,7 @@ flowchart LR
 
 1. **WebSocket 流式通道（`0 credits`）**：
    - DO 连接 `/v1/stream`（`index-price` + `stock-trades` + RTH 29 个 `option-quotes`）与 `/v1/flow/stream` 均 **消耗 0 credits**。
-   - **出口带宽上限与隔离**：夜航社上游每日 **20 GB** 出口流量限制（关闭码 `4009`）仅适用于 `/v1/stream`，`/v1/flow/stream` 不受 `4009` 字节封顶；DO 侧 [`server/collectorDo.ts`](../server/collectorDo.ts) 仅将 `/v1/stream` 消息计入 `dailyStats.estEgressBytes`（安全熔断线 `estEgressLimitBytes = 15 GB / 日`，15 × 1024³），`flowEgressBytes` 单独观测统计以免 Flow 高峰流量误触发整日休眠熔断。遇到 `4409`（连接限流）自动退避 `30s`。
+   - **出口带宽上限与流级隔离熔断**：夜航社上游每日 **20 GB** 出口流量限制（按 `permessage-deflate` **压缩后实际线上字节**计，超限以 WebSocket 关闭码 `4009` 断连）仅适用于 `/v1/stream`，`/v1/flow/stream` 不受 `4009` 字节封顶；DO 侧 [`server/collectorDo.ts`](../server/collectorDo.ts) 将 `/v1/stream` 解压后 JSON 字符长度记入 `dailyStats.estEgressBytes`（异常失控兜底线 `estEgressLimitBytes = 100 GiB / 日`，防误把解压长度当压缩线字节），并在 `streamWs` 的 `close` 事件（`closeEv.code === 4009`）与 error 帧中捕获上游 `4009`。**触发 `estEgressLimitBytes` 或 `4009` 时实行流级隔离（`applyStreamCapPause`）**：仅将 `/v1/stream` 置为 `paused-cap` 至次日美东换日重置，**绝不触发全局 `enterSleepMode()`**，确保 Heatmap REST、开收盘 GEX、`/v1/flow/stream`、Futu 5m REST 与夜盘 Futu WS 继续正常工作；同时在 DO 重启时对非上游 `4009` 的旧本地阈值自动重评估解除。`flowEgressBytes` 仍单独观测统计；遇到 `4409`（连接限流）自动退避 `30s`。
 2. **DO 后台自动 REST 轮询（默认 12 标的 vs 精简 3 标的）**：
    - **5m Heatmap Snapshot**：RTH `09:35–16:00 ET` 共 `78` 个 5m 桶 × `1 credit`（有 `ETag` 保护，未更新 `304` 与 `503` 为 `0 credit`）= **`78 units / 标的·日`**。
      - 12 标的：`12 × 78 = 936 units / 日`（约 `19,656 units / 月`）。
