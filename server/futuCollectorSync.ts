@@ -1,4 +1,5 @@
 import type { CandleBar, DailyMapping, TrackedSymbol } from '../shared/types.ts';
+import { isUsExtended1Session } from '../shared/wsBarAggregator.ts';
 import { FutuApiError, type FutuCloudRestClient } from './futuRest.ts';
 import type { EtClockSnapshot } from './marketSchedule.ts';
 import type { MarketStore } from './store/types.ts';
@@ -390,6 +391,99 @@ export async function syncFutuEodDailyAndMappings(opts: {
     mappingsWritten,
     d1RowsWritten,
     eodComplete,
+    rateLimited,
+    authError,
+    errors,
+  };
+}
+
+/**
+ * Incrementally pulls closed Blue Ocean overnight 1m bars (`extended_time=2` `/cur-kline`,
+ * 0 `history-kline` unique-symbol quota) for overnight stocks & ETFs (`US.SPY`, `US.QQQ`,
+ * watchlist equities). On cold start (`cursor` missing), fetches `num=480` (full 8-hour
+ * overnight session) rather than seeding from `getLatestBarMeta` so any earlier overnight
+ * DO outage gap is healed even when later WS bars already exist.
+ */
+export async function syncFutuOvernightStocks(opts: {
+  store: MarketStore;
+  rest: FutuCloudRestClient;
+  cursor: FutuCollectorSyncCursorState;
+  symbols: readonly string[];
+  nowMs: number;
+  paceMs?: number;
+  ensureRegistered?: (symbol: string) => Promise<void>;
+}): Promise<FutuIntradaySyncResult> {
+  const { store, rest, cursor, symbols, nowMs, ensureRegistered } = opts;
+  const paceMs = opts.paceMs ?? 150;
+  const currentMinuteSec = Math.floor(nowMs / 60_000) * 60;
+
+  const uniqueSymbols: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of symbols) {
+    const clean = raw.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    uniqueSymbols.push(clean);
+  }
+
+  let barsWritten = 0;
+  let d1RowsWritten = 0;
+  const syncedSymbols: string[] = [];
+  let rateLimited = false;
+  let authError: string | null = null;
+  const errors: string[] = [];
+
+  for (let i = 0; i < uniqueSymbols.length; i++) {
+    const sym = uniqueSymbols[i]!;
+    if (i > 0 && paceMs > 0) {
+      await sleep(paceMs);
+    }
+
+    const cursorKey = `overnight:${sym}`;
+    const lastSec = cursor.lastSyncedBarSec.get(cursorKey);
+    const num =
+      lastSec === undefined
+        ? 480
+        : Math.min(480, Math.max(30, Math.ceil((nowMs / 1000 - lastSec) / 60) + 20));
+
+    try {
+      const bars = await rest.fetchIntradayKlines(sym, num, 2);
+      const closed = bars.filter((b) => !isUsExtended1Session(b.time) && b.time < currentMinuteSec);
+      const toWrite = lastSec !== undefined ? closed.filter((b) => b.time >= lastSec - 180) : closed;
+      if (toWrite.length > 0) {
+        if (ensureRegistered) {
+          await ensureRegistered(sym);
+        }
+        const written = await store.upsertBars(sym, 1, toWrite, 'futu-cur-1m');
+        barsWritten += written;
+        d1RowsWritten += Math.max(written, toWrite.length);
+      }
+      if (closed.length > 0) {
+        const maxClosedTime = closed[closed.length - 1]!.time;
+        cursor.lastSyncedBarSec.set(cursorKey, Math.max(lastSec ?? 0, maxClosedTime));
+        syncedSymbols.push(sym);
+      }
+    } catch (err) {
+      if (err instanceof FutuApiError) {
+        if (err.rateLimited) {
+          rateLimited = true;
+          errors.push(`${sym}: ${err.message}`);
+          break;
+        }
+        if (err.unauthorized) {
+          authError = err.message;
+          errors.push(`${sym}: ${err.message}`);
+          break;
+        }
+      }
+      errors.push(`${sym}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return {
+    barsWritten,
+    d1RowsWritten,
+    syncedSymbols,
     rateLimited,
     authError,
     errors,

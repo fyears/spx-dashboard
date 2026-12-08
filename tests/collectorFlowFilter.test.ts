@@ -1447,6 +1447,94 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       assert.equal(spx2.length, 1);
       assert.equal(spx2[0]!.source, 'do-nbbo', 'SPX must prefer primary /v1/stream NBBO over flow fallback');
       assert.equal(spx2[0]!.straddle, 23.4);
+
+      // 3. POST /internal/control { action: 'reset_cap' } clears 4009 cap, resets activeSec=0, and persists KV snapshot
+      const resetCtxStorage = new Map<string, unknown>();
+      resetCtxStorage.set('dailyStats', {
+        date: '2026-12-07',
+        activeSec: 44_295,
+        estEgressBytes: 16_108_214_757,
+        flowEgressBytes: 0,
+        d1RowsWritten: 100,
+        r2Puts: 10,
+        r2BytesWritten: 1024,
+        nbboRowsArchived: 0,
+        flowRowsArchived: 0,
+        tickRowsArchived: 0,
+        futuBarsWritten: 0,
+        heatmapCreditsUsed: 0,
+        r2DroppedEntries: 0,
+        capTrippedReason: 'Upstream Yehangshe 4009 close: daily 20 GB limit',
+      });
+      let resetBlockPromise: Promise<unknown> = Promise.resolve();
+      const resetCtx = {
+        id: { toString: () => 'do-reset-cap-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return resetCtxStorage.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            resetCtxStorage.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets() {
+          return [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = resetBlockPromise.then(fn, fn);
+          resetBlockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+      const makeQuickMockWs = () => ({
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener() {},
+      });
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://stream.yehangshe.com/v1/stream' || url === 'https://stream.yehangshe.com/v1/flow/stream') {
+          return { status: 101, webSocket: makeQuickMockWs(), text: async () => '' } as unknown as Response;
+        }
+        if (url.startsWith('https://api.yehangshe.com/v1/stocks/index-price/')) {
+          return Response.json({ data: { price: 7225, as_of: '2026-12-07T16:15:00Z' } });
+        }
+        throw new Error(`Unexpected fetch URL in reset_cap test: ${url}`);
+      }) as typeof fetch;
+
+      const doReset = new MarketCollectorDO(resetCtx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doReset as unknown as { stopInMemoryIntervals: () => void });
+      await resetCtx.blockConcurrencyWhile(async () => {});
+
+      const beforeStatus = (await (await doReset.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(beforeStatus.streamWsState, 'paused-cap');
+      assert.equal(beforeStatus.dailyStats.activeSec, 44_295);
+
+      const resetRes = await doReset.fetch(
+        new Request('https://collector/internal/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'reset_cap' }),
+        }),
+      );
+      const resetJson = (await resetRes.json()) as { ok: boolean; status: CollectorStatusResponse };
+      assert.equal(resetJson.ok, true);
+      assert.equal(resetJson.status.dailyStats.capTrippedReason, null);
+      assert.equal(resetJson.status.dailyStats.activeSec, 0);
+      assert.notEqual(resetJson.status.streamWsState, 'paused-cap');
+
+      const savedKvRaw = await marketStore.getKv('collector_daily_stats_history_v1');
+      assert.ok(savedKvRaw);
+      const savedKv = JSON.parse(savedKvRaw) as Record<string, { activeSec: number; capTrippedReason: string | null }>;
+      assert.equal(savedKv['2026-12-07']?.activeSec, 0);
+      assert.equal(savedKv['2026-12-07']?.capTrippedReason, null);
     } finally {
       for (const inst of doInstances) {
         inst.stopInMemoryIntervals();

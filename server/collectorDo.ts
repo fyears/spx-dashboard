@@ -44,6 +44,7 @@ import {
   isCmeFuturesSyncWindow,
   isFutuEodSyncWindow,
   isFutuIndexSyncWindow,
+  isFutuOvernightStocksSyncWindow,
   parseOccContract,
   type UsMarketWindowState,
 } from './marketSchedule.ts';
@@ -51,6 +52,7 @@ import {
   createFutuCollectorSyncCursor,
   syncFutuEodDailyAndMappings,
   syncFutuIntradayBars,
+  syncFutuOvernightStocks,
 } from './futuCollectorSync.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
 import {
@@ -2292,6 +2294,17 @@ export class MarketCollectorDO {
 
   // ==================== FUTU OVERNIGHT WS ====================
 
+  private getOvernightStockSymbols(): string[] {
+    const syms: string[] = ['US.SPY', 'US.QQQ'];
+    for (const tk of this.spotWatchlist) {
+      const sym = toChartSymbolFromTicker(tk);
+      if (sym && isStockSymbol(sym) && !syms.includes(sym)) {
+        syms.push(sym);
+      }
+    }
+    return syms;
+  }
+
   private async connectFutuOvernightWs(): Promise<void> {
     if (!this.hasFutuOAuth || this.futuWs || this.futuConnecting) return;
     this.futuConnecting = true;
@@ -2314,13 +2327,11 @@ export class MarketCollectorDO {
       this.futuWsDetail = 'Connecting Futu overnight WS...';
       this.futuAuthed = false;
 
-      const overnightSyms: string[] = ['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain'];
-      for (const tk of this.spotWatchlist) {
-        const sym = toChartSymbolFromTicker(tk);
-        if (sym && isStockSymbol(sym) && !overnightSyms.includes(sym)) {
-          overnightSyms.push(sym);
-        }
-      }
+      const overnightSyms: string[] = [
+        ...this.getOvernightStockSymbols(),
+        'US.ESmain',
+        'US.NQmain',
+      ];
 
       try {
         let ws: WebSocket | null = null;
@@ -2554,6 +2565,15 @@ export class MarketCollectorDO {
     }
 
     this.reconnectActiveStreamsIfDue(now, win);
+
+    if (
+      this.lastFutuRestSyncAtMs === null &&
+      this.hasFutuOAuth &&
+      !this.futuRestSyncInFlight &&
+      now >= this.futuRestCooldownUntilMs
+    ) {
+      void this.syncFutuRestIfDue(now, win, false);
+    }
 
     if (
       win.isYehangsheHours &&
@@ -3102,9 +3122,11 @@ export class MarketCollectorDO {
 
     const includeFutures = isCmeFuturesSyncWindow(win.clock) || force;
     const includeIndices = isFutuIndexSyncWindow(win.clock) || force;
+    const includeOvernightStocks =
+      isFutuOvernightStocksSyncWindow(win.clock) || (force && win.isFutuOvernight);
     const wantEod =
       isFutuEodSyncWindow(win.clock) && this.futuSyncCursor.eodSyncedDate !== win.clock.dateStr;
-    if (!includeFutures && !includeIndices && !wantEod) return;
+    if (!includeFutures && !includeIndices && !includeOvernightStocks && !wantEod) return;
 
     this.futuRestSyncInFlight = true;
     this.futuRestSyncState = 'syncing';
@@ -3126,6 +3148,7 @@ export class MarketCollectorDO {
 
       let totalBarsWritten = 0;
       let syncedSymbols: string[] = [];
+      let overnightSyncedCount = 0;
       let rateLimited = false;
       let authError: string | null = null;
       const errors: string[] = [];
@@ -3148,6 +3171,34 @@ export class MarketCollectorDO {
         if (res.rateLimited) rateLimited = true;
         if (res.authError) authError = res.authError;
         errors.push(...res.errors);
+      }
+
+      if (includeOvernightStocks && !rateLimited && !authError) {
+        const ovRes = await syncFutuOvernightStocks({
+          store: this.store,
+          rest: this.futuRest,
+          cursor: this.futuSyncCursor,
+          symbols: this.getOvernightStockSymbols(),
+          nowMs: Date.now(),
+          paceMs: 150,
+          ensureRegistered: async (sym) => {
+            if (!this.registeredInstruments.has(sym)) {
+              await this.store
+                .registerInstrument(buildFallbackInstrument(sym))
+                .then(() => {
+                  this.registeredInstruments.add(sym);
+                })
+                .catch(() => undefined);
+            }
+          },
+        });
+        totalBarsWritten += ovRes.barsWritten;
+        this.dailyStats.futuBarsWritten += ovRes.barsWritten;
+        this.dailyStats.d1RowsWritten += ovRes.d1RowsWritten;
+        overnightSyncedCount = ovRes.syncedSymbols.length;
+        if (ovRes.rateLimited) rateLimited = true;
+        if (ovRes.authError) authError = ovRes.authError;
+        errors.push(...ovRes.errors);
       }
 
       if (wantEod && !rateLimited && !authError) {
@@ -3176,7 +3227,12 @@ export class MarketCollectorDO {
         this.futuRestSyncState = 'rate-limited';
         this.futuRestSyncDetail = 'Futu rate limit, backing off 5m';
         this.futuRestCooldownUntilMs = nowMs + 5 * 60_000;
-      } else if (errors.length > 0 && syncedSymbols.length === 0 && !eodRanOk) {
+      } else if (
+        errors.length > 0 &&
+        syncedSymbols.length === 0 &&
+        overnightSyncedCount === 0 &&
+        !eodRanOk
+      ) {
         this.futuRestSyncState = 'error';
         this.futuRestSyncDetail = errors[0]!.slice(0, 120);
         this.futuRestCooldownUntilMs = nowMs + 2 * 60_000;
@@ -3187,9 +3243,11 @@ export class MarketCollectorDO {
         const shortSyms = syncedSymbols
           .map((s) => s.replace(/^US\.\.?/, '').replace(/main$/i, ''))
           .join('/');
+        const ovTag = overnightSyncedCount > 0 ? `ON:${overnightSyncedCount}` : '';
+        const summaryLabel = [shortSyms, ovTag].filter(Boolean).join('+');
         const baseDetail =
-          shortSyms
-            ? `${shortSyms} (+${totalBarsWritten})`
+          summaryLabel
+            ? `${summaryLabel} (+${totalBarsWritten})`
             : eodRanOk
               ? 'EOD daily+mappings ok'
               : `Synced (+${totalBarsWritten})`;
@@ -3783,7 +3841,7 @@ export class MarketCollectorDO {
 
     if (pathname === '/internal/control' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as {
-        action?: 'wake' | 'sleep' | 'flush' | 'reload' | 'force_wake_30m' | 'restart';
+        action?: 'wake' | 'sleep' | 'flush' | 'reload' | 'force_wake_30m' | 'restart' | 'reset_cap';
       };
       const action = body.action ?? 'wake';
       const now = Date.now();
@@ -3801,6 +3859,26 @@ export class MarketCollectorDO {
           // abort throws to terminate DO isolate cleanly
         }
         return Response.json({ ok: true, action, status: this.buildStatusResponse() });
+      } else if (action === 'reset_cap') {
+        this.streamCapTrippedReason = null;
+        this.dailyStats.capTrippedReason = null;
+        this.dailyStats.activeSec = 0;
+        this.streamRetryAfterMs = 0;
+        this.flowRetryAfterMs = 0;
+        this.futuRetryAfterMs = 0;
+        this.futuRestCooldownUntilMs = 0;
+        if (this.streamWsState === 'paused-cap') {
+          this.streamWsState = 'sleeping';
+          this.streamWsDetail = 'Cap manually reset';
+        }
+        if (this.flowWsState === 'paused-cap') {
+          this.flowWsState = 'sleeping';
+          this.flowWsDetail = 'Cap manually reset';
+        }
+        await this.ctx.storage.put('dailyStats', this.dailyStats);
+        await this.persistDailyStatsHistorySnapshot(this.dailyStats);
+        await this.ensureScheduleState(true);
+        this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
       } else if (action === 'reload') {
         await this.reloadAccountConfig(true);
         this.closeStreamWs('Config reloaded');

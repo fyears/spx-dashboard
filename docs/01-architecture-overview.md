@@ -143,7 +143,7 @@ flowchart TB
 | `/api/futu/ws` | `WS` | **Worker 专属**：服务端代理连接 `wss://webapi-quote.futunn.com/ws`，服务端读取 D1 OAuth Token 发送 `auth`，并屏蔽浏览器侧任何 `auth` 帧 |
 | `/api/stream` | `GET (SSE)` | **Node 主用 / Worker 轻量兼容**：Node 下持久推送 `snapshot`/`tick`/`storage`/`levels`/`heartbeat`；Worker 下执行一次同步后返回单帧 `snapshot` SSE 响应 |
 | `/api/collector/status` | `GET` | Worker 返回 `MarketCollectorDO` 实时运行状态与今日安全配额统计；Node 返回 `runtime: "node-local"` 状态对象 |
-| `/api/collector/control` | `POST` | 控制 DO 动作：`wake` / `sleep` / `flush` / `reload` / `force_wake_30m` / `restart`（Node 下返回 `noop-node-local`） |
+| `/api/collector/control` | `POST` | 控制 DO 动作：`wake` / `sleep` / `flush` / `reload` / `force_wake_30m` / `reset_cap` / `restart`（Node 下返回 `noop-node-local`） |
 | `/api/skewbot/spx/live` | `GET` | Worker 从 DO 拉取内存最新 `SkewbotComputedFrame`（含 `nbboCount` 与 DO 状态）；Node 返回 `frame: null` |
 | `/api/archive/list` | `GET` | **Worker 与 Node VPS 通用（[`server/archiveApi.ts`](../server/archiveApi.ts)）**：列出 `ARCHIVE_R2` 对象（`prefix`, `limit<=1000`, `cursor`）；Node 未配 R2 时返回空列表 |
 | `/api/archive/download` | `GET` | **Worker 与 Node VPS 通用**：按 `key` 下载 R2 `.ndjson.gz`/`.json` 归档对象（校验防路径穿越） |

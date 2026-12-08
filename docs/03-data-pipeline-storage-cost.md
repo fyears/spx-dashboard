@@ -105,7 +105,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | **CME 指数期货 1m**（`US.ESmain`, `US.NQmain`） | **Futu 独占** | REST (`history-kline`) + 夜盘 WS | DO 5m 定时同步 / Engine | 夜航社无期货标的；Futu 为期货唯一真实来源 |
 | **美股现金指数 1m**（`US..SPX`, `US..NDX`） | **Futu（主）+ YHS（SPX 实时）** | Futu WS/REST + YHS WS `index-price` | DO / Engine | `NDX` 仅 Futu；`SPX` 成分股真实成交量仅 Futu 拥有（YHS 指数成交量为 0，切回 Futu 自动触发 `repairZeroVolumeIndexBarsFromFutu` 回补） |
-| **ETF & 个股 1m**（`SPY/QQQ` + Watchlist + 任意个股） | **双源协同** | YHS WS `stock-trades` & REST `ohlc`/`bars`；Futu WS `quote`/`ticker` & REST `ext=[1,2]` | DO / `/api/futu/ws` / `StockFeed` | **YHS 覆盖 04:00–20:05 ET**（盘前+常规+盘后，0 credits WS）；**Futu `ext=2` 独占 20:00–04:00 ET 美股夜盘** |
+| **ETF & 个股 1m**（`SPY/QQQ` + Watchlist + 任意个股） | **双源协同** | YHS WS `stock-trades` & REST `ohlc`/`bars`；Futu WS `quote`/`ticker` & REST `ext=[1,2]` | DO / `/api/futu/ws` / `StockFeed` | **YHS 实测目前仅覆盖 04:00–20:00 ET**（`stocks.ohlc` / `stock_state` / `lit_trades` 均在 `20:00 ET` 停更，尚未接入美股 23h 夜盘）；**Futu `ext=2` 独占 `20:00–04:00 ET` 夜盘**，DO 与 `StockFeed` 均会自动通过 `cur-kline` (`ext=2`) 补齐缺口 |
 | **官方日线**（`ktype=2`） | **Futu（6 标的）+ YHS（SPX/SPY/QQQ/个股）** | REST | DO EOD (`16:05–16:45 ET`) / `/api/daily` | 双源共享 `bars (ktype=2)`；均统一对齐至美东零点（`etDateToMidnightEpochSec`）以主键去重 |
 | **SPXW 0DTE 29 合约实时 NBBO** | **Yehangshe 独占** | WS (`/v1/stream` 频道 `option-quotes`) | DO RTH (`09:28–16:02 ET`) | 0 credits 实时推流驱动 DO Skewbot（5s 帧）与 DO `SPX` 1m ATM Straddle 主源；**全量原始 NBBO 仅入 R2** |
 | **多标的·全到期期权订单流**（单腿 + 多腿） | **Yehangshe 独占** | WS (`/v1/flow/stream` 频道 `flow`, `filter.tickers`) | DO RTH (`09:28–16:02 ET`) | 0 credits 订阅 `SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ` + `spotWatchlist` 全到期日及 `order`+`package` 全量落 R2；DO 内存同时维护 `SPXW` 0DTE Skewbot/FlowPulse 与单腿 `flowNbboBook`（SPX Straddle 降级兜底及全 Watchlist 实时 1m Straddle `do-flow-nbbo`） |
@@ -137,6 +137,7 @@ flowchart LR
 | `isFutuOvernight` (`OVERNIGHT`) | `00:00 – 04:02`（早）<br>`19:58 – 23:59`（次日为交易日） | 美股交易夜 | 若已授权 Futu OAuth：DO 保持唤醒并连 Futu WS（`SPY/QQQ/ES/NQ`+个股）；否则 DO 休眠 |
 | `isCmeFuturesSyncWindow` | `00:00 – 17:24` & `18:00 – 23:59` | 交易日 / 次日交易日 | DO 每 5m 通过 Futu REST 增量同步 `US.ESmain` 与 `US.NQmain`（避开 `17:25–17:59` 维护） |
 | `isFutuIndexSyncWindow` | `09:31 – 16:10` | 交易日 | DO 每 5m 通过 Futu REST 同步 `US..SPX` 与 `US..NDX` 真实成交量 1m K 线 |
+| `isFutuOvernightStocksSyncWindow` | `19:58 – 04:15`（含 `04:00–04:15` 收尾） | 美股交易夜 | DO 首次唤醒及每 5m 调 Futu `/cur-kline` (`extended_time=2`, `0` 历史额度) 同步 `SPY/QQQ` 与 `spotWatchlist` 个股夜盘 `futu-cur-1m`（冷启动 `num=480` 自愈断线缺口并升级 `-partial`） |
 | `isFutuEodSyncWindow` | `16:05 – 16:45` | 交易日 | DO 执行一次 EOD：修补指数零成交量日期 + 同步 6 标的 `ktype=2` 日线 + 重算并写 `daily_mappings` |
 | `CLOSED` | 休市时段 | 周末 / 节假日 / 未授权夜盘 | DO 清空内部定时器、断开上游 WS、全量刷写 D1 与 R2 后设下一次 Alarm（`03:58 ET` 或 `19:58 ET`）进入 **Hibernation 休眠（0 算力成本）** |
 
@@ -151,7 +152,7 @@ flowchart LR
 
 | 调度机制 | 周期 / 表达式 | 核心执行内容 |
 | --- | --- | --- |
-| **DO 快定时器 (`onFast5sTick`)** | `5s` | 累计 `dailyStats.activeSec`；调 `reconnectActiveStreamsIfDue` 检查并 5s 级触发活跃窗口 WS 重连；检查期权中心行权价；从 `nbboBook`（45s 报价新鲜度）+ 60s `recentFlowEvents`（清理 5m `seenSpx0dteFlowByAggId`）计算 Skewbot Frame，写 `pendingD1Skewbot`、`skewbot` R2 缓冲并广播；更新 `flowPulseGenerations`（保留 16m / 180 帧）计算并广播 Flow Pulse |
+| **DO 快定时器 (`onFast5sTick`)** | `5s` | 累计 `dailyStats.activeSec`；调 `reconnectActiveStreamsIfDue` 检查并 5s 级触发活跃窗口 WS 重连；冷启动首次进入窗口时立即触发 `syncFutuRestIfDue`；检查期权中心行权价；从 `nbboBook`（45s 报价新鲜度）+ 60s `recentFlowEvents`（清理 5m `seenSpx0dteFlowByAggId`）计算 Skewbot Frame，写 `pendingD1Skewbot`、`skewbot` R2 缓冲并广播；更新 `flowPulseGenerations`（保留 16m / 180 帧）计算并广播 Flow Pulse |
 | **DO D1 刷盘器 (`flushD1Batches`)** | `30s` | 将 `WsBarAggregator` 中到期闭合并含 `dirty` 开盘分钟的 1m K 线写入 D1 `bars`；将 `pendingD1Skewbot` 批量写入 D1 `skewbot_points` |
 | **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① RTH 每分钟采集 `SPX`（主用 `do-nbbo`，断流兜底 `do-flow-nbbo`）及 `SPY`/`QQQ`/Watchlist 全部标的的最近到期 1m ATM Straddle 写入 `atm_straddle_1m`；② Heatmap 窗口按 5m 边界轮询 12 标的（并发 4，兼容独立 `yehangsheHeatmapKey`）；③ `09:32–16:15` / `16:00–16:08` 补开收盘 GEX；④ 每 `5 分钟` 触发一次 `syncFutuRestIfDue`；⑤ 每 `5 分钟`全量刷写 R2（平时仅当单标的达 `3 MiB / 40,000 行`或全流达 `10 MiB / 60,000 行`时选择性重排刷出重队列）；⑥ 持久化 `dailyStats` 并广播 `status` |
 | **DO Alarm 看门狗** | 活跃 `60s` / 休眠至开盘前 2m | 活跃态每 60s 续约一次 `setAlarm(now + 60_000)` 防止 DO 意外回收；休眠态设置下一 `03:58 ET`（或有 Futu OAuth 时的 `19:58 ET`）精确唤醒 |
@@ -264,7 +265,7 @@ flowchart LR
 
 1. **WebSocket 流式通道（`0 credits`）**：
    - DO 连接 `/v1/stream`（`index-price` + `stock-trades` + RTH 29 个 `option-quotes`）与 `/v1/flow/stream` 均 **消耗 0 credits**。
-   - **出口带宽上限与纯上游 `4009` 流级隔离**：夜航社上游每日 **20 GB** 出口流量限制（按 `permessage-deflate` **压缩后实际线上字节**计，超限以 WebSocket 关闭码 `4009` 断连）仅适用于 `/v1/stream`，`/v1/flow/stream` 不受 `4009` 字节封顶。因 Worker 侧仅能观测到解压后的 JSON 字符长度（`dailyStats.estEgressBytes`），DO 将 **`estEgressBytes` 仅作纯观测计数（`estEgressLimitBytes = 0`，不再设本地估算熔断阈值）**，严格仅在 `streamWs` 的 `close` 事件（`closeEv.code === 4009`）或 error 帧捕获到上游真实 `4009` 时触发流级隔离（`applyStreamCapPause`）：仅将 `/v1/stream` 置为 `paused-cap` 至次日美东换日重置（或后台更换备用 `yehangsheApiKey` 时由 `reloadAccountConfig` 立即清零重连），**绝不触发全局 `enterSleepMode()`**，确保 Heatmap REST、开收盘 GEX、`/v1/flow/stream`、Futu 5m REST 与夜盘 Futu WS 继续正常工作；同时在 DO 重启时对历史遗留的本地 `estEgressBytes` 熔断自动解除。`flowEgressBytes` 仍单独观测统计；遇到 `4409`（连接限流）自动退避 `30s`。
+   - **出口带宽上限与纯上游 `4009` 流级隔离**：夜航社上游每日 **20 GB** 出口流量限制（按 `permessage-deflate` **压缩后实际线上字节**计，超限以 WebSocket 关闭码 `4009` 断连）仅适用于 `/v1/stream`，`/v1/flow/stream` 不受 `4009` 字节封顶。因 Worker 侧仅能观测到解压后的 JSON 字符长度（`dailyStats.estEgressBytes`），DO 将 **`estEgressBytes` 仅作纯观测计数（`estEgressLimitBytes = 0`，不再设本地估算熔断阈值）**，严格仅在 `streamWs` 的 `close` 事件（`closeEv.code === 4009`）或 error 帧捕获到上游真实 `4009` 时触发流级隔离（`applyStreamCapPause`）：仅将 `/v1/stream` 置为 `paused-cap` 至次日美东换日重置（亦可通过主界面「重置熔断」按钮 / `POST /api/collector/control { action: "reset_cap" }` 手动清零 `capTrippedReason` 与 `activeSec` 计时，或更换备用 `yehangsheApiKey` 后自动清零重连），**绝不触发全局 `enterSleepMode()`**，确保 Heatmap REST、开收盘 GEX、`/v1/flow/stream`、Futu 5m REST 与夜盘 Futu WS 继续正常工作；同时在 DO 重启时对历史遗留的本地 `estEgressBytes` 熔断自动解除。`flowEgressBytes` 仍单独观测统计；遇到 `4409`（连接限流）自动退避 `30s`。
 2. **DO 后台自动 REST 轮询（默认 12 标的 vs 精简 3 标的）**：
    - **5m Heatmap Snapshot**：RTH `09:35–16:00 ET` 共 `78` 个 5m 桶 × `1 credit`（有 `ETag` 保护，未更新 `304` 与 `503` 为 `0 credit`）= **`78 units / 标的·日`**。
      - 12 标的：`12 × 78 = 936 units / 日`（约 `19,656 units / 月`）。
@@ -287,7 +288,7 @@ flowchart LR
 #### B. 富途云端（Futu OpenAPI）额度与限频消耗
 1. **认证与费用**：只读 `scope=quote:read` 授权，无按次计费 credits，但受**接口限频（错误码 `-12011` / `-12009`）**及富途账号级别的 **`history-kline` 历史唯一标的数量额度**约束。
 2. **DO 自动同步消耗**：
-   - 日内 `5m` 增量：仅同步 `US.ESmain`, `US.NQmain`（全天 CME 窗口）与 `US..SPX`, `US..NDX`（RTH 窗口，先试免费 `cur-kline`，无数据才退回 `history-kline`），每次间隔 `120ms`。
+   - 日内 `5m` 增量：日内与全天 CME 窗口同步 `US.ESmain`, `US.NQmain`（全天 CME 窗口）与 `US..SPX`, `US..NDX`（RTH 窗口，先试免费 `cur-kline`，无数据才退回 `history-kline`）；美东 `19:58–04:15 ET` 夜盘窗口同步 `US.SPY`, `US.QQQ` 及 `spotWatchlist` 全部个股（`cur-kline` `extended_time=2`，`0` `history-kline` 额度，冷启动拉 `480` 根自动自愈整夜断线缺口并升级 `-partial`，之后每 5m 增量带 3m 重叠，每次间隔 `150ms`）。
    - 收盘 EOD：仅固定对 **6 个核心标的**（`SPX, ESmain, SPY, NDX, NQmain, QQQ`）调 `history-kline` 拉日线及修补零量指数日。**固定仅占用 6 个 `history-kline` 唯一标的额度**。
 3. **ATM Straddle 额度差异（重要约束）**：
    - **RTH 实时录制**（DO NBBO 或 `POST /api/straddle/record-live` / `GET /api/straddle/live`）：Futu 模式走 `POST /api/v1.0/quote/stock-quote`，**消耗 0 个 `history-kline` 标的额度**。

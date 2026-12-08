@@ -159,6 +159,18 @@ export function isFutuEodSyncWindow(clock: EtClockSnapshot): boolean {
 }
 
 /**
+ * Futu Blue Ocean overnight stock/ETF 1m sync window:
+ * Active throughout Sun-Thu 19:58..04:00 ET (skipping holidays) plus a 15-minute
+ * post-overnight wrap-up (04:00..04:15 ET on trading days) so the final 03:55..03:59 ET
+ * bars upgrade cleanly to official `futu-cur-1m`.
+ */
+export function isFutuOvernightStocksSyncWindow(clock: EtClockSnapshot): boolean {
+  const isOvernightMorning = clock.isTradingDay && clock.mins <= 4 * 60 + 15;
+  const isOvernightNight = clock.isNextTradingDay && clock.mins >= 19 * 60 + 58;
+  return isOvernightMorning || isOvernightNight;
+}
+
+/**
  * Computes the next scheduled wake time (epoch ms) when the DO enters hibernation:
  * - If Futu OAuth is present, wakes before next 19:58 ET overnight open or 03:58 ET pre-market open
  * - Otherwise wakes at 03:58 ET before the next Yehangshe trading day open

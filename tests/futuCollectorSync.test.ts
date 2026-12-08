@@ -10,6 +10,7 @@ import {
   createFutuCollectorSyncCursor,
   syncFutuEodDailyAndMappings,
   syncFutuIntradayBars,
+  syncFutuOvernightStocks,
 } from '../server/futuCollectorSync.ts';
 import { FutuCloudRestClient } from '../server/futuRest.ts';
 import {
@@ -18,6 +19,7 @@ import {
   isCmeFuturesSyncWindow,
   isFutuEodSyncWindow,
   isFutuIndexSyncWindow,
+  isFutuOvernightStocksSyncWindow,
 } from '../server/marketSchedule.ts';
 import {
   FutuOAuthManager,
@@ -187,6 +189,21 @@ describe('marketSchedule Futu sync windows', () => {
     // Night before Christmas 2026-12-24 20:00 ET -> 2026-12-25 is holiday
     const xmasEveNight = getEtClockSnapshot(etWallTimeToEpochMs('2026-12-24', 20, 0));
     assert.equal(isCmeFuturesSyncWindow(xmasEveNight), false);
+    assert.equal(isFutuOvernightStocksSyncWindow(xmasEveNight), false);
+
+    // Overnight equity/ETF sync window: Sun-Thu 19:58..04:15 ET (skip holidays & Fri night/Sat)
+    const monNightOv = getEtClockSnapshot(etWallTimeToEpochMs('2026-12-07', 20, 45));
+    assert.equal(isFutuOvernightStocksSyncWindow(monNightOv), true);
+    const tueEarlyOv = getEtClockSnapshot(etWallTimeToEpochMs('2026-12-08', 2, 30));
+    assert.equal(isFutuOvernightStocksSyncWindow(tueEarlyOv), true);
+    const tueWrapupOv = getEtClockSnapshot(etWallTimeToEpochMs('2026-12-08', 4, 10));
+    assert.equal(isFutuOvernightStocksSyncWindow(tueWrapupOv), true);
+    const tuePremarketAfterWrapup = getEtClockSnapshot(etWallTimeToEpochMs('2026-12-08', 4, 20));
+    assert.equal(isFutuOvernightStocksSyncWindow(tuePremarketAfterWrapup), false);
+    const friNightOv = getEtClockSnapshot(etWallTimeToEpochMs('2026-12-11', 20, 30));
+    assert.equal(isFutuOvernightStocksSyncWindow(friNightOv), false);
+    const sunEveningOv = getEtClockSnapshot(etWallTimeToEpochMs('2026-12-06', 20, 0));
+    assert.equal(isFutuOvernightStocksSyncWindow(sunEveningOv), true);
   });
 });
 
@@ -965,6 +982,162 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
           .catch(() => undefined);
       }
       d1.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('heals earlier overnight equity/ETF 1m gaps on cold start via Futu cur-kline extended_time=2 and upgrades partials', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-ov-stocks-sync-'));
+    const store = new SqliteMarketStore(join(dir, 'market.db'));
+    const origFetch = globalThis.fetch;
+    try {
+      await store.init();
+      const nvdaSym = 'US.NVDA';
+      const tsStart = Date.UTC(2026, 11, 8, 1, 0, 0) / 1000; // 2026-12-07 20:00 EST
+      const tsMidPartial = Date.UTC(2026, 11, 8, 1, 44, 0) / 1000; // 20:44 EST
+      const tsLateWs = Date.UTC(2026, 11, 8, 1, 46, 0) / 1000; // 20:46 EST
+      const nowMs = Date.UTC(2026, 11, 8, 1, 50, 30); // 20:50:30 EST
+
+      // Seed later WS bars in D1 leaving 01:00-01:43 UTC missing (DO outage scenario)
+      await store.registerInstrument({
+        symbol: nvdaSym,
+        name: 'NVDA',
+        assetClass: 'stock',
+        underlying: null,
+        extendedTime: 1,
+        tickSize: 0.01,
+      });
+      await store.upsertBars(
+        nvdaSym,
+        1,
+        [{ time: tsMidPartial, open: 130.4, high: 130.5, low: 130.3, close: 130.45, volume: 10 }],
+        'futu-ws-1m-partial',
+      );
+      await store.upsertBars(
+        nvdaSym,
+        1,
+        [{ time: tsLateWs, open: 130.5, high: 130.6, low: 130.45, close: 130.55, volume: 50 }],
+        'futu-ws-1m',
+      );
+
+      const seenRequests: Array<{ symbol: string; num: string; ext: string }> = [];
+      let failSymbolOnce = false;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        const symbol = decodeURIComponent(url.pathname.split('/')[4] ?? '');
+        const num = url.searchParams.get('num') ?? '';
+        const ext = url.searchParams.get('extended_time') ?? '';
+        seenRequests.push({ symbol, num, ext });
+
+        if (failSymbolOnce) {
+          return Response.json({ ret_code: -12011, ret_msg: 'rate limit' });
+        }
+
+        // Return ext=1 postmarket bars (must be filtered out) + overnight 01:00..01:50 (1:50 is open minute -> filtered out)
+        const postmarketBarSec = Date.UTC(2026, 11, 8, 0, 59, 0) / 1000; // 19:59 EST (ext=1)
+        const klineList = [
+          {
+            time_key: postmarketBarSec + 60,
+            open_price: 130.1,
+            high_price: 130.2,
+            low_price: 130.0,
+            close_price: 130.15,
+            volume: 9999,
+          },
+          {
+            time_key: tsStart + 60,
+            open_price: 130.2,
+            high_price: 130.3,
+            low_price: 130.15,
+            close_price: 130.25,
+            volume: 1200,
+          },
+          {
+            time_key: tsMidPartial + 60,
+            open_price: 130.38,
+            high_price: 130.52,
+            low_price: 130.3,
+            close_price: 130.48,
+            volume: 420,
+          },
+          {
+            time_key: Date.UTC(2026, 11, 8, 1, 50, 0) / 1000 + 60, // current open minute
+            open_price: 131.0,
+            high_price: 131.0,
+            low_price: 131.0,
+            close_price: 131.0,
+            volume: 10,
+          },
+        ];
+        return Response.json({ ret_code: 0, data: { kline_list: klineList } });
+      }) as typeof fetch;
+
+      const rest = new FutuCloudRestClient(async () => 'test-access-token');
+      const cursor = createFutuCollectorSyncCursor();
+      const registered: string[] = [];
+
+      // Cold start: fetches num=480 with extended_time=2 even though later WS bars exist in D1
+      const res1 = await syncFutuOvernightStocks({
+        store,
+        rest,
+        cursor,
+        symbols: ['US.NVDA', 'US.QQQ', 'US.NVDA'],
+        nowMs,
+        paceMs: 0,
+        ensureRegistered: async (sym) => {
+          registered.push(sym);
+        },
+      });
+      assert.equal(res1.rateLimited, false);
+      assert.equal(res1.errors.length, 0);
+      assert.deepEqual(res1.syncedSymbols, ['US.NVDA', 'US.QQQ']);
+      assert.equal(seenRequests.length, 2);
+      assert.deepEqual(seenRequests[0], { symbol: 'US.NVDA', num: '480', ext: '2' });
+      assert.deepEqual(seenRequests[1], { symbol: 'US.QQQ', num: '480', ext: '2' });
+      assert.deepEqual(registered, ['US.NVDA', 'US.QQQ']);
+
+      // Verify 00:59 UTC (ext=1) and 01:50 UTC (open minute) excluded; 01:00 UTC backfilled; 01:44 partial upgraded
+      const nvdaBarsRes = await store
+        .getD1Adapter()
+        .prepare('SELECT time_sec, source, volume FROM bars WHERE symbol = ? AND ktype = 1 ORDER BY time_sec ASC')
+        .bind(nvdaSym)
+        .all<{ time_sec: number; source: string; volume: number }>();
+      assert.deepEqual(
+        (nvdaBarsRes.results ?? []).map((b) => [b.time_sec, b.source, b.volume]),
+        [
+          [tsStart, 'futu-cur-1m', 1200],
+          [tsMidPartial, 'futu-cur-1m', 420],
+          [tsLateWs, 'futu-ws-1m', 50],
+        ],
+      );
+
+      // Incremental call: uses bounded num (ceil(11.5m)+20 = 32) instead of 480
+      const res2 = await syncFutuOvernightStocks({
+        store,
+        rest,
+        cursor,
+        symbols: ['US.NVDA'],
+        nowMs: nowMs + 5 * 60_000,
+        paceMs: 0,
+      });
+      assert.equal(res2.errors.length, 0);
+      assert.equal(seenRequests[2]?.num, '32');
+      assert.equal(seenRequests[2]?.ext, '2');
+
+      // Rate-limit (-12011) stops loop immediately without calling subsequent symbols
+      failSymbolOnce = true;
+      const res3 = await syncFutuOvernightStocks({
+        store,
+        rest,
+        cursor,
+        symbols: ['US.NVDA', 'US.QQQ'],
+        nowMs: nowMs + 10 * 60_000,
+        paceMs: 0,
+      });
+      assert.equal(res3.rateLimited, true);
+      assert.equal(seenRequests.length, 4);
+    } finally {
+      globalThis.fetch = origFetch;
       rmSync(dir, { recursive: true, force: true });
     }
   });

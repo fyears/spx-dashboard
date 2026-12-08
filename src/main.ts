@@ -208,6 +208,7 @@ const accSaveWatchlistBtn = document.getElementById('acc-save-watchlist-btn') as
 const doFlushBtn = document.getElementById('do-flush-btn') as HTMLButtonElement;
 const doWake30Btn = document.getElementById('do-wake30-btn') as HTMLButtonElement;
 const doReloadBtn = document.getElementById('do-reload-btn') as HTMLButtonElement;
+const doResetCapBtn = document.getElementById('do-reset-cap-btn') as HTMLButtonElement;
 const doStatusSummary = document.getElementById('do-status-summary')!;
 
 const heatmapPopover = document.getElementById('heatmap-popover')!;
@@ -1833,7 +1834,9 @@ function initToolbarControls(): void {
     }
   });
 
-  const runCollectorControl = async (action: 'flush' | 'force_wake_30m' | 'reload' | 'wake') => {
+  const runCollectorControl = async (
+    action: 'flush' | 'force_wake_30m' | 'reload' | 'wake' | 'reset_cap',
+  ) => {
     try {
       const res = await fetch('/api/collector/control', {
         method: 'POST',
@@ -1849,6 +1852,7 @@ function initToolbarControls(): void {
   doFlushBtn.addEventListener('click', () => void runCollectorControl('flush'));
   doWake30Btn.addEventListener('click', () => void runCollectorControl('force_wake_30m'));
   doReloadBtn.addEventListener('click', () => void runCollectorControl('reload'));
+  doResetCapBtn.addEventListener('click', () => void runCollectorControl('reset_cap'));
 
   yhsSaveKeyBtn.addEventListener('click', async () => {
     const val = yehangsheKeyInput.value.trim();
