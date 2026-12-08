@@ -1717,6 +1717,8 @@ export function detectCausalPeakSeries(pts: SkewbotSeriesPoint[], kind: 'flex' |
 
 export interface CausalCallFlexTopPoint {
   timeMs: number;
+  flexCall: number | null;
+  callDealerTilt: number | null;
   mean30m: number | null;
   upper2s: number | null;
   zScore: number | null;
@@ -1729,13 +1731,17 @@ export interface CausalCallFlexTopPoint {
 
 /**
  * Strictly causal 1m-bucketed detector for the validated top-picking exhaustion setup:
- * `flex.callDealer` exceeding trailing 30m `mean + 2*std` while `tilt.callDealer > causal intraday avg`
+ * applies causal 20s median smoothing (`stabilizeCausalSeriesValues`, up to 4 samples; identity on
+ * `>= 60s` history) consistently to both `flex.callDealer` and `tilt.callDealer` before 1m bucketing,
+ * then checks `flexCall` exceeding trailing 30m `mean + 2*std` while `callDealerTilt > causal intraday avg`
  * (pre-15:30 ET only, 15m cooldown between `episodeStart` markers).
  */
 export function computeCausalCallFlexTopSignals(
   pts: readonly SkewbotSeriesPoint[],
 ): CausalCallFlexTopPoint[] {
   const out: CausalCallFlexTopPoint[] = [];
+  const stabFlex = stabilizeCausalSeriesValues(pts, (p) => p.flex.callDealer);
+  const stabTilt = stabilizeCausalSeriesValues(pts, (p) => p.tilt.callDealer);
   const completedMins: Array<{ minuteKey: number; flexCall: number | null; callDealer: number | null }> = [];
   let activeMinKey: number | null = null;
   let activeFlexCall: number | null = null;
@@ -1762,10 +1768,10 @@ export function computeCausalCallFlexTopSignals(
       activeCallDealer = null;
     }
 
-    const curFlex =
-      p.flex.callDealer !== null && Number.isFinite(p.flex.callDealer) ? p.flex.callDealer : null;
-    const curCd =
-      p.tilt.callDealer !== null && Number.isFinite(p.tilt.callDealer) ? p.tilt.callDealer : null;
+    const rawStabFlex = stabFlex[i] ?? null;
+    const curFlex = rawStabFlex !== null && Number.isFinite(rawStabFlex) ? rawStabFlex : null;
+    const rawStabCd = stabTilt[i] ?? null;
+    const curCd = rawStabCd !== null && Number.isFinite(rawStabCd) ? rawStabCd : null;
 
     const minWinStart = curMin - 30;
     const flexHist: number[] = [];
@@ -1813,6 +1819,8 @@ export function computeCausalCallFlexTopSignals(
 
     out.push({
       timeMs: p.timeMs,
+      flexCall: curFlex,
+      callDealerTilt: curCd,
       mean30m,
       upper2s,
       zScore,

@@ -153,8 +153,8 @@ Skewbot 所有突刺报警和图上峰值标注均**仅回望当前时刻及以�
   - **Flex 峰值门控**：当前值同时满足 $\ge 1.0 + \max(2.5, 2.2 \cdot \text{medExcess})$，且 $> \text{median} + 2.2 \cdot \text{scale}$，且超额曲率 $(\text{cur}-1) > (\text{prev}-1) \times 1.1$。
   - **Shear 峰值门控**：当前值同时满足 $\ge \max(0.035, 1.6 \cdot \text{median})$，且 $> \text{median} + 2.8 \cdot \text{scale}$，且 $> \text{prev} \times 1.15$。
 - **8 日实证摸顶预警线与提示（`computeCausalCallFlexTopSignals`）**：
-  - 按 **1 分钟严格因果桶**（以先前已闭合分钟构建过去 30 分钟至少 15 点的 `flex.callDealer` 均值与样本标准差，5s 实时流与 1m 历史口径一致）计算 **`30m +2σ` 橙色虚线**（`upper2s = mean30m + 2 * std`），并叠加当日累计因果均值 `callDealerAvg`（至少 15 分钟有效点）过滤。
-  - 仅在美东 `<= 15:30:00 ET`、满足 `Z >= 2.0` 且 `tilt.callDealer > callDealerAvg` 时判定 `rawTriggered = true`（15 分钟冷却期内首次标记 `episodeStart`）：在 `0d Flex` 主图右上/时间线标注 `▼ 摸顶做空`（正 GEX 时标注 `▼ 摸顶(正GEX)` 作谨空/多单止盈警示），同时在 Hover Tooltip（含实时 `Z` 值、Tilt 过滤状态与操作提示）及卡片标题徽标 `#badge-flex-top`（`▼ 摸顶做空` / 剩余 `15m` 窗口倒计时）同步提示；可通过顶部 `摸顶+2σ` 开关（`flex-top`）与系列胶囊 `30m +2σ`（`flex:top2s`）切换显隐。
+  - 先对 `flex.callDealer` 与 `tilt.callDealer` 执行全口径 `stabilizeCausalSeriesValues`（仅回望 `20s` 内最多 4 个样本的严格因果中值平滑，对 `>= 60s` 历史 1m 数据为严格恒等变换），消除 5s 单帧报价毛刺与分钟内多重检验偏差；再按 **1 分钟严格因果桶**（以先前已闭合分钟构建过去 30 分钟至少 15 点的平滑 `flexCall` 均值与无偏样本标准差）计算 **`30m +2σ` 橙色虚线**（`upper2s = mean30m + 2 * std`），并叠加当日累计因果均值 `callDealerAvg`（至少 15 分钟有效点）过滤，同时输出 `flexCall` 与 `callDealerTilt` 供 [src/skewbotCharts.ts](../src/skewbotCharts.ts) `renderFlexChart` 与 Hover Tooltip 同源绘制，确保 5s 实时流下曲线、圆点与触发阈值所见即所得。
+  - 仅在美东 `<= 15:30:00 ET`、满足 `Z >= 2.0` 且 `callDealerTilt > callDealerAvg` 时判定 `rawTriggered = true`（15 分钟冷却期内首次标记 `episodeStart`）：在 `0d Flex` 主图右上/时间线标注 `▼ 摸顶做空`（正 GEX 时标注 `▼ 摸顶(正GEX)` 作谨空/多单止盈警示），同时在 Hover Tooltip（含实时 `Z` 值、Tilt 过滤状态与操作提示）及卡片标题徽标 `#badge-flex-top`（`▼ 摸顶做空` / 剩余 `15m` 窗口倒计时）同步提示；可通过顶部 `摸顶+2σ` 开关（`flex-top`）与系列胶囊 `30m +2σ`（`flex:top2s`）切换显隐。
 
 ### 4.2 期限结构与曲面 Regime 分类
 

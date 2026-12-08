@@ -1009,13 +1009,6 @@ export function renderFlexChart(
   const tP = stabilizeCausalSeriesValues(pts, (p) => p.flex.putPaper);
   const tF = stabilizeCausalSeriesValues(pts, (p) => p.flex.fullPaper);
 
-  if (showQC) s.push({ label: 'Quote C', color: '#22c55e', fillArea: true, width: 1.7, getValue: (_p, idx) => qC[idx] ?? null });
-  if (showQP) s.push({ label: 'Quote P', color: '#a855f7', fillArea: true, width: 1.7, getValue: (_p, idx) => qP[idx] ?? null });
-  if (showQF) s.push({ label: 'Quote Full', color: '#c084fc', fillArea: true, width: 1.8, getValue: (_p, idx) => qF[idx] ?? null });
-  if (showTC) s.push({ label: 'Txn C', color: '#06b6d4', width: 1.25, getValue: (_p, idx) => tC[idx] ?? null });
-  if (showTP) s.push({ label: 'Txn P', color: '#ec4899', width: 1.25, getValue: (_p, idx) => tP[idx] ?? null });
-  if (showTF) s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (_p, idx) => tF[idx] ?? null });
-
   const topSigs: Array<CausalCallFlexTopPoint | null> = (() => {
     if (!showTopShort || pts.length === 0) return pts.map(() => null);
     const basePts = opts.fullSessionPts && opts.fullSessionPts.length > 0 ? opts.fullSessionPts : pts;
@@ -1025,6 +1018,14 @@ export function renderFlexChart(
     for (const sig of computed) byMs.set(sig.timeMs, sig);
     return pts.map((p) => byMs.get(p.timeMs) ?? null);
   })();
+  const getQC = (idx: number): number | null => topSigs[idx]?.flexCall ?? qC[idx] ?? null;
+
+  if (showQC) s.push({ label: 'Quote C', color: '#22c55e', fillArea: true, width: 1.7, getValue: (_p, idx) => getQC(idx) });
+  if (showQP) s.push({ label: 'Quote P', color: '#a855f7', fillArea: true, width: 1.7, getValue: (_p, idx) => qP[idx] ?? null });
+  if (showQF) s.push({ label: 'Quote Full', color: '#c084fc', fillArea: true, width: 1.8, getValue: (_p, idx) => qF[idx] ?? null });
+  if (showTC) s.push({ label: 'Txn C', color: '#06b6d4', width: 1.25, getValue: (_p, idx) => tC[idx] ?? null });
+  if (showTP) s.push({ label: 'Txn P', color: '#ec4899', width: 1.25, getValue: (_p, idx) => tP[idx] ?? null });
+  if (showTF) s.push({ label: 'Txn Full', color: '#f472b6', width: 1.3, getValue: (_p, idx) => tF[idx] ?? null });
 
   const alarmVal = ctrl.flexPeaks ? computeCausalFlexAlarmThreshold(pts) : undefined;
   const f2 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(2) : '--');
@@ -1080,7 +1081,7 @@ export function renderFlexChart(
         ctx.stroke();
         ctx.setLineDash([]);
 
-        const fv = qC[i] ?? pts[i]!.flex.callDealer;
+        const fv = getQC(i) ?? pts[i]!.flex.callDealer;
         if (fv !== null && Number.isFinite(fv)) {
           ctx.fillStyle = sig.isPositiveGex ? '#facc15' : '#f97316';
           ctx.strokeStyle = '#060911';
@@ -1113,7 +1114,7 @@ export function renderFlexChart(
     },
     buildTooltip: (p, idx) => {
       const rows: TooltipRow[] = [];
-      if (showQC) rows.push({ label: 'Quote C', value: f2(qC[idx] ?? p.flex.callDealer), color: '#22c55e' });
+      if (showQC) rows.push({ label: 'Quote C', value: f2(getQC(idx) ?? p.flex.callDealer), color: '#22c55e' });
       const sig = topSigs[idx];
       if (showTopShort && sig) {
         const zStr = sig.zScore !== null ? `Z${sig.zScore >= 0 ? '+' : ''}${sig.zScore.toFixed(2)}` : 'Z --';

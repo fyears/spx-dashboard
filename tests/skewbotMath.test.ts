@@ -902,13 +902,84 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
         mkPt(p.timeMs + 5_000, 9.9, 9.9), // intra-minute earlier tick overridden by minute close (+55s)
         mkPt(p.timeMs + 55_000, p.flex.callDealer!, p.tilt.callDealer!, p.netGexUsd),
       ]),
-      baseSeries[20]!,
-      baseSeries[21]!,
+      { ...baseSeries[20]!, timeMs: baseSeries[20]!.timeMs + 55_000 },
+      { ...baseSeries[21]!, timeMs: baseSeries[21]!.timeMs + 55_000 },
     ];
     const denseSigs = computeCausalCallFlexTopSignals(dense5s);
     const sigAt21Dense = denseSigs[denseSigs.length - 1]!;
     assert.ok(Math.abs(sigAt21Dense.upper2s! - sigs[21]!.upper2s!) < 1e-9);
     assert.ok(Math.abs(sigAt21Dense.zScore! - sigs[21]!.zScore!) < 1e-9);
+  });
+
+  it('suppresses isolated 5s quote-bounce spikes while confirming sustained 20s breakouts consistently', () => {
+    const mkPt = (
+      timeMs: number,
+      callFlex: number,
+      callTilt: number,
+      netGexUsd = -2_000_000,
+    ): SkewbotSeriesPoint => ({
+      timeMs,
+      spot: 7500,
+      impliedForward: 7500,
+      atmStraddleIv: 0.14,
+      netGexUsd,
+      fdvRaw: { P10: null, P20: null, P25: null, P30: null, P40: null, ATM: 0.14, C40: null, C30: null, C25: null, C20: null, C10: null },
+      fdvSmoothed: { P10: null, P20: null, P25: null, P30: null, P40: null, ATM: 0.14, C40: null, C30: null, C25: null, C20: null, C10: null },
+      tilt: { callDealer: callTilt, putDealer: -0.3, callPaper: null, putPaper: null, callRichness: null, putRichness: null },
+      flex: { callDealer: callFlex, putDealer: 2.0, fullDealer: callFlex, callPaper: null, putPaper: null, fullPaper: null },
+      shear: { upsideDealer: 0.01, downsideDealer: 0.01, fullDealer: 0.01 },
+      liquidity: { otmCalls: 1.0, otmPuts: 1.0, itmCalls: 1.0, itmPuts: 1.0 },
+    });
+
+    const t0 = Date.UTC(2026, 10, 3, 18, 0, 0); // 13:00 EST
+    const stream5s: SkewbotSeriesPoint[] = [];
+    for (let m = 0; m < 20; m++) {
+      const flexVal = 2.0 + (m % 2 === 0 ? 0.1 : -0.1);
+      for (let sec = 0; sec < 60; sec += 5) {
+        stream5s.push(mkPt(t0 + m * 60_000 + sec * 1000, flexVal, -0.10));
+      }
+    }
+
+    const m20Base = t0 + 20 * 60_000;
+    // Three baseline ticks at :00, :05, :10, then an isolated 1-tick spike at :15, then normal :20..:35
+    stream5s.push(mkPt(m20Base + 0, 2.0, -0.10));
+    stream5s.push(mkPt(m20Base + 5_000, 2.0, -0.10));
+    stream5s.push(mkPt(m20Base + 10_000, 2.0, -0.10));
+    const singleSpikeIdx = stream5s.length;
+    stream5s.push(mkPt(m20Base + 15_000, 4.5, 0.10)); // isolated 5s quote bounce (> +3σ raw)
+    stream5s.push(mkPt(m20Base + 20_000, 2.0, -0.10));
+    stream5s.push(mkPt(m20Base + 25_000, 2.0, -0.10));
+    stream5s.push(mkPt(m20Base + 30_000, 2.0, -0.10));
+    stream5s.push(mkPt(m20Base + 35_000, 2.0, -0.10));
+
+    // Sustained breakout across 3 consecutive 5s ticks (:40, :45, :50) above upper2s (~2.205)
+    stream5s.push(mkPt(m20Base + 40_000, 2.3, 0.05));
+    stream5s.push(mkPt(m20Base + 45_000, 2.3, 0.05));
+    const sustainedIdx = stream5s.length;
+    stream5s.push(mkPt(m20Base + 50_000, 2.3, 0.05));
+
+    const sigs = computeCausalCallFlexTopSignals(stream5s);
+    const stabFlex = stabilizeCausalSeriesValues(stream5s, (p) => p.flex.callDealer);
+
+    // Isolated 1-tick bounce must be suppressed by 20s causal median
+    const bounceSig = sigs[singleSpikeIdx]!;
+    assert.equal(bounceSig.flexCall, stabFlex[singleSpikeIdx]);
+    assert.ok(bounceSig.flexCall! < bounceSig.upper2s!);
+    assert.ok(bounceSig.zScore! < 2.0);
+    assert.equal(bounceSig.rawTriggered, false);
+    assert.equal(bounceSig.episodeStart, false);
+
+    // Sustained 20s breakout must align bit-for-bit with stabilized curve and trigger cleanly
+    const susSig = sigs[sustainedIdx]!;
+    assert.equal(susSig.flexCall, stabFlex[sustainedIdx]);
+    assert.ok(susSig.flexCall! >= susSig.upper2s!);
+    assert.ok(susSig.zScore! >= 2.0);
+    assert.equal(susSig.rawTriggered, true);
+    assert.equal(susSig.episodeStart, true);
+
+    // Strict causality: truncating right after the isolated bounce produces bit-identical output
+    const prefixSigs = computeCausalCallFlexTopSignals(stream5s.slice(0, singleSpikeIdx + 1));
+    assert.deepEqual(prefixSigs[singleSpikeIdx], sigs[singleSpikeIdx]);
   });
 
   it('supports extended GTH Night/Morning + Curb filtering while keeping default display and 30m +2s signals strictly RTH', () => {
