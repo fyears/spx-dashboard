@@ -82,6 +82,7 @@ export type D1ArchiveStreamName =
   | 'key_levels'
   | 'heatmap_buckets'
   | 'skewbot_points'
+  | 'hiro_points'
   | 'instruments';
 
 export const D1_ARCHIVE_STREAMS: readonly D1ArchiveStreamName[] = [
@@ -93,6 +94,7 @@ export const D1_ARCHIVE_STREAMS: readonly D1ArchiveStreamName[] = [
   'key_levels',
   'heatmap_buckets',
   'skewbot_points',
+  'hiro_points',
   'instruments',
 ];
 
@@ -101,7 +103,7 @@ export type AnyArchiveStreamName = ArchiveStreamName | D1ArchiveStreamName;
 export const GROUND_TRUTH_MANIFEST_KEY = '_manifests/ground-truth-latest.json';
 
 const DAILY_D1_ARCHIVE_KEY_RE =
-  /^(bars_1m|atm_straddle_1m|heatmap_buckets|skewbot_points)\/([A-Z0-9._-]{1,24})\/(\d{4}-\d{2}-\d{2})\/(bars_1m|atm_straddle_1m|heatmap_buckets|skewbot_points)-([A-Z0-9._-]{1,24})-(\d{8})\.ndjson\.gz$/;
+  /^(bars_1m|atm_straddle_1m|heatmap_buckets|skewbot_points|hiro_points)\/([A-Z0-9._-]{1,24})\/(\d{4}-\d{2}-\d{2})\/(bars_1m|atm_straddle_1m|heatmap_buckets|skewbot_points|hiro_points)-([A-Z0-9._-]{1,24})-(\d{8})\.ndjson\.gz$/;
 
 const YEARLY_D1_ARCHIVE_KEY_RE =
   /^(bars_1d|daily_mappings|opening_dealer_gex|key_levels)\/([A-Z0-9._-]{1,24})\/(\d{4})\/(bars_1d|daily_mappings|opening_dealer_gex|key_levels)-([A-Z0-9._-]{1,24})-(\d{4})\.ndjson\.gz$/;
@@ -119,7 +121,8 @@ export function isDailyD1ArchiveStream(stream: D1ArchiveStreamName): boolean {
     stream === 'bars_1m' ||
     stream === 'atm_straddle_1m' ||
     stream === 'heatmap_buckets' ||
-    stream === 'skewbot_points'
+    stream === 'skewbot_points' ||
+    stream === 'hiro_points'
   );
 }
 

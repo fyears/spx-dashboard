@@ -161,7 +161,7 @@ async function setupStores(dir: string): Promise<{
 }
 
 describe('D1 -> R2 hourly incremental archive exporter', () => {
-  it('exports all 9 D1 streams with deterministic keys, v2 SHA-256 metadata, and partial/open bar filtering', async () => {
+  it('exports all 10 D1 streams with deterministic keys, v2 SHA-256 metadata, and partial/open bar filtering', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'spx-d1-export-all-'));
     let db: SqliteD1Adapter | null = null;
     let heatmapDb: SqliteD1Adapter | null = null;
@@ -227,6 +227,26 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run('2026-12-04', '2026-12-04', closedTimeSec, 6051, JSON.stringify({ t: closedTimeSec, spot: 6051, flexD: 1.55 }), nowMs - 20_000, closedTimeSec * 1000, nowMs - 19_500);
+
+      // Seed hiro_points
+      await db.db
+        .prepare(
+          `INSERT INTO hiro_points (ticker, session_date, time_sec, spot, hiro_all, hiro_0dte, payload_json, source, updated_at, event_ts_ms, recv_ts_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'SPX',
+          '2026-12-04',
+          closedTimeSec,
+          6051,
+          125_000_000,
+          95_000_000,
+          JSON.stringify({ timeMs: closedTimeSec * 1000, spot: 6051, hiroAll: 125_000_000, hiro0dte: 95_000_000 }),
+          'do-flow',
+          nowMs - 20_000,
+          closedTimeSec * 1000,
+          nowMs - 19_400,
+        );
 
       // Seed key_levels
       await db.db
@@ -299,9 +319,9 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
 
       assert.equal(res.ok, true);
       assert.equal(res.done, true);
-      assert.equal(res.partitionsWritten, 9);
+      assert.equal(res.partitionsWritten, 10);
       assert.equal(res.partitionsDeleted, 0);
-      assert.equal(r2.counters.puts, 9);
+      assert.equal(r2.counters.puts, 10);
 
       const expectedSpxKeys = [
         'bars_1m/SPX/2026-12-04/bars_1m-SPX-20261204.ndjson.gz',
@@ -312,6 +332,7 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
         'key_levels/SPX/2026/key_levels-SPX-2026.ndjson.gz',
         'heatmap_buckets/SPX/2026-12-04/heatmap_buckets-SPX-20261204.ndjson.gz',
         'skewbot_points/SPX/2026-12-04/skewbot_points-SPX-20261204.ndjson.gz',
+        'hiro_points/SPX/2026-12-04/hiro_points-SPX-20261204.ndjson.gz',
       ];
       for (const k of expectedSpxKeys) {
         const obj = r2.stored.get(k);
@@ -368,6 +389,12 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
       const sbRows = parseNdjsonGz(r2.stored.get(expectedSpxKeys[7]!)!);
       assert.equal(sbRows.length, 1);
       assert.equal((sbRows[0]!.payload as { flexD: number }).flexD, 1.55);
+
+      // hiro_points must deserialize payload JSON cleanly
+      const hiroRows = parseNdjsonGz(r2.stored.get(expectedSpxKeys[8]!)!);
+      assert.equal(hiroRows.length, 1);
+      assert.equal(hiroRows[0]!.hiro_all, 125_000_000);
+      assert.equal((hiroRows[0]!.payload as { hiro0dte: number }).hiro0dte, 95_000_000);
     } finally {
       db?.close();
       heatmapDb?.close();
@@ -694,6 +721,7 @@ describe('D1 -> R2 hourly incremental archive exporter', () => {
       assert.equal(loaded.fullRunActive, true);
       assert.ok('heatmap_buckets' in loaded.streams);
       assert.ok('skewbot_points' in loaded.streams);
+      assert.ok('hiro_points' in loaded.streams);
       assert.ok('instruments' in loaded.streams);
     } finally {
       db?.close();

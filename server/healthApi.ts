@@ -274,6 +274,7 @@ const SPX_DAILY_HEAD_STREAMS: readonly D1ArchiveStreamName[] = [
   'atm_straddle_1m',
   'heatmap_buckets',
   'skewbot_points',
+  'hiro_points',
 ];
 
 async function headSpxDailyD1R2Objects(

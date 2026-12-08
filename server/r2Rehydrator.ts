@@ -503,6 +503,48 @@ async function applyRehydratedRows(
     return rows.length;
   }
 
+  if (stream === 'hiro_points') {
+    if (rows.length === 0) return 0;
+    const stmts: Array<{ sql: string; params: unknown[] }> = [];
+    const rowsPerStmt = 8; // 8 * 11 = 88 <= 100 D1 param limit
+    for (let i = 0; i < rows.length; i += rowsPerStmt) {
+      const slice = rows.slice(i, i + rowsPerStmt);
+      const placeholders = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+      const params: unknown[] = [];
+      for (const r of slice) {
+        const timeSec = Math.floor(toNum(r.time_sec));
+        const updatedAt = Math.floor(toNum(r.updated_at, Date.now()));
+        const payloadJson =
+          typeof r.payload === 'string'
+            ? r.payload
+            : typeof r.payload_json === 'string'
+              ? r.payload_json
+              : JSON.stringify(r.payload ?? {});
+        params.push(
+          String(r.ticker ?? 'SPX').toUpperCase(),
+          String(r.session_date ?? ''),
+          timeSec,
+          toNum(r.spot),
+          toNum(r.hiro_all),
+          toNum(r.hiro_0dte),
+          payloadJson,
+          String(r.source ?? 'do-flow'),
+          updatedAt,
+          toNullableNum(r.event_ts_ms) ?? timeSec * 1000,
+          toNullableNum(r.recv_ts_ms) ?? updatedAt,
+        );
+      }
+      stmts.push({
+        sql: `INSERT OR REPLACE INTO hiro_points
+                (ticker, session_date, time_sec, spot, hiro_all, hiro_0dte, payload_json, source, updated_at, event_ts_ms, recv_ts_ms)
+              VALUES ${placeholders}`,
+        params,
+      });
+    }
+    await execBatchStatements(targetDb, stmts);
+    return rows.length;
+  }
+
   if (stream === 'instruments') {
     if (rows.length === 0) return 0;
     const stmts: Array<{ sql: string; params: unknown[] }> = [];
@@ -708,6 +750,13 @@ async function queryD1PartitionCounts(
       `SELECT 'SPX' AS raw_sym, session_date AS part, COUNT(*) AS cnt
        FROM skewbot_points
        GROUP BY session_date`,
+    );
+  } else if (stream === 'hiro_points') {
+    rows = await queryAll<PartitionCountRow>(
+      db,
+      `SELECT ticker AS raw_sym, session_date AS part, COUNT(*) AS cnt
+       FROM hiro_points
+       GROUP BY ticker, session_date`,
     );
   } else {
     rows = await queryAll<PartitionCountRow>(

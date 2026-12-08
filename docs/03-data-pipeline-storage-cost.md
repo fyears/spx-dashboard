@@ -8,18 +8,19 @@
 
 > [!TIP]
 > **一句话消费原则**：
-> - **做历史回测、研究建模、离线复盘或 D1 灾备恢复** → 一律只读 `ARCHIVE_R2` 的 **`_manifests/ground-truth-latest.json` + 9 条 D1 确定性流 + 3 条 `curated/` 按小时高频融合流**（全部经 SHA-256 校验、去重排序、带双时态 `event_ts_ms` + `recv_ts_ms` 与 `finalized` 终态标志）。
-> - **R2 Bronze `raw` 分片、D1/SQLite 在线 12 表、DO `ctx.storage`/内存、本地/浏览器会话及 24h 合成 K 线** → 均属**在线服务/采集/收敛过程中的运行时产物**，事后研究不应直接拼读原始零散分片或运行时控制键。
+> - **做历史回测、研究建模、离线复盘或 D1 灾备恢复** → 一律只读 `ARCHIVE_R2` 的 **`_manifests/ground-truth-latest.json` + 10 条 D1 确定性流 + 3 条 `curated/` 按小时高频融合流**（全部经 SHA-256 校验、去重排序、带双时态 `event_ts_ms` + `recv_ts_ms` 与 `finalized` 终态标志）。
+> - **R2 Bronze `raw` 分片、D1/SQLite 在线 13 表、DO `ctx.storage`/内存、本地/浏览器会话及 24h 合成 K 线** → 均属**在线服务/采集/收敛过程中的运行时产物**，事后研究不应直接拼读原始零散分片或运行时控制键。
 
 ### 0.1 事后可直接消费的 Ground Truth 路径（全在 `ARCHIVE_R2` / `spx-market-archive`）
 
 | 类别 | R2 对象路径模板 | 更新频率与触发时刻 | 分区粒度 | 数据粒度与存储格式 | 终态（`finalized='true'`）判定 |
 | --- | --- | --- | --- | --- | --- |
-| **真相索引 Manifest** | `_manifests/ground-truth-latest.json` | Cron `*/15 * * * *`（及 Node 15m 后台 / CLI）当 D1、raw 融合或对账任一有更新时重写 | 全局单文件快照 | **明文 JSON**：汇总 9 流导出水位/游标、`curated/` 分区与摘要、`latestReconcile` 全量对账结论 | —（元数据索引快照） |
+| **真相索引 Manifest** | `_manifests/ground-truth-latest.json` | Cron `*/15 * * * *`（及 Node 15m 后台 / CLI）当 D1、raw 融合或对账任一有更新时重写 | 全局单文件快照 | **明文 JSON**：汇总 10 流导出水位/游标、`curated/` 分区与摘要、`latestReconcile` 全量对账结论 | —（元数据索引快照） |
 | **D1 确定流 · 分钟 K 线** | `bars_1m/{TICKER}/{YYYY-MM-DD}/bars_1m-{TICKER}-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量扫脏分区；有未完结/`deferredPartitions` 积压时每 `15m`（`:30/:45/:00`）续跑；`20:30 ET` EOD 重扫 | 标的 × ET `trade_date`（`SPX/ESMAIN/SPY` 等） | **1 分钟真实 OHLCV**（已剔除 `%-partial` 与未收盘分钟，`ktype=1`）· Gzip NDJSON + `sha256` | 历史日即时标 `true`；当日于 `20:30 ET` EOD 标 `true` |
 | **D1 确定流 · 跨式期权** | `atm_straddle_1m/{TICKER}/{YYYY-MM-DD}/atm_straddle_1m-{TICKER}-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量更新；积压每 `15m` 续跑；`20:30 ET` EOD 终态化 | 标的 × ET `session_date` | **1 分钟 ATM 0DTE 跨式期权价格与 IV**（含 `strike`, `spot`, `call/put price & iv`） | 历史日即时标 `true`；当日于 `20:30 ET` 标 `true` |
 | **D1 确定流 · 交易商热力图** | `heatmap_buckets/{TICKER}/{YYYY-MM-DD}/heatmap_buckets-{TICKER}-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量更新；积压每 `15m` 续跑；`20:30 ET` EOD 终态化 | 标的 × ET `session_date` | **5m / 1m Dealer GEX 分布桶**（已将 D1 二进制编码解码为明文 `cells: [{ strike, gex }]` JSON） | 历史日即时标 `true`；当日于 `20:30 ET` 标 `true` |
 | **D1 确定流 · Skewbot 时序** | `skewbot_points/SPX/{YYYY-MM-DD}/skewbot_points-SPX-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量更新；积压每 `15m` 续跑；`20:30 ET` EOD 终态化 | `SPX` × ET `session_date` | **5 秒级 Skewbot 完整帧**（含 `fdvRaw/Smoothed`, `tilt`, `flex`, `shear`, `liquidity`, `flow` 及每 15s 曲面快照） | 历史日即时标 `true`；当日于 `20:30 ET` 标 `true` |
+| **D1 确定流 · HIRO 对冲流** | `hiro_points/{TICKER}/{YYYY-MM-DD}/hiro_points-{TICKER}-{YYYYMMDD}.ndjson.gz` | 每小时 `:15` 增量更新；积压每 `15m` 续跑；`20:30 ET` EOD 终态化 | `SPX` × ET `session_date` | **5 秒级 HIRO 对冲流完整帧**（含 `All/0DTE/Rest`、`Call/Put`、`d1m/d5m/d15m`、多腿包隔离遥测与反序列化 JSON `payload`） | 历史日即时标 `true`；当日于 `20:30 ET` 标 `true` |
 | **D1 确定流 · 官方日线** | `bars_1d/{TICKER}/{YYYY}/bars_1d-{TICKER}-{YYYY}.ndjson.gz` | 每小时 `:15` 增量覆盖当年分片（实际主写于 `16:05–16:45 ET` EOD 后） | 标的 × 自然年 `YYYY` | **日级（1D）官方 OHLCV**（`ktype=2`，美东 `00:00 ET` 对齐） | 过往年份标 `true`；当年待跨年后标 `true` |
 | **D1 确定流 · 跨标的映射** | `daily_mappings/{TICKER}/{YYYY}/daily_mappings-{TICKER}-{YYYY}.ndjson.gz` | 每小时 `:15` 增量更新（主写于 `16:05–16:45 ET` EOD） | 指数标的（`SPX`/`NDX`）× 年 `YYYY` | **每日基差与比率**（`basis`, `ratio`, `basis_source`, `ratio_source`） | 过往年份标 `true`；当年跨年后标 `true` |
 | **D1 确定流 · 开收盘 GEX** | `opening_dealer_gex/{TICKER}/{YYYY}/opening_dealer_gex-{TICKER}-{YYYY}.ndjson.gz` | 每小时 `:15` 增量更新（RTH 开盘与 `16:00 ET` 收盘后刷新） | 标的 × 年 `YYYY` | **每日 09:31 开盘与 16:00 收盘 0DTE GEX 汇总**（含 `gamma_flip`, `king_strike`, walls, `regime`） | 过往年份标 `true`；当年跨年后标 `true` |
@@ -34,7 +35,7 @@
 | 存储层 | 物理位置 / 键名 / 表名 | 写入与维护周期 | 对应存储信息与用途 | 是否进 Ground Truth / 可重建性 |
 | --- | --- | --- | --- | --- |
 | **R2 Bronze 原始着陆流** | `{nbbo,flow,ticks,heatmap,skewbot}/{TICKER}/{YYYY-MM-DD}/{HH}/{stream}-{TICKER}-{YYYYMMDD}T{HHMMSS}ET-{count}-{randHex}.ndjson.gz`（含早期无 ticker 旧前缀只读兼容） | DO 每 **5 分钟**全量刷写；单标的超 **3 MiB / 40,000 行**或整条流达 **10 MiB / 60,000 行**时按分标的选择性提前刷重队列至 6 MiB 目标以下，逐标的串行 PUT（失败 15s 退避、上限 100k 行 / 16 MiB） | DO 流式采集第一现场原始批次（`layer='raw'`，只增不删）；其中 `nbbo/flow/ticks` 会被定期融合进 `curated/`；`heatmap/skewbot` 原始片作流式审计备份（完整分析改读 `heatmap_buckets` / `skewbot_points`） | **原始着陆层，非最终收敛查询入口** |
-| **D1 / SQLite 业务热表（8 张表 → 9 条流）** | `DB`: `bars`, `daily_mappings`, `atm_straddle_1m`, `skewbot_points`, `key_levels`, `instruments`<br>`HEATMAP_DB`: `heatmap_buckets`, `opening_dealer_gex`<br>（Node 模式对应本地 `data/market.db` 与 `data/heatmap.db`） | 实时在线低延迟读写（`bars`/`skewbot_points` 30s 刷盘；`atm_straddle` 60s；`heatmap` 5m 边界压缩存储；Futu EOD 日线/映射） | 支撑前端主图、`/skewbot`、Heatmap、Key Levels、跨标的反算实时 API 查询的热数据库 | **可随时通过 [`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 从 R2 9 流强制校 SHA-256 无损重建** |
+| **D1 / SQLite 业务热表（9 张表 → 10 条流）** | `DB`: `bars`, `daily_mappings`, `atm_straddle_1m`, `skewbot_points`, `hiro_points`, `key_levels`, `instruments`<br>`HEATMAP_DB`: `heatmap_buckets`, `opening_dealer_gex`<br>（Node 模式对应本地 `data/market.db` 与 `data/heatmap.db`） | 实时在线低延迟读写（`bars`/`skewbot_points`/`hiro_points` 30s 刷盘；`atm_straddle` 60s；`heatmap` 5m 边界压缩存储；Futu EOD 日线/映射） | 支撑前端主图、`/skewbot`、`/hiro`、Heatmap、Key Levels、跨标的反算实时 API 查询的热数据库 | **可随时通过 [`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 从 R2 10 流强制校 SHA-256 无损重建** |
 | **D1 `kv_store` 运行态控制键** | `r2_d1_archive_state_v1`, `r2_raw_compaction_state_v1`, `r2_ground_truth_reconcile_v1`, `r2_ground_truth_manifest_v1`, `collector_daily_stats_history_v1`<br>`futu_oauth_pending:{state}`, `yhs_ws_lease[:<scopeHash>]` | 每次 Cron 导出/融合/对账更新游标与摘要；DO 每 5m / 换日 / 休眠滚动写入近 60 日 `dailyStats` 历史快照；OAuth PKCE / YHS WS 租约锁 | 分页游标（`resumeCursor`）、`deferredPartitions`、旧日级已清理记录、最近对账 JSON、60 日 DO 配额/Credit 历史账单、临时 OAuth/WS 租约控制状态 | **纯运行时控制态，严禁导出到 R2** |
 | **D1 账号与审计限流表（3 张安全表）** | `DB.accounts`<br>`VISITS_DB.visit_hourly`, `VISITS_DB.auth_rate_limit`<br>（Node 对应 `data/visits.db`） | 登录、改密、绑定凭证、访问 `/visits` 或触发防爆破计数时实时更新 | PBKDF2 密码哈希与 AES-256-GCM 私钥密文、`WITHOUT ROWID` UTC 整点访客统计、IP/全局登录锁定期 | **涉密或运维安全审计表，严禁导出到 R2** |
 | **Durable Object 内部状态** | `ctx.storage`：`dailyStats`, `forceWakeUntilMs`, Alarm<br>内存热态：`WsBarAggregator`, `nbboBook` (180s), `recentFlowEvents` (60s), `flowPulseGenerations` (16m/180 帧), `archiveBuffers`, `tokenRefreshInFlight` | 内存 5s/60s 实时运转；DO 关闭或空闲前将 `dailyStats` 与 Alarm 写入 `ctx.storage` | 24×5 采集引擎状态机、1m 成棒缓冲、5s Skewbot/FlowPulse 窗口、Token 串行刷新互斥锁、R2 重试队列 | **纯内存 + DO 实例状态** |
@@ -209,8 +210,8 @@ flowchart LR
 | `heatmap` | `heatmapWatchlist`（12 标的） | 每 5m 抓取到新快照时全量落缓冲 | 原始 `{ strike, gex }[]` 明文明细 + `spot_usd` + 双时态 |
 | `skewbot` | `SPX` | RTH 每 5s 同步落缓冲 | 完整 `SkewbotSeriesPoint`（含 `fdvRaw/Smoothed`, `tilt`, `flex`, `shear`, `liquidity`, `flow`, 15s 快照） |
 
-#### B. Silver/Gold 确定性业务表收敛层（9 个全业务表确定性流，[`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts)）
-覆盖 D1/SQLite **全部 8 张业务热表（按粒度拆分为 9 条确定性收敛流**，彻底消除 `heatmap_buckets` / `skewbot_points` 绕过 DO 写入导致 R2 缺数的分叉），统一写入 `schema_version='2'`, `layer='curated'`, `sha256`, `finalized='true'|'false'`。
+#### B. Silver/Gold 确定性业务表收敛层（10 个全业务表确定性流，[`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts)）
+覆盖 D1/SQLite **全部 9 张业务热表（按粒度拆分为 10 条确定性收敛流**，彻底消除 `heatmap_buckets` / `skewbot_points` / `hiro_points` 写入导致 R2 缺数的分叉），统一写入 `schema_version='2'`, `layer='curated'`, `sha256`, `finalized='true'|'false'`。
 - **`deferredPartitions` 防漏导机制**：若 `bars_1m` 导出某日分区时因存在 `%-partial` 或当前未收盘分钟（`time_sec >= openMinuteCutoffSec`）跳过了部分行，自动将该分区登记进 `deferredPartitions`，即便水位线已前推、后续无新写操作也会在下一轮强制重导直至完整收口；若有效行与跳过行皆为 `0` 且支持删除，自动调用 `bucket.delete` 清理 R2 残留空分区。
 - **每日 `20:30 ET` EOD 终态化扫描**：美东收盘校准完成后触发重导出近 3 天日级分区，打标 `finalized='true'`。
 
@@ -220,6 +221,7 @@ flowchart LR
 | `atm_straddle_1m` | `DB.atm_straddle_1m` | 按日：`atm_straddle_1m/{TICKER}/{YYYY-MM-DD}/atm_straddle_1m-{TICKER}-{YYYYMMDD}.ndjson.gz` | 按 `(ticker, session_date)` 整日确定性覆盖 |
 | `heatmap_buckets` | `HEATMAP_DB.heatmap_buckets` | 按日：`heatmap_buckets/{TICKER}/{YYYY-MM-DD}/heatmap_buckets-{TICKER}-{YYYYMMDD}.ndjson.gz` | 自动调 `decodeHeatmapPayload` 解码二进制为可读明文 `cells: [{ strike, gex }]`（兼顾离线脚本导出与 DO 路径） |
 | `skewbot_points` | `DB.skewbot_points` | 按日：`skewbot_points/SPX/{YYYY-MM-DD}/skewbot_points-SPX-{YYYYMMDD}.ndjson.gz` | 同时涵盖 DO 5s 与 Futu/前端保存的点位，反序列化为结构化 JSON `payload` |
+| `hiro_points` | `DB.hiro_points` | 按日：`hiro_points/{TICKER}/{YYYY-MM-DD}/hiro_points-{TICKER}-{YYYYMMDD}.ndjson.gz` | 同时涵盖 DO 5s 实时与 R2 历史补录的 HIRO 点位，反序列化为结构化 JSON `payload` |
 | `bars_1d` | `DB.bars (ktype=2)` | 按年：`bars_1d/{TICKER}/{YYYY}/bars_1d-{TICKER}-{YYYY}.ndjson.gz` | 按 `(symbol, year)` 整年导出 |
 | `daily_mappings` | `DB.daily_mappings` | 按年：`daily_mappings/{TICKER}/{YYYY}/daily_mappings-{TICKER}-{YYYY}.ndjson.gz` | 按 `(index_symbol, year)` 整年导出 |
 | `opening_dealer_gex` | `HEATMAP_DB.opening_dealer_gex` | 按年：`opening_dealer_gex/{TICKER}/{YYYY}/opening_dealer_gex-{TICKER}-{YYYY}.ndjson.gz` | 涵盖开盘 + 收盘 GEX 字段 |
@@ -232,8 +234,8 @@ flowchart LR
    - **防饥饿与非阻塞调度**：脏分区严格按 `finalized` 已闭小时优先、再到 `dateStr / hourStr` 升序、最后按 `compactedAtMs` 最早（未融合过最优先）排序，彻底防止高频字母靠前标的（如 `AAPL`）在开盘时段饿死其他标的及 `nbbo`/`ticks`；若某超大分区超出剩余 `maxShardReads`，立即让位继续处理后续小分区并置 `pendingBacklog = true` 下轮续跑；
    - **CF Worker 128 MiB Isolate 内存安全引擎**：由 [`StreamingSha256`](../server/r2Archive.ts)、[`createStreamingGzipSha256Writer`](../server/r2Archive.ts) 与 [`forEachGunzipLine`](../server/r2Archive.ts) 提供全流式分块解压/压缩与边写边摘要，彻底消除多份大字符串拷贝；
    - **大分区时间切片两阶段模式**：单小时 `<= 2 MiB gz` 走单遍流式归并，`> 2 MiB gz`（上限 `48 MiB gz`）自动切分为 `4..24` 个半开连续时间切片 `[lo, hi)`（优先用碎片 `customMetadata` 上下界，S3 `ListObjectsV2` 缺元数据时回退 `[hourStart, hourEnd)` 切片）逐段去重排序写入同一流式 gzip 管道（输出字节流与 `sha256` 与单遍归并完全一致）；单轮预算限制 `16` 分区 / `250` 分片读 / `16 MiB gz`，并增量持久化 `kv_store` 断点。
-2. **统一真相索引 Manifest**：自动发布 `_manifests/ground-truth-latest.json`，汇总 9 流导出水位、`curated/` 分区与最近一次对账状态。
-3. **无损重建与对账（Rehydrate & Reconcile）**：[`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 下载 R2 确定性对象并**强制校验 `sha256`**（篡改即拒）后按 D1 `<100` 参数限制无损重灌进任意空/新 D1 或 SQLite 库；[`reconcileD1WithR2`](../server/r2Rehydrator.ts) 逐一核对 D1 与 R2 的分区行数、`sha256` 存在性与历史 `finalized` 状态，验证 `ARCHIVE_R2` 作为唯一 Ground Truth 的完备性。
+2. **统一真相索引 Manifest**：自动发布 `_manifests/ground-truth-latest.json`，汇总 10 流导出水位、`curated/` 分区与最近一次对账状态。
+3. **无损重建与对账（Rehydrate & Reconcile）**：[`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 下载 R2 确定性对象并**强制校验 `sha256`**（篡改即拒）后按 D1 `<100` 参数限制无损重灌进任意空/新 D1 或 SQLite 库；[`reconcileD1WithR2`](../server/r2Rehydrator.ts) 逐一核对 D1 与 R2 的 10 流分区行数、`sha256` 存在性与历史 `finalized` 状态，验证 `ARCHIVE_R2` 作为唯一 Ground Truth 的完备性。
 
 > [!NOTE]
 > **哪些表始终严禁归档到 R2？**
@@ -251,7 +253,7 @@ flowchart LR
 | --- | --- | --- | --- | --- | --- |
 | **Workers 请求** | `1,000 万次 / 月`（Paid 含） | Cron `96 次/日` + 浏览器交互数百~数千次 | `~5万 ~ 20万 次 / 月` | — | **\$0** |
 | **Durable Object Active Duration** | `400,000 GB-s / 月`（128 MB 实例即 ~312.5 万秒 ≈ 868 小时/月） | 仅 YHS 时段(16h)：`57,600s`；开 Futu 夜盘(24h)：`86,400s` | 16h/日：`~1.21M s` ≈ `151k GB-s`<br>24×5：`~1.87M s` ≈ **`234k GB-s`** | `activeSecLimit = 90,000 / 日` | **\$0**（低于 400k 限额；若长期开 2 实例则会超） |
-| **D1 写入行数** | `5,000 万行写 / 月`（Paid 含） | `bars` 1m(~2万) + `skewbot_points`(~4.7k) + `straddle`(390) + `heatmap`(~2.8k) + `futu`(~1.5k) + `ws` 盘中 ≈ **3万 ~ 7万 行/日** | **65万 ~ 150万 行 / 月** | `d1RowsLimit = 300,000 / 日` | **\$0**（占限额 `< 4%`） |
+| **D1 写入行数** | `5,000 万行写 / 月`（Paid 含） | `bars` 1m(~2万) + `skewbot_points`(~4.7k) + `hiro_points`(~4.7k) + `straddle`(390) + `heatmap`(~2.8k) + `futu`(~1.5k) + `ws` 盘中 ≈ **3.5万 ~ 7.5万 行/日** | **75万 ~ 160万 行 / 月** | `d1RowsLimit = 300,000 / 日` | **\$0**（占限额 `< 4%`） |
 | **D1 读取 & 存储** | `250 亿行读 / 月`，`5 GB` 存储 | 看板查询 + 小时归档扫描（带索引） | 远低于限额；Heatmap 已二进制压缩（`codec=2`） | — | **\$0** |
 | **R2 Class A (PUT / LIST)** | `100 万次 / 月`（免费层） | 流式（5m×12h/24h 分桶×多 ticker）：`~3,000 ~ 7,000 PUT/日` + 小时 D1 导出：`~300 ~ 600 PUT/日` ≈ **3,500 ~ 8,000 PUT/日** | **7.5万 ~ 17万 次 / 月** | `r2PutsLimit = 40,000 / 日` | **\$0**（占限额 `< 20%`） |
 | **R2 存储与出站流量** | `10 GB / 月`存储，出站 `\$0` | 全部经过 Gzip 压缩（流式 + curated 合计视 NBBO/Flow 活跃度变化） | 约 `数 GB ~ 数十 GB / 月`（超 `10 GB` 部分按 `\$0.015/GB·月` 计费） | 浏览器上传单文件上限 `32 MB` | **极低（<$1/月 量级）** |

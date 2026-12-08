@@ -532,6 +532,7 @@ export type VisitAction =
   | 'visit_site'
   | 'visit_visits'
   | 'visit_skewbot'
+  | 'visit_hiro'
   | 'visit_health'
   | 'auth_password_attempt'
   | 'auth_password_success'
@@ -551,6 +552,7 @@ export const VISIT_ACTIONS: readonly VisitAction[] = [
   'visit_site',
   'visit_visits',
   'visit_skewbot',
+  'visit_hiro',
   'visit_health',
   'auth_password_attempt',
   'auth_password_success',
@@ -890,6 +892,7 @@ export interface CollectorStatusResponse {
     heatmap: number;
     skewbot: number;
     d1Skewbot: number;
+    d1Hiro?: number;
   };
   dailyStats: {
     date: string;
@@ -954,6 +957,90 @@ export interface SkewbotSavePointsRequest {
   points: Array<{
     timeSec: number;
     spot: number;
+    payloadJson: string;
+  }>;
+}
+
+export interface StoredHiroPoint {
+  ticker: string;
+  sessionDate: string;
+  timeSec: number;
+  spot: number;
+  hiroAll: number;
+  hiro0dte: number;
+  payloadJson: string;
+  source: string;
+  eventTsMs?: number | null;
+  recvTsMs?: number | null;
+}
+
+export interface HiroHistoryDateInfo {
+  sessionDate: string;
+  pointCount: number;
+  lastTimeSec: number;
+  source?: string;
+}
+
+export interface HiroGexLevelsSummary {
+  netGexUsd: number | null;
+  callWall: number | null;
+  putWall: number | null;
+  gammaFlip: number | null;
+  kingStrike: number | null;
+}
+
+export interface HiroHistoryResponse {
+  ok: boolean;
+  ticker: string;
+  sessionDate: string;
+  points: StoredHiroPoint[];
+  dates: HiroHistoryDateInfo[];
+  r2AvailableDates?: string[];
+  gexLevels?: HiroGexLevelsSummary | null;
+  error?: string;
+}
+
+export interface HiroLiveResponse {
+  ok: boolean;
+  ticker: string;
+  sessionDate: string;
+  point: unknown | null;
+  latestSpot: number | null;
+  updatedAtMs: number | null;
+  status?: CollectorStatusResponse;
+  error?: string;
+}
+
+export interface HiroBackfillRequest {
+  date?: string;
+  stepSec?: number;
+  all?: boolean;
+}
+
+export interface HiroBackfillItemResult {
+  date: string;
+  written: number;
+  flowRows: number;
+  nbboRows: number;
+  skipped?: string;
+}
+
+export interface HiroBackfillResponse {
+  ok: boolean;
+  results: HiroBackfillItemResult[];
+  totalWritten: number;
+  error?: string;
+}
+
+export interface HiroSavePointsRequest {
+  ticker?: string;
+  sessionDate: string;
+  source?: string;
+  points: Array<{
+    timeSec: number;
+    spot: number;
+    hiroAll: number;
+    hiro0dte: number;
     payloadJson: string;
   }>;
 }

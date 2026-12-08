@@ -10,12 +10,15 @@ import type {
   HeatmapIntervalSec,
   HeatmapPollSnapshotRequest,
   HeatmapTicker,
+  HiroGexLevelsSummary,
+  HiroSavePointsRequest,
   OpeningDealerGexFetchRequest,
   SaveLevelsRequest,
   SkewbotExpirationInfo,
   SkewbotOptionContract,
   SkewbotSavePointsRequest,
   StockSymbol,
+  StoredHiroPoint,
   StoredSkewbotPoint,
   StraddleFillRequest,
   StraddleRecordLiveRequest,
@@ -42,6 +45,9 @@ import { FutuOAuthManager } from './oauth.ts';
 import { getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import type { MarketEngine } from './engine.ts';
 import { FutuApiError, FutuCloudRestClient } from './futuRest.ts';
+import { listR2FlowDatesForTicker } from './hiroBackfill.ts';
+import { etWallTimeToEpochMs } from './marketSchedule.ts';
+import { type R2BucketLike } from './r2Archive.ts';
 import { YehangsheApiError, formatEtDate } from './yehangsheRest.ts';
 
 const SKEWBOT_EXPIRATIONS_TTL_MS = 15 * 60 * 1000;
@@ -263,6 +269,7 @@ export function getYehangsheApiKey(
 
 export interface ApiHooks {
   account?: AccountContext;
+  r2Bucket?: R2BucketLike | null;
   onOAuthAuthorized?: () => void;
   onOAuthLogout?: () => void;
   onAccountCredentialsChanged?: () => Promise<void> | void;
@@ -1498,6 +1505,203 @@ async function routeApiRequest(
     }
     try {
       const written = await engine.store.upsertSkewbotPoints(clean);
+      return jsonResponse({ ok: true, written });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        500,
+      );
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/hiro/spx/history') {
+    const reqDate = url.searchParams.get('date')?.trim() ?? '';
+    const sessionDate = /^\d{4}-\d{2}-\d{2}$/.test(reqDate) ? reqDate : formatEtDate(Date.now());
+    const rthOpenSec = Math.floor(etWallTimeToEpochMs(sessionDate, 9, 30) / 1000);
+    const rthCloseSec = Math.floor(etWallTimeToEpochMs(sessionDate, 16, 0) / 1000);
+    try {
+      const hmStore = engine.heatmapStore;
+      const [points, dates, r2AvailableDates, openGex, hmBucketsAll] = await Promise.all([
+        engine.store.getHiroSession('SPX', sessionDate),
+        engine.store.listHiroDates('SPX', 60),
+        hooks.r2Bucket ? listR2FlowDatesForTicker(hooks.r2Bucket, 'SPX').catch(() => []) : Promise.resolve([]),
+        hmStore ? hmStore.getOpeningDealerGex('SPX', sessionDate).catch(() => null) : Promise.resolve(null),
+        hmStore
+          ? hmStore
+              .getBucketsRange({
+                ticker: 'SPX',
+                intervalSec: 300,
+                fromSec: rthOpenSec - 300,
+                toSec: rthCloseSec + 300,
+                dteFilter: 'all',
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      const hmBuckets =
+        hmBucketsAll.length > 0 || !hmStore
+          ? hmBucketsAll
+          : await hmStore
+              .getBucketsRange({
+                ticker: 'SPX',
+                intervalSec: 300,
+                fromSec: rthOpenSec - 300,
+                toSec: rthCloseSec + 300,
+                dteFilter: '0',
+              })
+              .catch(() => []);
+
+      let netGexUsd: number | null = openGex?.closeTotalGexUsd ?? openGex?.totalGexUsd ?? null;
+      let callWall: number | null = openGex?.callWallStrikeUsd ?? null;
+      let putWall: number | null = openGex?.putWallStrikeUsd ?? null;
+      const gammaFlip: number | null = openGex?.gammaFlipUsd ?? null;
+      let kingStrike: number | null = openGex?.kingStrikeUsd ?? null;
+
+      if (hmBuckets.length > 0) {
+        let latestBucketSec = -1;
+        for (const b of hmBuckets) {
+          if (b.timeSec > latestBucketSec) latestBucketSec = b.timeSec;
+        }
+        const byStrike = new Map<number, number>();
+        for (const b of hmBuckets) {
+          if (b.timeSec !== latestBucketSec) continue;
+          for (const c of b.cells) {
+            if (Number.isFinite(c.strike) && Number.isFinite(c.gex)) {
+              byStrike.set(c.strike, (byStrike.get(c.strike) ?? 0) + c.gex);
+            }
+          }
+        }
+        if (byStrike.size > 0) {
+          let sumGex = 0;
+          let maxPosStrike: number | null = null;
+          let maxPosGex = 0;
+          let minNegStrike: number | null = null;
+          let minNegGex = 0;
+          let maxAbsStrike: number | null = null;
+          let maxAbsGex = 0;
+          for (const [strike, gex] of byStrike.entries()) {
+            sumGex += gex;
+            if (gex > maxPosGex) {
+              maxPosGex = gex;
+              maxPosStrike = strike;
+            }
+            if (gex < minNegGex) {
+              minNegGex = gex;
+              minNegStrike = strike;
+            }
+            if (Math.abs(gex) > maxAbsGex) {
+              maxAbsGex = Math.abs(gex);
+              maxAbsStrike = strike;
+            }
+          }
+          if (netGexUsd === null && sumGex !== 0) netGexUsd = sumGex;
+          if (callWall === null) callWall = maxPosStrike;
+          if (putWall === null) putWall = minNegStrike;
+          if (kingStrike === null) kingStrike = maxAbsStrike;
+        }
+      }
+
+      const gexLevels: HiroGexLevelsSummary | null =
+        netGexUsd !== null ||
+        callWall !== null ||
+        putWall !== null ||
+        gammaFlip !== null ||
+        kingStrike !== null
+          ? { netGexUsd, callWall, putWall, gammaFlip, kingStrike }
+          : null;
+
+      return jsonResponse({
+        ok: true,
+        ticker: 'SPX',
+        sessionDate,
+        points,
+        dates,
+        r2AvailableDates,
+        gexLevels,
+      });
+    } catch (err) {
+      return jsonResponse(
+        {
+          ok: false,
+          ticker: 'SPX',
+          sessionDate,
+          points: [],
+          dates: [],
+          error: err instanceof Error ? err.message : String(err),
+        },
+        500,
+      );
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/hiro/spx/points') {
+    const body = (await request.json().catch(() => null)) as Partial<HiroSavePointsRequest> | null;
+    const validDate = /^\d{4}-\d{2}-\d{2}$/;
+    if (
+      !body ||
+      typeof body.sessionDate !== 'string' ||
+      !validDate.test(body.sessionDate) ||
+      !Array.isArray(body.points)
+    ) {
+      return jsonResponse({ ok: false, error: 'Invalid hiro points payload' }, 400);
+    }
+    const ticker =
+      typeof body.ticker === 'string' && /^[A-Z0-9._-]{1,12}$/i.test(body.ticker.trim())
+        ? body.ticker.trim().toUpperCase()
+        : 'SPX';
+    const source =
+      typeof body.source === 'string' && body.source.trim().length > 0
+        ? body.source.trim().slice(0, 48)
+        : 'client-import';
+    const clean: StoredHiroPoint[] = [];
+    for (const p of body.points.slice(0, 5000)) {
+      if (
+        p &&
+        typeof p.timeSec === 'number' &&
+        Number.isFinite(p.timeSec) &&
+        p.timeSec > 0 &&
+        typeof p.spot === 'number' &&
+        Number.isFinite(p.spot) &&
+        p.spot > 0 &&
+        typeof p.hiroAll === 'number' &&
+        Number.isFinite(p.hiroAll) &&
+        typeof p.hiro0dte === 'number' &&
+        Number.isFinite(p.hiro0dte) &&
+        typeof p.payloadJson === 'string' &&
+        p.payloadJson.length > 2 &&
+        p.payloadJson.length <= 16_384
+      ) {
+        let eventTsMs = Math.floor(p.timeSec) * 1000;
+        let recvTsMs = Date.now();
+        try {
+          const parsedPayload = JSON.parse(p.payloadJson) as {
+            eventTimeMs?: number;
+            timeMs?: number;
+          };
+          if (typeof parsedPayload.eventTimeMs === 'number' && Number.isFinite(parsedPayload.eventTimeMs)) {
+            eventTsMs = parsedPayload.eventTimeMs;
+          } else if (typeof parsedPayload.timeMs === 'number' && Number.isFinite(parsedPayload.timeMs)) {
+            eventTsMs = parsedPayload.timeMs;
+          }
+        } catch {
+          // ignore
+        }
+        clean.push({
+          ticker,
+          sessionDate: body.sessionDate,
+          timeSec: Math.floor(p.timeSec),
+          spot: p.spot,
+          hiroAll: p.hiroAll,
+          hiro0dte: p.hiro0dte,
+          payloadJson: p.payloadJson,
+          source,
+          eventTsMs,
+          recvTsMs,
+        });
+      }
+    }
+    try {
+      const written = await engine.store.upsertHiroPoints(clean);
       return jsonResponse({ ok: true, written });
     } catch (err) {
       return jsonResponse(

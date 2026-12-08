@@ -2,10 +2,12 @@ import type {
   AtmStraddlePoint,
   CandleBar,
   DailyMapping,
+  HiroHistoryDateInfo,
   SkewbotHistoryDateInfo,
   StorageInstrument,
   StorageStatsResponse,
   StorageSymbolStat,
+  StoredHiroPoint,
   StoredKeyLevel,
   StoredSkewbotPoint,
   StraddleTicker,
@@ -278,6 +280,10 @@ export interface MarketStore {
     frontExpiry?: string,
   ): Promise<{ frontExpiry: string; points: StoredSkewbotPoint[] }>;
   listSkewbotDates(limit?: number): Promise<SkewbotHistoryDateInfo[]>;
+
+  upsertHiroPoints(points: readonly StoredHiroPoint[]): Promise<number>;
+  getHiroSession(ticker: string, sessionDate: string): Promise<StoredHiroPoint[]>;
+  listHiroDates(ticker: string, limit?: number): Promise<HiroHistoryDateInfo[]>;
 
   getAccount(username: string): Promise<StoredAccountRecord | null>;
   listAccountUsernames(): Promise<string[]>;

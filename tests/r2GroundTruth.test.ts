@@ -216,6 +216,25 @@ describe('R2 ground truth end-to-end (9 streams export -> rehydrate -> reconcile
           recvTsMs: nowMs - 2000,
         },
       ]);
+      await srcMarket.upsertHiroPoints([
+        {
+          ticker: 'SPX',
+          sessionDate: '2026-12-04',
+          timeSec: bar1mSec,
+          spot: 6044,
+          hiroAll: 88_500_000,
+          hiro0dte: 64_200_000,
+          payloadJson: JSON.stringify({
+            timeMs: bar1mSec * 1000,
+            spot: 6044,
+            hiroAll: 88_500_000,
+            hiro0dte: 64_200_000,
+          }),
+          source: 'do-flow',
+          eventTsMs: bar1mSec * 1000,
+          recvTsMs: nowMs - 1800,
+        },
+      ]);
       await srcMarket.saveKeyLevels(
         'US..SPX',
         [
@@ -282,7 +301,7 @@ describe('R2 ground truth end-to-end (9 streams export -> rehydrate -> reconcile
       );
       assert.equal(expRes.ok, true);
       assert.equal(expRes.done, true);
-      assert.equal(expRes.partitionsWritten, 9);
+      assert.equal(expRes.partitionsWritten, 10);
 
       // Reconcile source DB <-> R2
       const srcReconcile = await reconcileD1WithR2(
@@ -290,7 +309,7 @@ describe('R2 ground truth end-to-end (9 streams export -> rehydrate -> reconcile
         { nowMs, persistState: true },
       );
       assert.equal(srcReconcile.ok, true);
-      assert.equal(srcReconcile.matchedPartitions, 9);
+      assert.equal(srcReconcile.matchedPartitions, 10);
       assert.equal(srcReconcile.missingInR2, 0);
       assert.equal(srcReconcile.mismatchedPartitions, 0);
       assert.equal(srcReconcile.missingSha256, 0);
@@ -311,8 +330,8 @@ describe('R2 ground truth end-to-end (9 streams export -> rehydrate -> reconcile
         { verifySha256: true },
       );
       assert.equal(rehRes.ok, true);
-      assert.equal(rehRes.objectsProcessed, 9);
-      assert.equal(rehRes.verifiedSha256Count, 9);
+      assert.equal(rehRes.objectsProcessed, 10);
+      assert.equal(rehRes.verifiedSha256Count, 10);
 
       // Reconcile destination DB against R2
       const dstReconcile = await reconcileD1WithR2(
@@ -320,7 +339,7 @@ describe('R2 ground truth end-to-end (9 streams export -> rehydrate -> reconcile
         { nowMs, persistState: false },
       );
       assert.equal(dstReconcile.ok, true);
-      assert.equal(dstReconcile.matchedPartitions, 9);
+      assert.equal(dstReconcile.matchedPartitions, 10);
       assert.equal(dstReconcile.missingInR2, 0);
       assert.equal(dstReconcile.mismatchedPartitions, 0);
 
@@ -344,6 +363,10 @@ describe('R2 ground truth end-to-end (9 streams export -> rehydrate -> reconcile
       const dstSkewbot = await dstMarket.getSkewbotSession('2026-12-04');
       assert.equal(dstSkewbot.points.length, 1);
       assert.equal(JSON.parse(dstSkewbot.points[0]!.payloadJson).flexD, 1.42);
+      const dstHiro = await dstMarket.getHiroSession('SPX', '2026-12-04');
+      assert.equal(dstHiro.length, 1);
+      assert.equal(dstHiro[0]!.hiroAll, 88_500_000);
+      assert.equal(dstHiro[0]!.hiro0dte, 64_200_000);
       const dstStats = await dstMarket.getStats(false, null);
       assert.equal(dstStats.instruments.length, 6);
 

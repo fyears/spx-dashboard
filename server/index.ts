@@ -8,15 +8,19 @@ import {
   DEFAULT_HEATMAP_WATCHLIST,
   DEFAULT_SPOT_WATCHLIST,
   type CollectorStatusResponse,
+  type HiroBackfillItemResult,
+  type HiroBackfillRequest,
   type SymbolFamily,
   type TrackedSymbol,
 } from '../shared/types.ts';
 import { decryptSecret, encryptSecret, hashPassword } from './accountCrypto.ts';
 import { handleApiRequest, normalizeWatchlist, type AccountContext } from './apiCore.ts';
+import { exportD1ArchiveToR2 } from './d1ArchiveExporter.ts';
 import { getUsMarketWindowState } from './marketSchedule.ts';
 import { MarketEngine, WS_SYMBOLS, getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import { FutuApiError, FutuCloudRestClient } from './futuRest.ts';
 import { FutuQuoteWsClient } from './futuWs.ts';
+import { listR2FlowDatesForTicker, reconstructHiroFromR2Date } from './hiroBackfill.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
 import { handleArchiveApiRequest, runGroundTruthCronCycle } from './archiveApi.ts';
@@ -33,6 +37,7 @@ import { SqliteVisitStore } from './store/visitsSqliteStore.ts';
 import type { VisitStore } from './store/visitsTypes.ts';
 import { handleSiteAuthGate } from './siteAuth.ts';
 import { handleVisitsStatsRequest, recordVisitNonBlocking } from './visitsApi.ts';
+import { formatEtDate } from './yehangsheRest.ts';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const HOST = process.env.HOST ?? '127.0.0.1';
@@ -214,9 +219,11 @@ function serveStatic(reqPath: string, res: ServerResponse): void {
         ? '/visits.html'
         : rawPath === '/skewbot' || rawPath === '/skewbot/'
           ? '/skewbot.html'
-          : rawPath === '/health' || rawPath === '/health/'
-            ? '/health.html'
-            : rawPath;
+          : rawPath === '/hiro' || rawPath === '/hiro/'
+            ? '/hiro.html'
+            : rawPath === '/health' || rawPath === '/health/'
+              ? '/health.html'
+              : rawPath;
   const filePath = resolve(DIST_DIR, '.' + safePath);
   if (!filePath.startsWith(DIST_DIR) || !existsSync(filePath) || !statSync(filePath).isFile()) {
     const fallback = join(DIST_DIR, 'index.html');
@@ -696,6 +703,89 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/hiro/spx/live') {
+      await writeWebResponse(
+        Response.json({
+          ok: true,
+          ticker: 'SPX',
+          sessionDate: formatEtDate(Date.now()),
+          point: null,
+          latestSpot: null,
+          updatedAtMs: null,
+        }),
+        res,
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/hiro/spx/backfill') {
+      if (authEnabled && !authUsername) {
+        await writeWebResponse(
+          Response.json(
+            { ok: false, results: [], totalWritten: 0, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+            { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+          ),
+          res,
+        );
+        return;
+      }
+      if (!r2Bucket) {
+        await writeWebResponse(
+          Response.json({ ok: false, results: [], totalWritten: 0, error: 'R2 S3 bucket not configured' }, { status: 503 }),
+          res,
+        );
+        return;
+      }
+      try {
+        const webReq = await toWebRequest(req);
+        const body = (await webReq.json().catch(() => ({}))) as Partial<HiroBackfillRequest> | null;
+        const reqDate = typeof body?.date === 'string' ? body.date.trim() : '';
+        if (reqDate && !/^\d{4}-\d{2}-\d{2}$/.test(reqDate)) {
+          await writeWebResponse(
+            Response.json({ ok: false, results: [], totalWritten: 0, error: 'Invalid date format' }, { status: 400 }),
+            res,
+          );
+          return;
+        }
+        const stepSec = typeof body?.stepSec === 'number' && Number.isFinite(body.stepSec) ? body.stepSec : 5;
+        const targetDates = body?.all
+          ? (await listR2FlowDatesForTicker(r2Bucket, 'SPX')).slice(0, 10)
+          : reqDate
+            ? [reqDate]
+            : [(await listR2FlowDatesForTicker(r2Bucket, 'SPX'))[0] ?? formatEtDate(Date.now())];
+        const results: HiroBackfillItemResult[] = [];
+        let totalWritten = 0;
+        for (const sessionDate of targetDates) {
+          const item = await reconstructHiroFromR2Date(
+            { bucket: r2Bucket, store, heatmapStore },
+            { ticker: 'SPX', sessionDate, stepSec },
+          );
+          results.push(item);
+          totalWritten += item.written;
+        }
+        if (totalWritten > 0) {
+          void exportD1ArchiveToR2(
+            {
+              db: archiveDb,
+              heatmapDb: archiveHeatmapDb,
+              bucket: r2Bucket,
+            },
+            { streams: ['hiro_points'] },
+          ).catch((err) => console.warn('[hiro-backfill:r2-export]', err));
+        }
+        await writeWebResponse(Response.json({ ok: true, results, totalWritten }), res);
+      } catch (err) {
+        await writeWebResponse(
+          Response.json(
+            { ok: false, results: [], totalWritten: 0, error: err instanceof Error ? err.message : String(err) },
+            { status: 500 },
+          ),
+          res,
+        );
+      }
+      return;
+    }
+
     if (url.pathname.startsWith('/api/archive/')) {
       const webReq = await toWebRequest(req);
       const archiveRes = await handleArchiveApiRequest(webReq, url, {
@@ -754,6 +844,7 @@ async function bootstrap(): Promise<void> {
         const account = await resolveLocalAccountContext(authUsername);
         const webRes = await handleApiRequest(webReq, engine, {
           account,
+          r2Bucket,
           onOAuthAuthorized: () => {
             console.log('[futu-oauth] Authorized (quote:read). Starting pure cloud WS + REST.');
             void wsClient.start();
@@ -799,9 +890,11 @@ async function bootstrap(): Promise<void> {
             ? 'visit_visits'
             : url.pathname === '/skewbot' || url.pathname === '/skewbot/' || url.pathname === '/skewbot.html'
               ? 'visit_skewbot'
-              : url.pathname === '/health' || url.pathname === '/health/' || url.pathname === '/health.html'
-                ? 'visit_health'
-                : null;
+              : url.pathname === '/hiro' || url.pathname === '/hiro/' || url.pathname === '/hiro.html'
+                ? 'visit_hiro'
+                : url.pathname === '/health' || url.pathname === '/health/' || url.pathname === '/health.html'
+                  ? 'visit_health'
+                  : null;
       if (pageAction) {
         const miniHeaders = new Headers();
         for (const [k, v] of Object.entries(req.headers)) {

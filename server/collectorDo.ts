@@ -5,9 +5,15 @@ import {
   type FlowStrikeRecord,
 } from '../shared/flowPulse/index.ts';
 import {
+  HiroAccumulator,
+  type HiroNbboSample,
+  type HiroSeriesPoint,
+} from '../shared/hiroMath.ts';
+import {
   computeSkewbotFrame,
   createEmptySessionState,
   expiryToYears,
+  isRthEtTimestamp,
   solveImpliedVol,
   type SkewbotComputedFrame,
   type SkewbotFlowStrikeSample,
@@ -31,6 +37,7 @@ import {
   type OpeningDealerGexRecord,
   type SkewbotOptionContract,
   type SkewbotSpxSnapshotResponse,
+  type StoredHiroPoint,
   type StoredSkewbotPoint,
 } from '../shared/types.ts';
 import { WsBarAggregator } from '../shared/wsBarAggregator.ts';
@@ -194,7 +201,7 @@ const DAILY_LIMITS = {
   r2PutsLimit: 40_000,
 } as const;
 
-const VALID_CHANNELS = new Set(['ticks', 'skewbot', 'flow', 'heatmap', 'status']);
+const VALID_CHANNELS = new Set(['ticks', 'skewbot', 'flow', 'hiro', 'heatmap', 'status']);
 const FUTU_WS_HTTP = 'https://webapi-quote.futunn.com/ws';
 const FUTU_WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
 const YEHANGSHE_STREAM_HTTP = 'https://stream.yehangshe.com/v1/stream';
@@ -754,6 +761,13 @@ export class MarketCollectorDO {
   private lastSkewbotAtMs: number | null = null;
   private pendingD1Skewbot: StoredSkewbotPoint[] = [];
 
+  private hiroAccumulator: HiroAccumulator | null = null;
+  private hiroSessionDate = '';
+  private hiroHydratedDate = '';
+  private latestHiroPoint: HiroSeriesPoint | null = null;
+  private lastHiroAtMs: number | null = null;
+  private pendingD1Hiro: StoredHiroPoint[] = [];
+
   private recentFlowEvents: FlowRecentEvent[] = [];
   private readonly cumFlowByContract = new Map<string, CumFlowStrikeState>();
   private readonly seenSpx0dteFlowByAggId = new Map<string, SeenSpx0dteFlowAgg>();
@@ -956,6 +970,12 @@ export class MarketCollectorDO {
     this.skewbotSession = null;
     this.skewbotHydratedDate = '';
     this.prevCloseLoadedDate = '';
+    this.hiroAccumulator = null;
+    this.hiroSessionDate = '';
+    this.hiroHydratedDate = '';
+    this.latestHiroPoint = null;
+    this.lastHiroAtMs = null;
+    this.pendingD1Hiro = [];
     this.openingGexChecked.clear();
     this.closingGexChecked.clear();
     this.heatmapEtags.clear();
@@ -1130,6 +1150,58 @@ export class MarketCollectorDO {
     }
   }
 
+  private async ensureHiroHydrated(etDate: string): Promise<void> {
+    if (this.hiroHydratedDate === etDate && this.hiroAccumulator && this.hiroSessionDate === etDate) {
+      return;
+    }
+    this.hiroHydratedDate = etDate;
+    this.hiroSessionDate = etDate;
+    const acc = new HiroAccumulator('SPX', etDate);
+    let lastValidPoint: HiroSeriesPoint | null = null;
+    let lastRecvMs: number | null = null;
+    try {
+      const existing = await this.store.getHiroSession('SPX', etDate);
+      if (existing.length > 0) {
+        const lastRow = existing[existing.length - 1]!;
+        const minTailSec = lastRow.timeSec - 1200;
+        for (const row of existing) {
+          if (row.timeSec < minTailSec) continue;
+          try {
+            const parsed = JSON.parse(row.payloadJson) as HiroSeriesPoint;
+            if (parsed && typeof parsed.hiroAll === 'number') {
+              acc.hydrateFromPoint(parsed);
+              lastValidPoint = parsed;
+              lastRecvMs = row.recvTsMs ?? parsed.timeMs;
+            }
+          } catch {
+            // ignore corrupt stored JSON
+          }
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+    // Avoid discarding live events that may have arrived while awaiting D1 hydration
+    if (!(this.hiroAccumulator && this.hiroSessionDate === etDate && this.hiroAccumulator.hasEvents())) {
+      this.hiroAccumulator = acc;
+      if (lastValidPoint) {
+        this.latestHiroPoint = lastValidPoint;
+        this.lastHiroAtMs = lastRecvMs ?? lastValidPoint.timeMs;
+      }
+    }
+    if (this.latestSpxNetGexUsd === 0) {
+      try {
+        const openGex = await this.heatmapStore.getOpeningDealerGex('SPX', etDate);
+        const gexVal = openGex?.closeTotalGexUsd ?? openGex?.totalGexUsd ?? null;
+        if (gexVal !== null && Number.isFinite(gexVal)) {
+          this.latestSpxNetGexUsd = gexVal;
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
   private static isUpstreamStream4009Reason(reason: string | null | undefined): boolean {
     return typeof reason === 'string' && reason.startsWith('Upstream Yehangshe 4009');
   }
@@ -1213,6 +1285,7 @@ export class MarketCollectorDO {
         heatmap: this.archiveBufferCounts.heatmap,
         skewbot: this.archiveBufferCounts.skewbot,
         d1Skewbot: this.pendingD1Skewbot.length,
+        d1Hiro: this.pendingD1Hiro.length,
       },
       dailyStats: {
         date: this.dailyStats.date,
@@ -1328,6 +1401,7 @@ export class MarketCollectorDO {
     }
 
     await this.ensurePrevCloseAndSkewbotHydrated(win.clock.dateStr);
+    await this.ensureHiroHydrated(win.clock.dateStr);
     this.startInMemoryIntervals();
 
     // Watchdog alarm every 60s keeps collector alive on Workers Paid without spin
@@ -2165,6 +2239,44 @@ export class MarketCollectorDO {
         }
       }
 
+      // Ingest ALL SPX/SPXW options flow (0DTE + Rest, order + package) into daily causal HIRO accumulator
+      if (classified.archiveTicker === 'SPX' && isRthEtTimestamp(eventTsMs)) {
+        const spotForHiro =
+          this.latestSpot && this.latestSpot > 0
+            ? this.latestSpot
+            : (this.lastSpotByTicker.get('SPX')?.price ?? 0);
+        if (spotForHiro > 0) {
+          if (!this.hiroAccumulator || this.hiroSessionDate !== activeDate) {
+            this.hiroSessionDate = activeDate;
+            this.hiroAccumulator = new HiroAccumulator('SPX', activeDate);
+          }
+          const nbboLookup = (occNoPrefix: string): HiroNbboSample | null => {
+            const q = this.nbboBook.get(occNoPrefix);
+            if (q && recvTsMs - q.recvTsMs <= 45_000 && q.bid > 0 && q.ask > q.bid) {
+              return { bid: q.bid, ask: q.ask, mid: q.mid };
+            }
+            const sBook = this.flowNbboBook.get('SPX');
+            if (sBook) {
+              const parsed = parseOccContract(occNoPrefix);
+              if (parsed) {
+                const fq = sBook.get(`${parsed.expiry}|${parsed.strike}|${parsed.right === 'CALL' ? 'C' : 'P'}`);
+                if (fq && recvTsMs - fq.recvTsMs <= 45_000 && fq.bid > 0 && fq.ask > fq.bid) {
+                  return { bid: fq.bid, ask: fq.ask, mid: fq.mid };
+                }
+              }
+            }
+            return null;
+          };
+          this.hiroAccumulator.ingestFlowRow(row, {
+            spot: spotForHiro,
+            impliedForward: this.latestSkewbotFrame?.latestPoint?.impliedForward ?? null,
+            atmIv: this.latestSkewbotFrame?.latestPoint?.atmStraddleIv ?? null,
+            eventTsMs,
+            nbboLookup,
+          });
+        }
+      }
+
       // Only clean single-leg SPXW 0DTE flow enters Skewbot Taker/Txn Flex and SPX Flow Pulse accumulators
       if (!classified.entersSpx0dteAnalytics) {
         continue;
@@ -2584,7 +2696,44 @@ export class MarketCollectorDO {
       this.syncYehangsheRthOptionSubscriptions(true, win.clock.dateStr);
     }
 
-    if (!win.isRth || !(this.latestSpot && this.latestSpot > 0) || this.nbboBook.size < 6) {
+    if (!win.isRth || !(this.latestSpot && this.latestSpot > 0)) {
+      return;
+    }
+
+    await this.ensureHiroHydrated(win.clock.dateStr);
+    if (this.hiroAccumulator && (this.hiroAccumulator.hasEvents() || this.latestHiroPoint)) {
+      const hiroPoint = this.hiroAccumulator.snapshot(now, {
+        spot: this.latestSpot,
+        impliedForward: this.latestSkewbotFrame?.latestPoint?.impliedForward ?? null,
+        atmIv: this.latestSkewbotFrame?.latestPoint?.atmStraddleIv ?? null,
+        netGexUsd: this.latestSpxNetGexUsd !== 0 ? this.latestSpxNetGexUsd : null,
+        eventTimeMs: this.lastEventTsMs ?? now,
+      });
+      this.latestHiroPoint = hiroPoint;
+      this.lastHiroAtMs = now;
+      this.pendingD1Hiro.push({
+        ticker: 'SPX',
+        sessionDate: win.clock.dateStr,
+        timeSec: Math.floor(hiroPoint.timeMs / 1000),
+        spot: hiroPoint.spot,
+        hiroAll: hiroPoint.hiroAll,
+        hiro0dte: hiroPoint.hiro0dte,
+        payloadJson: JSON.stringify(hiroPoint),
+        source: 'do-flow',
+        eventTsMs: hiroPoint.eventTimeMs,
+        recvTsMs: now,
+      });
+      this.broadcast('hiro', {
+        type: 'hiro',
+        ticker: 'SPX',
+        sessionDate: win.clock.dateStr,
+        point: hiroPoint,
+        eventTsMs: hiroPoint.eventTimeMs,
+        recvTsMs: now,
+      });
+    }
+
+    if (this.nbboBook.size < 6) {
       return;
     }
 
@@ -2879,6 +3028,17 @@ export class MarketCollectorDO {
       } catch (err) {
         console.warn('[collector:d1Skewbot]', err instanceof Error ? err.message : err);
         this.pendingD1Skewbot.unshift(...batch.slice(-50));
+      }
+    }
+
+    if (this.pendingD1Hiro.length > 0) {
+      const hBatch = this.pendingD1Hiro.splice(0, this.pendingD1Hiro.length);
+      try {
+        const n = await this.store.upsertHiroPoints(hBatch);
+        this.dailyStats.d1RowsWritten += Math.max(n, hBatch.length);
+      } catch (err) {
+        console.warn('[collector:d1Hiro]', err instanceof Error ? err.message : err);
+        this.pendingD1Hiro.unshift(...hBatch.slice(-50));
       }
     }
 
@@ -3738,6 +3898,18 @@ export class MarketCollectorDO {
             }),
           );
         }
+        if (tags.includes('hiro') && this.latestHiroPoint) {
+          server.send(
+            JSON.stringify({
+              type: 'hiro',
+              ticker: 'SPX',
+              sessionDate: this.hiroSessionDate || formatEtDate(Date.now()),
+              point: this.latestHiroPoint,
+              eventTsMs: this.latestHiroPoint.eventTimeMs,
+              recvTsMs: this.lastHiroAtMs ?? Date.now(),
+            }),
+          );
+        }
       } catch {
         // ignore send errors on handshake
       }
@@ -3761,6 +3933,18 @@ export class MarketCollectorDO {
         latestSpot: this.latestSpot,
         nbboCount: this.nbboBook.size,
         updatedAtMs: this.lastSkewbotAtMs,
+        status: this.buildStatusResponse(),
+      });
+    }
+
+    if (pathname === '/internal/hiro-live' && request.method === 'GET') {
+      return Response.json({
+        ok: true,
+        ticker: 'SPX',
+        sessionDate: this.hiroSessionDate || formatEtDate(Date.now()),
+        point: this.latestHiroPoint,
+        latestSpot: this.latestSpot,
+        updatedAtMs: this.lastHiroAtMs,
         status: this.buildStatusResponse(),
       });
     }

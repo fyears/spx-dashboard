@@ -6,17 +6,18 @@
 
 ## 1. 系统定位与多页面入口
 
-基于 [`vite.config.ts`](../vite.config.ts) 构建配置，前端打包产物（`dist/`）包含四个独立 HTML 入口页面，所有页面均强制加载 [`src/apiAuth.ts`](../src/apiAuth.ts) 的 `installApiAuthFetchInterceptor()`（自动上报 `X-Client-UA`、清理历史遗留浏览器凭证、遇到 `401 + X-Site-Auth-Required: 1` 自动刷新进入登录门控）：
+基于 [`vite.config.ts`](../vite.config.ts) 构建配置，前端打包产物（`dist/`）包含五个独立 HTML 入口页面，所有页面均强制加载 [`src/apiAuth.ts`](../src/apiAuth.ts) 的 `installApiAuthFetchInterceptor()`（自动上报 `X-Client-UA`、清理历史遗留浏览器凭证、遇到 `401 + X-Site-Auth-Required: 1` 自动刷新进入登录门控）：
 
 | 访问路径 | HTML 入口 | 前端主模块 | 核心功能定位 | 鉴权要求 |
 | --- | --- | --- | --- | --- |
 | `/` 或 `/index.html` | [`index.html`](../index.html) | [`src/main.ts`](../src/main.ts), [`src/chartPanel.ts`](../src/chartPanel.ts) | 24h 多标的融合行情与复盘主终端（SPX/ES/SPY、NDX/NQ/QQQ、任意美股个股；叠加 Dealer Heatmap、ATM Straddle、Key Levels、SMC、VRVP、Flow Pulse） | 生产 Worker 强制账号登录；Node 依环境变量开关 |
 | `/skewbot` 或 `/skewbot.html` | [`skewbot.html`](../skewbot.html) | [`src/skewbot.ts`](../src/skewbot.ts), [`src/skewbotCharts.ts`](../src/skewbotCharts.ts) | SPX 0DTE Skewbot 终端（0d Tilt / Flex / Shear / FDV / Liquidity / Smile Curve / Term Structure 实时监控与历史逐帧回放） | 同全站门控 |
+| `/hiro` 或 `/hiro.html` | [`hiro.html`](../hiro.html) | [`src/hiro.ts`](../src/hiro.ts), [`src/hiroCharts.ts`](../src/hiroCharts.ts) | SPX HIRO 实时做市商对冲流终端（All / 0DTE / Rest 累计对冲流、Call vs Put、5m/15m 速度与 30m ±2σ 脉冲、GEX 墙位、一键 R2 历史补录与回放） | 同全站门控 |
 | `/visits` 或 `/visits.html` | [`visits.html`](../visits.html) | [`src/visits.ts`](../src/visits.ts) | 访客与行为审计终端（按 `<ip, ua>` 聚合人数、按小时/天/国家/UA/动作/账号统计，严禁向浏览器返回原始 IP） | **仅登录账号可访问**（未登录返回 `401`） |
-| `/health` 或 `/health.html` | [`health.html`](../health.html) | [`src/health.ts`](../src/health.ts) | 系统健康与数仓监控终端（8 项端到端诊断、DO 安全水位线、9 流 D1→R2 水位线与对账、D1/R2 存储容量、YHS Credit 账单与余额；盘中 WS+自动刷新、盘后自动跳最新有量日、支持任意历史日期查看） | **仅登录账号可访问**（未登录返回 `401`） |
+| `/health` 或 `/health.html` | [`health.html`](../health.html) | [`src/health.ts`](../src/health.ts) | 系统健康与数仓监控终端（8 项端到端诊断、DO 安全水位线、10 流 D1→R2 水位线与对账、D1/R2 存储容量、YHS Credit 账单与余额；盘中 WS+自动刷新、盘后自动跳最新有量日、支持任意历史日期查看） | **仅登录账号可访问**（未登录返回 `401`） |
 
 > [!NOTE]
-> 在 Worker 生产模式下，[`server/worker.ts`](../server/worker.ts) 对 `/visits`、`/skewbot` 与 `/health` 使用干净路径从 `env.ASSETS` 读取 HTML 并统一注入 `Cache-Control: private, no-store` 与 `X-Robots-Tag: noindex, nofollow`；Node 模式下由 [`server/index.ts`](../server/index.ts) 对 `.html` 返回 `Cache-Control: no-cache, no-store, must-revalidate`。
+> 在 Worker 生产模式下，[`server/worker.ts`](../server/worker.ts) 对 `/visits`、`/skewbot`、`/hiro` 与 `/health` 使用干净路径从 `env.ASSETS` 读取 HTML 并统一注入 `Cache-Control: private, no-store` 与 `X-Robots-Tag: noindex, nofollow`；Node 模式下由 [`server/index.ts`](../server/index.ts) 对 `.html` 返回 `Cache-Control: no-cache, no-store, must-revalidate`。
 
 ---
 
@@ -26,7 +27,7 @@
 
 ```mermaid
 flowchart TB
-  Browser["浏览器终端 (/, /skewbot, /visits, /health)"]
+  Browser["浏览器终端 (/, /skewbot, /hiro, /visits, /health)"]
 
   subgraph CF["Cloudflare 生产云端运行时 (server/worker.ts)"]
     Worker["Worker Fetch & Cron Router (ASSETS + run_worker_first)"]
@@ -46,7 +47,7 @@ flowchart TB
   subgraph Core["共享 Web-Standards 核心引擎"]
     ApiCore["server/apiCore.ts (/api/* 统一路由)"]
     Engine["server/engine.ts + synth.ts + stockFeed.ts"]
-    Shared["shared/* (skewbotMath, flowPulse, wsBarAggregator, resample, heatmapCodec)"]
+    Shared["shared/* (skewbotMath, hiroMath, flowPulse, wsBarAggregator, resample, heatmapCodec)"]
   end
 
   subgraph Upstream["上游数据源"]
@@ -58,7 +59,7 @@ flowchart TB
   Browser -->|"WS /api/ws/live (Hibernation)"| DO
   Browser -->|"WS /api/futu/ws (服务端鉴权代理)"| Worker
   Worker --> ApiCore
-  Worker -->|"internal/status, control, futu-token, skewbot-live"| DO
+  Worker -->|"internal/status, control, futu-token, skewbot-live, hiro-live"| DO
   Cron -->|"每15m watchdog + 每小时:15 D1->R2 归档"| Worker
   DO --> D1Main
   DO --> D1Hm
@@ -121,8 +122,8 @@ flowchart TB
 | [`server/visitsApi.ts`](../server/visitsApi.ts) | 访客统计非阻塞写入与 `/api/visits/stats` 聚合响应 | 运行时无关 |
 | [`server/healthApi.ts`](../server/healthApi.ts) | 系统健康诊断、D1/R2 水位线、存储体积、DO 配额与 Credit 聚合接口 (`/api/health/overview`) | 运行时无关 |
 | [`server/store/`](../server/store/types.ts) | `MarketStore` / `HeatmapStore` / `VisitStore` 接口与 SQLite / D1 Binding / D1 HTTP 三栖实现及 DDL | SQLite / D1 |
-| [`shared/`](../shared/types.ts) | 共享类型、`skewbotMath.ts`、`flowPulse/`、`wsBarAggregator.ts`、`resample.ts`、`heatmapCodec.ts`、`keyLevelsParser.ts`、`levelExtension.ts`、`usHolidays.ts` | 前后端通用 |
-| [`src/`](../src/main.ts) | 前端应用：`main.ts`, `chartPanel.ts`, `skewbot.ts`, `skewbotCharts.ts`, `visits.ts`, `health.ts`, `collectorWs.ts`, `futuBrowserWs.ts`, `heatmapPoller.ts`, `flowPulse/`, `smc/`, `vrvp/`, 图表 Primitives | 浏览器 |
+| [`shared/`](../shared/types.ts) | 共享类型、`skewbotMath.ts`、`hiroMath.ts`、`flowPulse/`、`wsBarAggregator.ts`、`resample.ts`、`heatmapCodec.ts`、`keyLevelsParser.ts`、`levelExtension.ts`、`usHolidays.ts` | 前后端通用 |
+| [`src/`](../src/main.ts) | 前端应用：`main.ts`, `chartPanel.ts`, `skewbot.ts`, `skewbotCharts.ts`, `hiro.ts`, `hiroCharts.ts`, `visits.ts`, `health.ts`, `collectorWs.ts`, `futuBrowserWs.ts`, `heatmapPoller.ts`, `flowPulse/`, `smc/`, `vrvp/`, 图表 Primitives | 浏览器 |
 | [`scripts/`](../scripts/backfill-range.ts) | 历史回填与离线研究工具：Futu 区间回填、YHS Heatmap/Dealer GEX/SPXW NBBO Parquet 下载与导入脚本 | CLI (Node / Python) |
 | [`extensions/`](../extensions/.gitkeep) | Open-Core 私有 Key Levels 扩展插槽（被 `.gitignore` 忽略），通过 [`shared/levelExtension.ts`](../shared/levelExtension.ts) 对接 | 构建时/Node 启动时 |
 | [`tests/`](../tests/accountCrypto.test.ts) | 基于 `node --test` 的单元测试集（覆盖鉴权、WS 门控、D1→R2 导出、R2 融合/重灌/对账、S3 客户端、DO 重试、Skewbot、Flow Pulse、Visits 等） | Node `>= 23.6` |
@@ -138,20 +139,22 @@ flowchart TB
 | `/api/auth/login` | `POST` | 验证账号+PBKDF2 密码（或本地单密码模式），触发 IP 阶梯锁定与全局熔断，签发 `spx_site_auth` Cookie |
 | `/api/auth/logout` | `POST` | 记录 `auth_logout` 审计日志并清除 `spx_site_auth` Cookie |
 | `/api/visits/stats` | `GET` | **仅登录态可调用**；查询 `VISITS_DB` 聚合访客与用户行为统计（支持 `days`, `tzOffsetMin`, `action`, `country`, `user`） |
-| `/api/health/overview` | `GET` | **仅登录态可调用**（[`server/healthApi.ts`](../server/healthApi.ts)）；聚合全链路健康检查、DO 安全水位、9 流 D1→R2 水位线、D1/R2 存储容量与 YHS Credit 消耗（支持 `date=YYYY-MM-DD`, `includeR2Scan=1`, `includeQuota=1`） |
-| `/api/ws/live` | `WS` | **Worker 专属**：转接至 `MarketCollectorDO` Hibernation WS，支持 `channels=ticks,skewbot,flow,heatmap,status`；`ping` 零算力回复 `pong` |
+| `/api/health/overview` | `GET` | **仅登录态可调用**（[`server/healthApi.ts`](../server/healthApi.ts)）；聚合全链路健康检查、DO 安全水位、10 流 D1→R2 水位线、D1/R2 存储容量与 YHS Credit 消耗（支持 `date=YYYY-MM-DD`, `includeR2Scan=1`, `includeQuota=1`） |
+| `/api/ws/live` | `WS` | **Worker 专属**：转接至 `MarketCollectorDO` Hibernation WS，支持 `channels=ticks,skewbot,flow,hiro,heatmap,status`；`ping` 零算力回复 `pong` |
 | `/api/futu/ws` | `WS` | **Worker 专属**：服务端代理连接 `wss://webapi-quote.futunn.com/ws`，服务端读取 D1 OAuth Token 发送 `auth`，并屏蔽浏览器侧任何 `auth` 帧 |
 | `/api/stream` | `GET (SSE)` | **Node 主用 / Worker 轻量兼容**：Node 下持久推送 `snapshot`/`tick`/`storage`/`levels`/`heartbeat`；Worker 下执行一次同步后返回单帧 `snapshot` SSE 响应 |
 | `/api/collector/status` | `GET` | Worker 返回 `MarketCollectorDO` 实时运行状态与今日安全配额统计；Node 返回 `runtime: "node-local"` 状态对象 |
 | `/api/collector/control` | `POST` | 控制 DO 动作：`wake` / `sleep` / `flush` / `reload` / `force_wake_30m` / `reset_cap` / `restart`（Node 下返回 `noop-node-local`） |
 | `/api/skewbot/spx/live` | `GET` | Worker 从 DO 拉取内存最新 `SkewbotComputedFrame`（含 `nbboCount` 与 DO 状态）；Node 返回 `frame: null` |
+| `/api/hiro/spx/live` | `GET` | Worker 从 DO `/internal/hiro-live` 拉取内存最新 `HiroSeriesPoint` 与现价；Node 返回 `point: null` |
+| `/api/hiro/spx/backfill` | `POST` | **Worker 与 Node 通用（需登录 + 需配置 R2）**：调用 [`server/hiroBackfill.ts`](../server/hiroBackfill.ts) 从 R2 `curated/flow`（或 `flow/`）流式重建 5s HIRO 写入 `hiro_points`，并后台导出第 10 流 |
 | `/api/archive/list` | `GET` | **Worker 与 Node VPS 通用（[`server/archiveApi.ts`](../server/archiveApi.ts)）**：列出 `ARCHIVE_R2` 对象（`prefix`, `limit<=1000`, `cursor`）；Node 未配 R2 时返回空列表 |
 | `/api/archive/download` | `GET` | **Worker 与 Node VPS 通用**：按 `key` 下载 R2 `.ndjson.gz`/`.json` 归档对象（校验防路径穿越） |
 | `/api/archive/object` | `PUT` | **Worker 与 Node VPS 通用（需登录）**：校验分区/D1/`curated/` key、gzip 魔数及不超过 `32 MB` 后写入 R2 |
 | `/api/archive/d1-status` | `GET` | **Worker 与 Node VPS 通用（需登录）**：返回 `r2Configured` 与 `kv_store` 中的 `r2_d1_archive_state_v1`、`r2_raw_compaction_state_v1` 及最近一次 `reconcile` 报告 |
-| `/api/archive/export-d1` | `POST` | **Worker 与 Node VPS 通用（需登录）**：手动触发 `9` 流 D1 → R2 确定性导出（`mode: 'incremental' \| 'full'`, `streams`, `maxPartitions` 1..150, `reset`）并刷新 Manifest |
+| `/api/archive/export-d1` | `POST` | **Worker 与 Node VPS 通用（需登录）**：手动触发 `10` 流 D1 → R2 确定性导出（`mode: 'incremental' \| 'full'`, `streams`, `maxPartitions` 1..150, `reset`）并刷新 Manifest |
 | `/api/archive/compact-raw` | `POST` | **Worker 与 Node VPS 通用（需登录）**：触发 DO 原始流 `nbbo` / `flow` / `ticks` → `curated/{stream}/{TICKER}/{DATE}/{HH}/` 按小时去重排序融合并更新 Manifest |
-| `/api/archive/reconcile` | `POST` | **Worker 与 Node VPS 通用（需登录）**：全量核对 D1/SQLite 与 R2 9 流分区行数、`sha256` 存在性与历史 `finalized` 状态 |
+| `/api/archive/reconcile` | `POST` | **Worker 与 Node VPS 通用（需登录）**：全量核对 D1/SQLite 与 R2 10 流分区行数、`sha256` 存在性与历史 `finalized` 状态 |
 | `/api/archive/rehydrate` | `POST` | **Worker 与 Node VPS 通用（需登录）**：校验 `sha256` 后从 R2 无损回灌重建 D1/SQLite 业务表（支持 `streams`, `tickers`, `fromDate`, `toDate`, `dryRun`） |
 | `/api/archive/delete-legacy` | `POST` | **Worker 与 Node VPS 通用（需登录）**：严格校验 `isLegacyArchiveKey` 后批量删除旧版非 ticker 分区 R2 对象（每次 1..500 个 key） |
 | `/api/yehangshe/option-quote-history` | `GET` | **Worker 专属（需登录）**：服务端解密账号绑定的夜航社 Key 并代理 `GET /v1/options/contract-quote-history/{contract}`（校验 OCC 合约格式与日期、`limit` 1..1000、`cursor <= 512`） |
@@ -198,6 +201,8 @@ flowchart TB
 | | `/api/skewbot/spx/snapshot` | `GET` | Futu REST 获取 SPX 现价 + `front`（近 85 个行权价）+ 最多 6 个 `termExpiries`（各 22 个行权价）的期权快照 |
 | | `/api/skewbot/spx/history` | `GET` | 从 `skewbot_points` 读取指定日期序列及最近 30 个有数据的日期列表 |
 | | `/api/skewbot/spx/points` | `POST` | 前端批量持久化 Skewbot 序列点（单次上限 300 点、单点 JSON 上限 16 KB） |
+| **HIRO** | `/api/hiro/spx/history` | `GET` | 读取 `DB.hiro_points` 指定日期序列、已有日期列表、R2 `curated/flow` 可补录日期与 `HEATMAP_DB` Call/Put Wall/Flip/King 汇总 |
+| | `/api/hiro/spx/points` | `POST` | 批量写入/导入 `hiro_points` 序列点（单次上限 `5,000` 点、单点 JSON 上限 16 KB） |
 
 ---
 

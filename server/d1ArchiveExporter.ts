@@ -209,6 +209,20 @@ interface SkewbotPointDbRow {
   recv_ts_ms: number | null;
 }
 
+interface HiroPointDbRow {
+  ticker: string;
+  session_date: string;
+  time_sec: number;
+  spot: number;
+  hiro_all: number;
+  hiro_0dte: number;
+  payload_json: string;
+  source: string;
+  updated_at: number;
+  event_ts_ms: number | null;
+  recv_ts_ms: number | null;
+}
+
 interface InstrumentDbRow {
   symbol: string;
   name: string;
@@ -267,6 +281,7 @@ function createDefaultGlobalState(fullRunActive = false): D1ArchiveGlobalState {
       key_levels: createEmptyStreamState(true),
       heatmap_buckets: createEmptyStreamState(),
       skewbot_points: createEmptyStreamState(),
+      hiro_points: createEmptyStreamState(),
       instruments: createEmptyStreamState(true),
     },
   };
@@ -851,6 +866,55 @@ const WATERMARK_STREAM_SPECS: readonly WatermarkStreamSpec[] = [
       return { entries, skippedCount: 0 };
     },
   },
+  {
+    stream: 'hiro_points',
+    getDb: (deps) => deps.db,
+    dirtySql: `
+      SELECT ticker AS raw_sym, session_date AS part, MAX(updated_at) AS max_u
+      FROM hiro_points
+      WHERE updated_at > ? AND updated_at <= ?
+      GROUP BY ticker, session_date
+      ORDER BY max_u ASC, ticker ASC, session_date ASC
+    `,
+    eodRecentPartitionsSql: `
+      SELECT DISTINCT ticker AS raw_sym, session_date AS part
+      FROM hiro_points
+      WHERE session_date >= ? AND session_date <= ?
+      ORDER BY ticker ASC, session_date ASC
+    `,
+    async fetchEntries(db, rawSym, part) {
+      const rows = await queryAll<HiroPointDbRow>(
+        db,
+        `SELECT ticker, session_date, time_sec, spot, hiro_all, hiro_0dte, payload_json, source, updated_at, event_ts_ms, recv_ts_ms
+         FROM hiro_points
+         WHERE ticker = ? AND session_date = ?
+         ORDER BY time_sec ASC`,
+        [rawSym, part],
+      );
+      const entries = rows.map((r) => {
+        const ticker = sanitizeArchiveTicker(r.ticker);
+        const timeSec = Number(r.time_sec);
+        const updatedAt = Number(r.updated_at);
+        const eventTsMs = toNumOrNull(r.event_ts_ms) ?? timeSec * 1000;
+        const recvTsMs = toNumOrNull(r.recv_ts_ms) ?? updatedAt;
+        const payload = {
+          ticker,
+          session_date: r.session_date,
+          time_sec: timeSec,
+          spot: Number(r.spot),
+          hiro_all: Number(r.hiro_all),
+          hiro_0dte: Number(r.hiro_0dte),
+          payload: safeParseJsonOrString(r.payload_json),
+          source: r.source,
+          updated_at: updatedAt,
+          event_ts_ms: eventTsMs,
+          recv_ts_ms: recvTsMs,
+        };
+        return { line: JSON.stringify(payload), eventTsMs, recvTsMs, ticker };
+      });
+      return { entries, skippedCount: 0 };
+    },
+  },
 ];
 
 const WATERMARK_SPEC_MAP = new Map<WatermarkStreamName, WatermarkStreamSpec>(
@@ -1260,6 +1324,7 @@ async function queueEodFinalizationPartitions(
     'atm_straddle_1m',
     'heatmap_buckets',
     'skewbot_points',
+    'hiro_points',
   ];
   await Promise.all(
     dailyStreams.map(async (stream) => {

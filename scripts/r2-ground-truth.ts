@@ -33,7 +33,7 @@ function printUsageAndExit(code = 1): never {
   console.log(`Usage: node scripts/r2-ground-truth.ts --cmd <export|compact|reconcile|rehydrate|manifest> [options]
 
 Commands:
-  export      Export local SQLite / remote D1 tables -> deterministic R2 ground-truth streams (9 streams)
+  export      Export local SQLite / remote D1 tables -> deterministic R2 ground-truth streams (10 streams)
   compact     Converge raw DO shards (nbbo/flow/ticks) -> curated/{stream}/{TICKER}/{DATE}/{HH}/
   reconcile   Compare partition counts, SHA-256 presence & finalization across SQLite/D1 and R2
   rehydrate   Losslessly restore SQLite/D1 tables from R2 deterministic objects (verifying SHA-256)

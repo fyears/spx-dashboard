@@ -118,6 +118,28 @@ CREATE INDEX IF NOT EXISTS idx_skewbot_points_date
 CREATE INDEX IF NOT EXISTS idx_skewbot_points_updated_at
   ON skewbot_points(updated_at, session_date);
 
+-- Persisted HIRO (Hedging Impact of Real-Time Options) series snapshots (bi-temporal)
+CREATE TABLE IF NOT EXISTS hiro_points (
+  ticker TEXT NOT NULL DEFAULT 'SPX',
+  session_date TEXT NOT NULL,
+  time_sec INTEGER NOT NULL,
+  spot REAL NOT NULL,
+  hiro_all REAL NOT NULL,
+  hiro_0dte REAL NOT NULL,
+  payload_json TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'do-flow',
+  updated_at INTEGER NOT NULL,
+  event_ts_ms INTEGER,
+  recv_ts_ms INTEGER,
+  PRIMARY KEY (ticker, session_date, time_sec)
+);
+
+CREATE INDEX IF NOT EXISTS idx_hiro_points_lookup
+  ON hiro_points(ticker, session_date, time_sec);
+
+CREATE INDEX IF NOT EXISTS idx_hiro_points_updated_at
+  ON hiro_points(updated_at, ticker, session_date);
+
 -- Authenticated user accounts and AES-GCM encrypted API credentials
 CREATE TABLE IF NOT EXISTS accounts (
   username TEXT PRIMARY KEY,

@@ -4,11 +4,15 @@ import {
   DEFAULT_SPOT_WATCHLIST,
   isStockSymbol,
   type CollectorStatusResponse,
+  type HiroBackfillItemResult,
+  type HiroBackfillRequest,
 } from '../shared/types.ts';
 import { decryptSecret, encryptSecret } from './accountCrypto.ts';
 import { MarketCollectorDO } from './collectorDo.ts';
+import { exportD1ArchiveToR2 } from './d1ArchiveExporter.ts';
 import { MarketEngine, getFamilySpec, parseTrackedSymbol } from './engine.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
+import { listR2FlowDatesForTicker, reconstructHiroFromR2Date } from './hiroBackfill.ts';
 import { FutuOAuthManager } from './oauth.ts';
 import type { FutuOAuthRefreshBrokerResult, OAuthTokenPersistence, StoredOAuthData } from './oauth.ts';
 import { handleArchiveApiRequest, runGroundTruthCronCycle } from './archiveApi.ts';
@@ -21,6 +25,7 @@ import type { MarketStore } from './store/types.ts';
 import { createD1BindingVisitStore } from './store/visitsD1Store.ts';
 import { handleSiteAuthGate } from './siteAuth.ts';
 import { handleVisitsStatsRequest, recordVisitNonBlocking } from './visitsApi.ts';
+import { formatEtDate } from './yehangsheRest.ts';
 
 export { MarketCollectorDO };
 
@@ -574,6 +579,14 @@ async function handleWorkerRequest(
     return fetchPrivateHtmlAsset(env.ASSETS, new URL('/skewbot', url.origin), 'Skewbot page assets unavailable.');
   }
 
+  if (
+    request.method === 'GET' &&
+    (url.pathname === '/hiro' || url.pathname === '/hiro/' || url.pathname === '/hiro.html')
+  ) {
+    recordVisitNonBlocking(visitStore, request, 'visit_hiro', waitUntil, undefined, authUsername);
+    return fetchPrivateHtmlAsset(env.ASSETS, new URL('/hiro', url.origin), 'HIRO page assets unavailable.');
+  }
+
   // Collector DO live WebSocket hub + control/status/skewbot endpoints
   if (url.pathname === '/api/ws/live') {
     const stub = getCollectorStub(env);
@@ -620,6 +633,113 @@ async function handleWorkerRequest(
     const out = new Response(res.body, res);
     out.headers.set('X-Dashboard-Runtime', 'worker');
     return out;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/hiro/spx/live') {
+    const stub = getCollectorStub(env);
+    if (!stub) {
+      return Response.json({
+        ok: true,
+        ticker: 'SPX',
+        sessionDate: formatEtDate(Date.now()),
+        point: null,
+        latestSpot: null,
+        updatedAtMs: null,
+      });
+    }
+    const res = await stub.fetch('https://collector/internal/hiro-live');
+    const out = new Response(res.body, res);
+    out.headers.set('X-Dashboard-Runtime', 'worker');
+    return out;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/hiro/spx/backfill') {
+    if (!authUsername) {
+      return Response.json(
+        { ok: false, results: [], totalWritten: 0, error: 'Unauthorized', code: 'SITE_AUTH_REQUIRED' },
+        { status: 401, headers: { 'Cache-Control': 'no-store', 'X-Site-Auth-Required': '1' } },
+      );
+    }
+    if (!env.ARCHIVE_R2) {
+      return Response.json(
+        { ok: false, results: [], totalWritten: 0, error: 'ARCHIVE_R2 binding unavailable' },
+        { status: 503 },
+      );
+    }
+    const body = (await request.json().catch(() => ({}))) as Partial<HiroBackfillRequest> | null;
+    const reqDate = typeof body?.date === 'string' ? body.date.trim() : '';
+    if (reqDate && !/^\d{4}-\d{2}-\d{2}$/.test(reqDate)) {
+      return Response.json(
+        { ok: false, results: [], totalWritten: 0, error: 'Invalid date format (expected YYYY-MM-DD)' },
+        { status: 400 },
+      );
+    }
+    const stepSec = typeof body?.stepSec === 'number' && Number.isFinite(body.stepSec) ? body.stepSec : 5;
+    try {
+      const heatmapStore = createD1BindingHeatmapStore(
+        env.HEATMAP_DB ?? env.DB,
+        env.HEATMAP_DB ? 'spx-heatmap-db' : 'spx-dashboard-db',
+      );
+      await heatmapStore.init();
+
+      let targetDates: string[];
+      if (body?.all) {
+        const allDates = await listR2FlowDatesForTicker(env.ARCHIVE_R2, 'SPX');
+        targetDates = allDates.slice(0, 10);
+      } else if (reqDate) {
+        targetDates = [reqDate];
+      } else {
+        const allDates = await listR2FlowDatesForTicker(env.ARCHIVE_R2, 'SPX');
+        targetDates = [allDates[0] ?? formatEtDate(Date.now())];
+      }
+
+      const results: HiroBackfillItemResult[] = [];
+      let totalWritten = 0;
+      for (const sessionDate of targetDates) {
+        const resItem = await reconstructHiroFromR2Date(
+          {
+            bucket: env.ARCHIVE_R2,
+            store: authStore,
+            heatmapStore,
+          },
+          {
+            ticker: 'SPX',
+            sessionDate,
+            stepSec,
+          },
+        );
+        results.push(resItem);
+        totalWritten += resItem.written;
+      }
+
+      if (totalWritten > 0) {
+        waitUntil(
+          exportD1ArchiveToR2(
+            {
+              db: env.DB,
+              heatmapDb: env.HEATMAP_DB,
+              bucket: env.ARCHIVE_R2,
+            },
+            { streams: ['hiro_points'] },
+          ).catch((err) => console.warn('[hiro-backfill:r2-export]', err)),
+        );
+      }
+
+      return Response.json(
+        { ok: true, results, totalWritten },
+        { headers: { 'X-Dashboard-Runtime': 'worker', 'Cache-Control': 'no-store' } },
+      );
+    } catch (err) {
+      return Response.json(
+        {
+          ok: false,
+          results: [],
+          totalWritten: 0,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        { status: 500, headers: { 'X-Dashboard-Runtime': 'worker' } },
+      );
+    }
   }
 
   if (url.pathname.startsWith('/api/archive/')) {
@@ -751,6 +871,7 @@ async function handleWorkerRequest(
     const isLease = url.pathname === '/api/yehangshe/ws-lease';
     const isStraddle = url.pathname.startsWith('/api/straddle/');
     const isSkewbot = url.pathname.startsWith('/api/skewbot/');
+    const isHiro = url.pathname.startsWith('/api/hiro/');
     // Generic single-stock chart requests are served straight from Futu REST (no D1 hydrate / family sync).
     const isStockReq =
       isStockSymbol(url.searchParams.get('symbol')) &&
@@ -759,6 +880,7 @@ async function handleWorkerRequest(
       isLease ||
       isStraddle ||
       isSkewbot ||
+      isHiro ||
       isStockReq ||
       url.pathname.startsWith('/api/heatmap/') ||
       url.pathname.startsWith('/api/account/');
@@ -778,6 +900,7 @@ async function handleWorkerRequest(
     }
     const apiRes = await handleApiRequest(request, engine, {
       account,
+      r2Bucket: env.ARCHIVE_R2 ?? null,
       onOAuthAuthorized: () => notifyCollectorReload(env, waitUntil),
       onOAuthLogout: () => notifyCollectorReload(env, waitUntil),
       onAccountCredentialsChanged: () => notifyCollectorReload(env, waitUntil),

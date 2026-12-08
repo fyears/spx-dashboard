@@ -1,8 +1,9 @@
 import type { FlowPulseResult } from '../shared/flowPulse/index.ts';
+import type { HiroSeriesPoint } from '../shared/hiroMath.ts';
 import type { SkewbotComputedFrame } from '../shared/skewbotMath.ts';
 import type { ChartSymbol, CollectorStatusResponse } from '../shared/types.ts';
 
-export type CollectorChannel = 'ticks' | 'skewbot' | 'flow' | 'heatmap' | 'status';
+export type CollectorChannel = 'ticks' | 'skewbot' | 'flow' | 'hiro' | 'heatmap' | 'status';
 
 export interface CollectorTickMsg {
   type: 'tick';
@@ -38,6 +39,15 @@ export interface CollectorHeatmapMsg {
   recvTsMs: number;
 }
 
+export interface CollectorHiroMsg {
+  type: 'hiro';
+  ticker: string;
+  sessionDate: string;
+  point: HiroSeriesPoint;
+  eventTsMs: number;
+  recvTsMs: number;
+}
+
 export interface CollectorStatusMsg {
   type: 'collector_status';
   status: CollectorStatusResponse;
@@ -49,6 +59,7 @@ export interface CollectorWsCallbacks {
   onTick?: (msg: CollectorTickMsg) => void;
   onSkewbot?: (msg: CollectorSkewbotMsg) => void;
   onFlowPulse?: (msg: CollectorFlowPulseMsg) => void;
+  onHiro?: (msg: CollectorHiroMsg) => void;
   onHeatmap?: (msg: CollectorHeatmapMsg) => void;
   onStatus?: (status: CollectorStatusResponse) => void;
   onConnectionChange?: (state: CollectorWsConnectionState) => void;
@@ -170,6 +181,8 @@ export class CollectorWsClient {
           this.callbacks.onSkewbot?.(parsed as unknown as CollectorSkewbotMsg);
         } else if (type === 'flow_pulse') {
           this.callbacks.onFlowPulse?.(parsed as unknown as CollectorFlowPulseMsg);
+        } else if (type === 'hiro') {
+          this.callbacks.onHiro?.(parsed as unknown as CollectorHiroMsg);
         } else if (type === 'heatmap') {
           this.callbacks.onHeatmap?.(parsed as unknown as CollectorHeatmapMsg);
         } else if (type === 'collector_status' && parsed.status) {

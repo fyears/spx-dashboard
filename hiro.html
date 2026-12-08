@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>SPX HIRO · 实时做市商对冲流</title>
+    <link rel="stylesheet" href="/src/hiro.css" />
+  </head>
+  <body>
+    <div class="hr-app">
+      <header class="hr-header">
+        <div class="hr-header-row1">
+          <div class="hr-header-left">
+            <a href="/" class="hr-back-btn">← 主看板</a>
+            <a href="/skewbot" class="hr-back-btn">Skewbot</a>
+            <a href="/health" class="hr-back-btn">健康</a>
+            <div class="hr-brand">
+              <span class="hr-dot" id="hr-conn-dot"></span>
+              <strong>SPX · HIRO</strong>
+              <span class="hr-pill hr-pill-cyan" id="hr-provider-badge">DO FLOW · 0 QUOTA</span>
+              <span class="hr-pill hr-pill-db" id="hr-db-badge">DB 0 pts</span>
+              <span class="hr-pill hr-pill-date" id="hr-active-date-badge">--</span>
+            </div>
+            <div class="hr-kpi-strip">
+              <span class="hr-kpi">SPX <strong id="kpi-spot">--</strong> <em id="kpi-chg">--</em></span>
+              <span class="hr-kpi">HIRO All <strong id="kpi-hiro-all">--</strong></span>
+              <span class="hr-kpi">0DTE <strong id="kpi-hiro-0dte">--</strong></span>
+              <span class="hr-kpi">Rest <strong id="kpi-hiro-rest">--</strong></span>
+              <span class="hr-kpi">5m 动量 <strong id="kpi-d5m">--</strong></span>
+              <span class="hr-kpi">Call / Put <strong id="kpi-cp">--</strong></span>
+              <span class="hr-kpi">Sweep <strong id="kpi-sweep">--</strong></span>
+              <span class="hr-kpi">Net GEX <strong id="kpi-gex">--</strong></span>
+            </div>
+          </div>
+          <div class="hr-header-right">
+            <div class="hr-date-nav">
+              <button type="button" id="hr-date-prev-btn" class="hr-btn" title="上一可用日期">◀</button>
+              <select id="session-date-select" class="hr-select" aria-label="切换日期"></select>
+              <button type="button" id="hr-date-next-btn" class="hr-btn" title="下一可用日期">▶</button>
+            </div>
+            <button type="button" id="hr-refresh-btn" class="hr-btn hr-btn-primary">↻ 刷新</button>
+            <button type="button" id="hr-backfill-btn" class="hr-btn hr-btn-amber" title="从 R2 Curated/Raw Flow 流式重建所选交易日的 5s HIRO 序列并写入 D1">⚡ 补录当日</button>
+            <button type="button" id="hr-reset-view-btn" class="hr-btn" title="重置所有图表时间与Y轴缩放（或双击图表）">↺ 视图</button>
+            <button type="button" id="hr-mobile-menu-btn" class="hr-btn hr-mob-only" aria-label="展开菜单">⚙ 菜单</button>
+            <div class="hr-header-menu" id="hr-header-menu">
+              <label class="hr-field">窗口
+                <select id="timespan-select" class="hr-select">
+                  <option value="900000">15m</option>
+                  <option value="1800000">30m</option>
+                  <option value="3600000">1h</option>
+                  <option value="7200000">2h</option>
+                  <option value="0" selected>Full</option>
+                </select>
+              </label>
+              <div class="hr-field" title="忽略收盘前最后 N 分钟（仅影响显示与游标统计，不修改存储数据）">
+                <span>尾盘</span>
+                <div class="hr-seg-group" id="hr-close-trim-group" role="group" aria-label="忽略收盘前绘制时段">
+                  <button type="button" class="hr-seg active" data-close-trim="0">全天</button>
+                  <button type="button" class="hr-seg" data-close-trim="5">-5m</button>
+                  <button type="button" class="hr-seg" data-close-trim="30">-30m</button>
+                </div>
+              </div>
+              <a href="/visits" class="hr-btn" style="text-decoration:none">访客</a>
+            </div>
+          </div>
+        </div>
+        <div class="hr-header-row2" id="hr-status-bar">
+          <span class="hr-regime-pill" id="kpi-regime-pill">GEX: --</span>
+          <span class="hr-subinfo" id="kpi-ratio-pill">0DTE占比: --</span>
+          <span class="hr-subinfo" id="kpi-pkg-pill">Package隔离: --</span>
+          <span class="hr-subinfo" id="kpi-sweep-pill">Sweep占比: --</span>
+          <span class="hr-pill hr-pill-trim hidden" id="hr-close-trim-badge"></span>
+          <span class="hr-subinfo" id="hr-mode-note">准备就绪</span>
+        </div>
+      </header>
+
+      <div id="hr-error-banner" class="hr-banner hidden">
+        <span id="hr-error-msg">--</span>
+        <button type="button" id="hr-error-close" class="hr-btn-sm">关闭</button>
+      </div>
+
+      <div class="hr-workspace">
+        <div id="hr-loading-overlay" class="hr-loading-overlay hidden" role="status" aria-live="polite" aria-busy="true">
+          <div class="hr-loading-card">
+            <div class="hr-spinner" aria-hidden="true"></div>
+            <div class="hr-loading-title" id="hr-loading-title">正在加载数据...</div>
+            <div class="hr-loading-sub" id="hr-loading-sub">正在从 D1 读取当日 5s HIRO 序列与 GEX 墙位</div>
+            <div class="hr-loading-bar" aria-hidden="true"><span></span></div>
+          </div>
+        </div>
+
+        <div class="hr-main-col">
+          <div class="hr-grid" id="hr-grid">
+            <section class="hr-card hr-card-wide" data-view="cum">
+              <div class="hr-card-head">
+                <div class="hr-card-title">
+                  <strong>SPX · 累计 HIRO 对冲流 (All / 0DTE / Rest vs Spot)</strong>
+                  <span id="sub-cum">--</span>
+                </div>
+                <div class="hr-card-ctrls">
+                  <button type="button" class="hr-tog active" data-ctrl="cum-all">All</button>
+                  <button type="button" class="hr-tog active" data-ctrl="cum-0dte">0DTE</button>
+                  <button type="button" class="hr-tog active" data-ctrl="cum-rest">Rest</button>
+                  <button type="button" class="hr-tog active" data-ctrl="cum-spot">Spot</button>
+                  <button type="button" class="hr-tog active" data-ctrl="cum-walls" title="叠加 Call Wall / Put Wall / Gamma Flip / King Strike 水平线">Walls</button>
+                  <button type="button" class="hr-tog active" data-ctrl="cum-div" title="标注严格因果 15m 价格-HIRO 背离点">Div</button>
+                  <button type="button" class="hr-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="hr-canvas-wrap hr-canvas-main"><canvas id="canvas-cum"></canvas></div>
+            </section>
+
+            <section class="hr-card" data-view="cp">
+              <div class="hr-card-head">
+                <div class="hr-card-title">
+                  <strong>SPX · Call vs Put HIRO 拆分</strong>
+                  <span id="sub-cp">--</span>
+                </div>
+                <div class="hr-card-ctrls">
+                  <button type="button" class="hr-seg active" data-cp-scope="all">All</button>
+                  <button type="button" class="hr-seg" data-cp-scope="0dte">0DTE</button>
+                  <button type="button" class="hr-seg" data-cp-scope="rest">Rest</button>
+                  <button type="button" class="hr-tog active" data-ctrl="cp-spot">Spot</button>
+                  <button type="button" class="hr-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="hr-canvas-wrap"><canvas id="canvas-cp"></canvas></div>
+            </section>
+
+            <section class="hr-card" data-view="vel">
+              <div class="hr-card-head">
+                <div class="hr-card-title">
+                  <strong>SPX · 5m/15m 滚动速度与 30m ±2σ 脉冲</strong>
+                  <span id="sub-vel">--</span>
+                </div>
+                <div class="hr-card-ctrls">
+                  <button type="button" class="hr-tog active" data-ctrl="vel-5m">5m</button>
+                  <button type="button" class="hr-tog active" data-ctrl="vel-15m">15m</button>
+                  <button type="button" class="hr-tog active" data-ctrl="vel-bands">±2σ</button>
+                  <button type="button" class="hr-tog active" data-ctrl="vel-spot">Spot</button>
+                  <button type="button" class="hr-expand-btn" title="放大/还原">⛶</button>
+                </div>
+              </div>
+              <div class="hr-canvas-wrap"><canvas id="canvas-vel"></canvas></div>
+            </section>
+          </div>
+        </div>
+
+        <aside class="hr-sidebar" id="hr-sidebar">
+          <div class="hr-side-card">
+            <div class="hr-side-head"><strong>游标对冲读数</strong><span id="side-time">--:--:-- ET</span></div>
+            <div class="hr-side-regime" id="side-regime-box">等待会话数据...</div>
+            <div class="hr-side-kv">
+              <div><span>SPX Spot</span><strong id="side-spot">--</strong></div>
+              <div><span>HIRO All</span><strong id="side-hiro-all">--</strong></div>
+              <div><span>0DTE HIRO</span><strong id="side-hiro-0dte">--</strong></div>
+              <div><span>Rest (&gt;0DTE)</span><strong id="side-hiro-rest">--</strong></div>
+              <div><span>Call HIRO</span><strong id="side-call-hiro">--</strong></div>
+              <div><span>Put HIRO</span><strong id="side-put-hiro">--</strong></div>
+              <div><span>1m / 5m 速度</span><strong id="side-vel-1-5">--</strong></div>
+              <div><span>15m 速度 / Z(30m)</span><strong id="side-vel-15-z">--</strong></div>
+            </div>
+          </div>
+
+          <div class="hr-side-card">
+            <div class="hr-side-head"><strong>流过滤与质量遥测</strong><span id="side-source-tag">--</span></div>
+            <div class="hr-side-kv">
+              <div><span>单腿成交笔数</span><strong id="side-trades">--</strong></div>
+              <div><span>单腿张数 (0DTE%)</span><strong id="side-contracts">--</strong></div>
+              <div><span>单腿权利金</span><strong id="side-single-prem">--</strong></div>
+              <div><span>多腿 Package (隔离)</span><strong id="side-pkg-stats">--</strong></div>
+              <div><span>Sweep HIRO</span><strong id="side-sweep-hiro">--</strong></div>
+              <div><span>NBBO 回落 / 隐波</span><strong id="side-nbbo-iv">--</strong></div>
+            </div>
+          </div>
+
+          <div class="hr-side-card">
+            <div class="hr-side-head"><strong>严格因果信号日志</strong><span id="side-sig-count">0</span></div>
+            <div class="hr-event-list" id="side-event-list">
+              <div class="hr-empty-note">暂无 30m ±2σ 脉冲或价格背离信号</div>
+            </div>
+          </div>
+
+          <div class="hr-side-card">
+            <div class="hr-side-head"><strong>口径与严格因果说明</strong><span>No Look-Ahead</span></div>
+            <div class="hr-rule-box">
+              <div>• 公式：<code>HIRO_i = d_i × Δ_i × Q_i × 100 × S_i</code>；其中做市商常设为净卖出方相反面，客户 Buy Call / Sell Put 推升正 HIRO（做市商趋于买股对冲）。</div>
+              <div>• 方向：<code>Quote Rule</code> 连续插值 <code>(fill - mid) / halfSpread</code>，盘中 Mid 成交使用合约维度严格因果 <code>Lee-Ready Tick Rule</code>。</div>
+              <div>• 异常拦截：剔除多腿 <code>package</code>；<code>min_iv_pct</code> 限定 <code>[0.03, 2.50]</code> 并回落至 Black-Scholes 反演；时间下限 60s + ±4σ 渐近线。</div>
+              <div>• 交互：图表支持<strong>滚轮缩放时间</strong>、<strong>左键拖拽时间框选</strong>与<strong>双击重置视图</strong>；历史日期支持一键从 R2 补录。</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <footer class="hr-scrubber">
+        <button type="button" id="scrub-prev-btn" class="hr-btn-sm">◀</button>
+        <button type="button" id="scrub-play-btn" class="hr-btn-sm hr-btn-primary">▶ Play</button>
+        <button type="button" id="scrub-next-btn" class="hr-btn-sm">▶</button>
+        <span class="hr-scrub-time" id="scrub-time">--:-- ET</span>
+        <input type="range" id="scrub-range" class="hr-scrub-range" min="0" max="0" value="0" />
+        <button type="button" id="scrub-live-btn" class="hr-btn-sm hr-btn-cyan">● Live</button>
+        <span class="hr-scrub-count" id="scrub-count">0 pts</span>
+      </footer>
+    </div>
+    <script type="module" src="/src/hiro.ts"></script>
+  </body>
+</html>

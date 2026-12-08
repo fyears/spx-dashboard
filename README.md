@@ -5,17 +5,18 @@
 > [!NOTE]
 > 本文档面向快速上手、功能概览与本地/云端部署指引。关于全局拓扑、鉴权密码学、11 条数仓流水线与成本模型、Skewbot/Flow Pulse 公式推导、跨标的换算细节及代码变更同步规范，请参阅：
 > - **AI Agent 与开发者规范入口**：[`AGENTS.md`](./AGENTS.md)
-> - **架构与数仓深度文档目录**：[`docs/README.md`](./docs/README.md)（涵盖 [01 架构总览](./docs/01-architecture-overview.md) · [02 账号与私钥安全](./docs/02-auth-crypto-secrets.md) · [03 数据采集存储与成本（含第 5.3 节历史回测可用性矩阵）](./docs/03-data-pipeline-storage-cost.md) · [04 Skewbot](./docs/04-skewbot-module.md) · [05 Flow Pulse](./docs/05-flow-pulse-module.md) · [06 Ticker 更新与换算](./docs/06-ticker-updates-and-conversion.md) · [07 Skewbot Playbook](./docs/07-skewbot-playbook.md)）
+> - **架构与数仓深度文档目录**：[`docs/README.md`](./docs/README.md)（涵盖 [01 架构总览](./docs/01-architecture-overview.md) · [02 账号与私钥安全](./docs/02-auth-crypto-secrets.md) · [03 数据采集存储与成本（含第 5.3 节历史回测可用性矩阵）](./docs/03-data-pipeline-storage-cost.md) · [04 Skewbot](./docs/04-skewbot-module.md) · [05 Flow Pulse](./docs/05-flow-pulse-module.md) · [06 Ticker 更新与换算](./docs/06-ticker-updates-and-conversion.md) · [07 Skewbot Playbook](./docs/07-skewbot-playbook.md) · [08 HIRO 与实证研究](./docs/08-hiro-module.md)）
 
 ---
 
 ## 一、核心特性
 
-### 1. 四入口多页面终端
+### 1. 五入口多页面终端
 - **`/`（[`index.html`](./index.html)）**：主行情与微结构终端（24h 融合 K 线、动态三坐标轴、SMC、VRVP、5m Dealer Heatmap、Opening Dealer GEX、ATM 0DTE Straddle、Flow Pulse 侧栏与图表 Overlay、Key Levels）。
 - **`/skewbot`（[`skewbot.html`](./skewbot.html)）**：SPX 0DTE（及多到期日）期权隐波曲面定量分析与日内回放终端（Black-76 / Put-Call Parity、FDV 固定 Delta 曲线、`0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX` / 因果 Peak 检测）。
-- **`/visits`（[`visits.html`](./visits.html)）**：需登录后访问的站点访客与 17 类账号行为审计统计面板（基于独立库 `VISITS_DB`，统计口径剥离敏感原值并排除原始 IP 暴露）。
-- **`/health`（[`health.html`](./health.html)）**：需登录后访问的系统健康、数据流、9 流归档水位线、D1/R2 存储容量与夜航社 Credit 监控终端（盘中 WS+轮询实时刷新，盘后自动跳转至最新有量交易日，支持任意历史日期查看）。
+- **`/hiro`（[`hiro.html`](./hiro.html)）**：SPX HIRO（做市商实时对冲影响）监控与历史重建终端（All / 0DTE / Rest 拆分、Call vs Put 拆分、5m/15m 速度与 30m ±2σ 严格因果脉冲、GEX 墙位叠加、R2 一键历史补录与回放）。
+- **`/visits`（[`visits.html`](./visits.html)）**：需登录后访问的站点访客与 18 类账号行为审计统计面板（基于独立库 `VISITS_DB`，统计口径剥离敏感原值并排除原始 IP 暴露）。
+- **`/health`（[`health.html`](./health.html)）**：需登录后访问的系统健康、数据流、10 流归档水位线、D1/R2 存储容量与夜航社 Credit 监控终端（盘中 WS+轮询实时刷新，盘后自动跳转至最新有量交易日，支持任意历史日期查看）。
 
 ### 2. 全服务端鉴权与零浏览器凭证落盘
 - **Fail-Closed 全站门控（[`server/siteAuth.ts`](./server/siteAuth.ts)）**：
@@ -36,8 +37,9 @@
   - **严格分列成交量铁律**：`volume`（原生）、`volFuture`（期货手数）与 `volEtf`（ETF 股数）严禁相加混算；美股 RTH 期间收到的外部 ETF Tick（`applyLiveExternalTick`）仅累加 `volEtf`，绝不篡改指数现价 OHLC。
 - **TradingView Light Mode 与丰富叠加图层**：包括交易时段框（Asia / London / NY）、**SMC（[`src/smc/`](./src/chartPanel.ts)）**、**VRVP**、**5m Dealer Heatmap & Opening Dealer GEX**、**ATM 0DTE Straddle** 以及 **Key Levels**（支持核心格式与置于 `.gitignore` `extensions/<name>/` 下的可选扩展；注：前端扩展打包进 `dist/`，服务端扩展扫描仅 Node 模式生效，细节见 [01 架构总览](./docs/01-architecture-overview.md)）。
 
-### 4. Skewbot & Flow Pulse 实时期权量化
+### 4. Skewbot、HIRO 与 Flow Pulse 实时期权量化
 - **Skewbot（[`shared/skewbotMath.ts`](./shared/skewbotMath.ts)）**：Worker 部署下由 `MarketCollectorDO` 每 5s 消费内存 SPXW 0DTE NBBO（26 合约）与 60s 成交流零额外积分算出实时隐波曲面并推送至 `/skewbot`；非 0DTE、非 RTH 或 Futu 模式下自动降级为多到期日快照接口。所有指标（Put-Call Parity 隐含远期、Black-76 `effSpot`、`dealerIv` 零买价剔除、FDV、`0d Tilt`、`Flex`、`Shear` 与 MAD+STD 峰值报警）均**严格因果**且支持日内快照重建回放。
+- **HIRO（[`shared/hiroMath.ts`](./shared/hiroMath.ts), [`server/hiroBackfill.ts`](./server/hiroBackfill.ts)）**：实时零额外额度消费 `/v1/flow/stream` 全部 SPX/SPXW 期权订单（Quote Rule + 严格因果 Lee-Ready + `[0.03, 2.50]` 小数 IV 钳制），拆分 `0DTE` vs `Rest`、隔离多腿 `package`，通过 DO 每 5s 写入 `hiro_points`（独立于 `/v1/stream` NBBO 护栏）并支持 Worker 流式 R2 历史重建与严格因果实证评估（详见 [08 HIRO 与实证研究](./docs/08-hiro-module.md)）。
 - **Flow Pulse（[`shared/flowPulse/`](./shared/flowPulse/engine.ts)）**：面向 SPX 0DTE 的纯只读因果成交流脉冲检测，内置预热与昨收污染清洗、`FULL_TAPE` / `SAMPLED_SNAPSHOT` 双剖面、G1–G4 100 分制评分、三分支状态机（逆势反转 `fast_pivot_reversal` / 顺势点火防追高护栏 / 微结构共振分层）与 OTM 尾部买盘遥测（当前 DO 传参缺口详见 [05 Flow Pulse 文档](./docs/05-flow-pulse-module.md)）。
 
 ### 5. 纯真实 K 线落盘 + D1 热库 / R2 双时态冷归档
@@ -51,6 +53,7 @@
 ```text
 ├── index.html                          # 主看板终端入口 (/)
 ├── skewbot.html                        # 0DTE 波动率曲面终端入口 (/skewbot)
+├── hiro.html                           # SPX HIRO 实时做市商对冲流终端入口 (/hiro)
 ├── visits.html                         # 访客与账号动作审计面板入口 (/visits)
 ├── health.html                         # 系统健康、水位线、存储与额度监控入口 (/health)
 ├── AGENTS.md                           # AI Agent 统一索引、九大不变量与强制文档回填契约
@@ -64,6 +67,7 @@
 │   ├── resample.ts                     # 多周期重采样 (1m~1h / 1D~1Y) 与时段过滤
 │   ├── wsBarAggregator.ts              # 实时逐笔成棒、宽限窗口与 -partial 半柱隔离
 │   ├── skewbotMath.ts                  # Black-76、Put-Call Parity IV 求解、形态量化与回放重建
+│   ├── hiroMath.ts                     # HIRO 严谨因果对冲流积累器、Quote/Lee-Ready 方向与脉冲信号
 │   ├── heatmapCodec.ts                 # Dealer Heatmap 二进制增量/压缩编解码
 │   ├── usHolidays.ts                   # 美股官方休市/早收盘日历
 │   ├── keyLevelsParser.ts              # Key Levels 文本解析与序列化
@@ -84,7 +88,8 @@
 │   ├── oauth.ts                        # Web Crypto OAuth 2.1 + PKCE 只读授权与 Refresh Broker
 │   ├── futuRest.ts / futuWs.ts         # 富途纯云端 REST / WS 客户端
 │   ├── yehangsheRest.ts                # 夜航社纯云端 REST 客户端与配额解析
-│   ├── r2Archive.ts / d1ArchiveExporter.ts # ARCHIVE_R2 v2 SHA-256 写入与 9 流 D1/SQLite 确定性导出
+│   ├── r2Archive.ts / d1ArchiveExporter.ts # ARCHIVE_R2 v2 SHA-256 写入与 10 流 D1/SQLite 确定性导出
+│   ├── hiroBackfill.ts                     # Worker 内存安全 R2 Curated/Raw -> hiro_points 流式重建
 │   ├── r2Compactor.ts / r2Rehydrator.ts    # curated/{nbbo,flow,ticks} 融合、Manifest 与无损重灌/对账
 │   ├── r2S3Client.ts / archiveApi.ts       # Node S3 SigV4 客户端及 Worker/VPS 共享 /api/archive/* 路由
 │   ├── visitsApi.ts                        # /visits 接口与非阻塞审计记录
@@ -100,6 +105,7 @@
 │   ├── heatmapPoller.ts / heatmapPrimitive.ts # 5m Dealer Heatmap 轮询/渲染与 ES 行权价映射
 │   ├── keyLevels.ts / levelsPrimitive.ts / sessionsPrimitive.ts / nonCashPrimitive.ts
 │   ├── skewbot.ts / skewbotCharts.ts   # /skewbot 页面控制、DO WS 订阅、本地会话缓存与回放
+│   ├── hiro.ts / hiroCharts.ts         # /hiro 页面控制、DO 'hiro' WS 订阅、R2 一键补录与交互画布
 │   ├── visits.ts                       # /visits 页面交互与图表渲染
 │   ├── health.ts / health.css          # /health 实时监控、盘后跳最新有量日与历史日期趋势页
 │   ├── flowPulse/                      # Flow Pulse 面板 UI、图表 Primitive、Web Audio 提醒与演示回放
@@ -112,16 +118,16 @@
 
 ---
 
-## 三、存储架构概览（3 库 12 表 + R2 双时态冷数仓）
+## 三、存储架构概览（3 库 13 表 + R2 双时态冷数仓）
 
-系统在 Cloudflare（及本地对应 3 个 SQLite 文件）划分为 **3 套独立数据库共 12 张表**，外加 `ARCHIVE_R2` 冷存储（Ground Truth 事后消费路径、更新频率/粒度与运行时路径对照速查见 [03 章第 0 节 TL;DR](./docs/03-data-pipeline-storage-cost.md#0-tldrground-truth-事后消费路径-vs-运行时路径速查)）：
+系统在 Cloudflare（及本地对应 3 个 SQLite 文件）划分为 **3 套独立数据库共 13 张表**，外加 `ARCHIVE_R2` 冷存储（Ground Truth 事后消费路径、更新频率/粒度与运行时路径对照速查见 [03 章第 0 节 TL;DR](./docs/03-data-pipeline-storage-cost.md#0-tldrground-truth-事后消费路径-vs-运行时路径速查)）：
 
 | 数据库 / 存储 | DDL / 定义 | 包含对象与核心职责 |
 | :--- | :--- | :--- |
-| **`DB` 主库**（本地 `data/market.db`） | [`server/store/schema.sql`](./server/store/schema.sql) | `instruments`, `bars`（仅官方真实 1m/日线）, `daily_mappings`, `kv_store`（含 R2 导出游标 `r2_d1_archive_state_v1`）, `key_levels`, `atm_straddle_1m`, `skewbot_points`, `accounts` |
+| **`DB` 主库**（本地 `data/market.db`） | [`server/store/schema.sql`](./server/store/schema.sql) | `instruments`, `bars`（仅官方真实 1m/日线）, `daily_mappings`, `kv_store`（含 R2 导出游标 `r2_d1_archive_state_v1`）, `key_levels`, `atm_straddle_1m`, `skewbot_points`, `hiro_points`, `accounts` |
 | **`HEATMAP_DB` 热力图库**（本地 `data/heatmap.db`） | [`server/store/heatmapSchema.sql`](./server/store/heatmapSchema.sql) | `heatmap_buckets`（[`shared/heatmapCodec.ts`](./shared/heatmapCodec.ts) Base64/Deflate 压缩分桶）, `opening_dealer_gex`（每日开收盘 GEX 汇总） |
 | **`VISITS_DB` 审计与限流库**（本地 `data/visits.db`） | [`server/store/visitsSchema.sql`](./server/store/visitsSchema.sql) | `visit_hourly`（按 UTC 小时聚合的 `WITHOUT ROWID` 行为审计计数，不暴露原始 IP）, `auth_rate_limit`（登录防爆破锁定状态） |
-| **`ARCHIVE_R2` 收敛 Ground Truth（v2）** | [`server/r2Archive.ts`](./server/r2Archive.ts)<br>[`server/d1ArchiveExporter.ts`](./server/d1ArchiveExporter.ts)<br>[`server/r2Compactor.ts`](./server/r2Compactor.ts)<br>[`server/r2Rehydrator.ts`](./server/r2Rehydrator.ts) | 均采用 **流式 Gzip NDJSON**（`StreamingSha256` + `forEachGunzipLine`）+ 双时态字段（`event_ts_ms` + `recv_ts_ms`）+ `schema_version=2`、`sha256`、`finalized` 标记：<br>• **5 个 DO 原始着陆流（`raw` 只增不删）**：`nbbo`、`flow`、`ticks`、`heatmap`、`skewbot`<br>• **3 个按小时流式/时间切片去重融合流（`curated/`）**：`curated/{nbbo,flow,ticks}/{TICKER}/{DATE}/{HH}/`（保留最早 `recv_ts_ms`，支持 Worker 128 MiB 内存安全切片归并）<br>• **9 个 D1/SQLite 确定性收敛流（全业务表覆盖）**：`bars_1m`（含 `deferredPartitions` 防尾根漏导与空分区删除）、`bars_1d`、`daily_mappings`、`atm_straddle_1m`、`opening_dealer_gex`、`key_levels`、`heatmap_buckets`（解码为明文 JSON）、`skewbot_points`、`instruments`<br>• **Manifest 与闭环验证**：`_manifests/ground-truth-latest.json`，配合 `rehydrateD1FromR2`（强制 `sha256` 校验）与 `reconcileD1WithR2` 随时重建与对账 |
+| **`ARCHIVE_R2` 收敛 Ground Truth（v2）** | [`server/r2Archive.ts`](./server/r2Archive.ts)<br>[`server/d1ArchiveExporter.ts`](./server/d1ArchiveExporter.ts)<br>[`server/r2Compactor.ts`](./server/r2Compactor.ts)<br>[`server/r2Rehydrator.ts`](./server/r2Rehydrator.ts) | 均采用 **流式 Gzip NDJSON**（`StreamingSha256` + `forEachGunzipLine`）+ 双时态字段（`event_ts_ms` + `recv_ts_ms`）+ `schema_version=2`、`sha256`、`finalized` 标记：<br>• **5 个 DO 原始着陆流（`raw` 只增不删）**：`nbbo`、`flow`、`ticks`、`heatmap`、`skewbot`<br>• **3 个按小时流式/时间切片去重融合流（`curated/`）**：`curated/{nbbo,flow,ticks}/{TICKER}/{DATE}/{HH}/`（保留最早 `recv_ts_ms`，支持 Worker 128 MiB 内存安全切片归并）<br>• **10 个 D1/SQLite 确定性收敛流（全业务表覆盖）**：`bars_1m`（含 `deferredPartitions` 防尾根漏导与空分区删除）、`bars_1d`、`daily_mappings`、`atm_straddle_1m`、`opening_dealer_gex`、`key_levels`、`heatmap_buckets`（解码为明文 JSON）、`skewbot_points`、`hiro_points`、`instruments`<br>• **Manifest 与闭环验证**：`_manifests/ground-truth-latest.json`，配合 `rehydrateD1FromR2`（强制 `sha256` 校验）与 `reconcileD1WithR2` 随时重建与对账 |
 
 ---
 
@@ -216,5 +222,5 @@ node scripts/r2-ground-truth.ts --cmd rehydrate --dry-run
 | **Futu OAuth** | `POST /api/oauth/start` · `POST /api/oauth/exchange` · `GET /api/oauth/status` | 服务端 PKCE 换 Token 加密落库，配合 DO `/internal/futu-token` 串行刷新 |
 | **行情与历史** | `GET /api/snapshot` · `GET /api/history` · `GET /api/daily` · `GET /api/stream` | 本地优先历史分页、24h 内存合成序列、Node SSE 实时推送 |
 | **DO & WS 代理** | `WS /api/ws/live` · `WS /api/futu/ws`<br>`GET/POST /api/collector/status` & `/control` | 浏览器复用同源 WS（行情 / Heatmap / Skewbot / Flow）及 DO 状态监控与强制重启/重载 |
-| **期权量化与点位** | `GET/POST /api/heatmap/history` & `/sync`<br>`GET/POST /api/straddle/spx`<br>`GET /api/skewbot/spx/live` · `/snapshot` · `/history`<br>`GET/POST/DELETE /api/levels` | 5m Heatmap、Opening Dealer GEX、0DTE ATM Straddle、Skewbot 曲面与 Key Levels |
+| **期权量化与点位** | `GET/POST /api/heatmap/history` & `/sync`<br>`GET/POST /api/straddle/spx`<br>`GET /api/skewbot/spx/live` · `/snapshot` · `/history`<br>`GET/POST /api/hiro/spx/live` · `/history` · `/backfill`<br>`GET/POST/DELETE /api/levels` | 5m Heatmap、Opening Dealer GEX、0DTE ATM Straddle、Skewbot 曲面、HIRO 对冲流与 Key Levels |
 | **数仓导出与审计** | `GET /api/storage/stats` · `POST /api/storage/backfill`<br>`GET/POST /api/archive/d1-status` · `/export-d1` · `/compact-raw` · `/reconcile` · `/rehydrate`<br>`GET /api/visits/stats` | D1/SQLite 存储统计、手工回填、R2 Ground Truth v2（Worker & Node VPS 通用）导出/融合/对账/重灌与 `/visits` 审计 |

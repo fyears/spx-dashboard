@@ -5,9 +5,11 @@ import type {
   AtmStraddlePoint,
   CandleBar,
   DailyMapping,
+  HiroHistoryDateInfo,
   SkewbotHistoryDateInfo,
   StorageInstrument,
   StorageStatsResponse,
+  StoredHiroPoint,
   StoredKeyLevel,
   StoredSkewbotPoint,
   StraddleTicker,
@@ -165,6 +167,27 @@ export class SqliteMarketStore implements MarketStore {
       CREATE INDEX IF NOT EXISTS idx_skewbot_points_updated_at
         ON skewbot_points(updated_at, session_date);
 
+      CREATE TABLE IF NOT EXISTS hiro_points (
+        ticker TEXT NOT NULL DEFAULT 'SPX',
+        session_date TEXT NOT NULL,
+        time_sec INTEGER NOT NULL,
+        spot REAL NOT NULL,
+        hiro_all REAL NOT NULL,
+        hiro_0dte REAL NOT NULL,
+        payload_json TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'do-flow',
+        updated_at INTEGER NOT NULL,
+        event_ts_ms INTEGER,
+        recv_ts_ms INTEGER,
+        PRIMARY KEY (ticker, session_date, time_sec)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_hiro_points_lookup
+        ON hiro_points(ticker, session_date, time_sec);
+
+      CREATE INDEX IF NOT EXISTS idx_hiro_points_updated_at
+        ON hiro_points(updated_at, ticker, session_date);
+
       CREATE TABLE IF NOT EXISTS accounts (
         username TEXT PRIMARY KEY,
         password_hash TEXT NOT NULL,
@@ -182,6 +205,10 @@ export class SqliteMarketStore implements MarketStore {
       ['recv_ts_ms', 'INTEGER'],
     ]);
     this.ensureColumns('skewbot_points', [
+      ['event_ts_ms', 'INTEGER'],
+      ['recv_ts_ms', 'INTEGER'],
+    ]);
+    this.ensureColumns('hiro_points', [
       ['event_ts_ms', 'INTEGER'],
       ['recv_ts_ms', 'INTEGER'],
     ]);
@@ -980,6 +1007,101 @@ export class SqliteMarketStore implements MarketStore {
       frontExpiry: r.front_expiry,
       pointCount: Number(r.point_count),
       lastTimeSec: Number(r.last_time_sec),
+    }));
+  }
+
+  async upsertHiroPoints(points: readonly StoredHiroPoint[]): Promise<number> {
+    if (points.length === 0) return 0;
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO hiro_points
+        (ticker, session_date, time_sec, spot, hiro_all, hiro_0dte, payload_json, source, updated_at, event_ts_ms, recv_ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const p of points) {
+        const timeSec = Math.floor(p.timeSec);
+        const ticker = (p.ticker || 'SPX').trim().toUpperCase();
+        stmt.run(
+          ticker,
+          p.sessionDate,
+          timeSec,
+          p.spot,
+          p.hiroAll,
+          p.hiro0dte,
+          p.payloadJson,
+          p.source || 'do-flow',
+          now,
+          p.eventTsMs ?? timeSec * 1000,
+          p.recvTsMs ?? now,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return points.length;
+  }
+
+  async getHiroSession(ticker: string, sessionDate: string): Promise<StoredHiroPoint[]> {
+    const cleanTicker = (ticker || 'SPX').trim().toUpperCase();
+    const rows = this.db
+      .prepare(
+        `SELECT ticker, session_date, time_sec, spot, hiro_all, hiro_0dte, payload_json, source, event_ts_ms, recv_ts_ms
+         FROM hiro_points
+         WHERE ticker = ? AND session_date = ?
+         ORDER BY time_sec ASC`,
+      )
+      .all(cleanTicker, sessionDate) as Array<{
+      ticker: string;
+      session_date: string;
+      time_sec: number;
+      spot: number;
+      hiro_all: number;
+      hiro_0dte: number;
+      payload_json: string;
+      source: string;
+      event_ts_ms: number | null;
+      recv_ts_ms: number | null;
+    }>;
+    return rows.map((r) => ({
+      ticker: r.ticker,
+      sessionDate: r.session_date,
+      timeSec: Number(r.time_sec),
+      spot: Number(r.spot),
+      hiroAll: Number(r.hiro_all),
+      hiro0dte: Number(r.hiro_0dte),
+      payloadJson: r.payload_json,
+      source: r.source,
+      eventTsMs: r.event_ts_ms !== null ? Number(r.event_ts_ms) : null,
+      recvTsMs: r.recv_ts_ms !== null ? Number(r.recv_ts_ms) : null,
+    }));
+  }
+
+  async listHiroDates(ticker: string, limit = 60): Promise<HiroHistoryDateInfo[]> {
+    const cleanTicker = (ticker || 'SPX').trim().toUpperCase();
+    const rows = this.db
+      .prepare(
+        `SELECT session_date, COUNT(*) AS point_count, MAX(time_sec) AS last_time_sec, MAX(source) AS source
+         FROM hiro_points
+         WHERE ticker = ?
+         GROUP BY session_date
+         ORDER BY session_date DESC
+         LIMIT ?`,
+      )
+      .all(cleanTicker, Math.max(1, Math.min(120, limit))) as Array<{
+      session_date: string;
+      point_count: number;
+      last_time_sec: number;
+      source: string;
+    }>;
+    return rows.map((r) => ({
+      sessionDate: r.session_date,
+      pointCount: Number(r.point_count),
+      lastTimeSec: Number(r.last_time_sec),
+      source: r.source,
     }));
   }
 
