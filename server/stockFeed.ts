@@ -286,7 +286,7 @@ export class StockFeed {
     ) {
       c.futuOvernightAt = nowMs;
       try {
-        const ext2Bars = await this.rest.fetchIntradayKlines(code, 480, 2);
+        const ext2Bars = await this.rest.fetchIntradayKlines(code, 360, 2);
         const overnightBars = ext2Bars.filter((b) => !isUsExtended1Session(b.time));
         if (overnightBars.length > 0) {
           await this.ensureInstrumentRegistered(code);

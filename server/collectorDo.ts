@@ -3180,7 +3180,7 @@ export class MarketCollectorDO {
           cursor: this.futuSyncCursor,
           symbols: this.getOvernightStockSymbols(),
           nowMs: Date.now(),
-          paceMs: 150,
+          paceMs: 250,
           ensureRegistered: async (sym) => {
             if (!this.registeredInstruments.has(sym)) {
               await this.store
@@ -3217,6 +3217,10 @@ export class MarketCollectorDO {
         if (eodRes.authError) authError = eodRes.authError;
         errors.push(...eodRes.errors);
         eodRanOk = !eodRes.rateLimited && !eodRes.authError && eodRes.errors.length === 0;
+      }
+
+      if (errors.length > 0) {
+        console.warn('[collector:futuRestSync]', errors.slice(0, 4).join('; '));
       }
 
       if (authError) {

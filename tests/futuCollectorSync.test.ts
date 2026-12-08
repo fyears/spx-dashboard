@@ -1076,7 +1076,7 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
       const cursor = createFutuCollectorSyncCursor();
       const registered: string[] = [];
 
-      // Cold start: fetches num=480 with extended_time=2 even though later WS bars exist in D1
+      // Cold start: fetches num=360 with extended_time=2 even though later WS bars exist in D1
       const res1 = await syncFutuOvernightStocks({
         store,
         rest,
@@ -1092,8 +1092,8 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
       assert.equal(res1.errors.length, 0);
       assert.deepEqual(res1.syncedSymbols, ['US.NVDA', 'US.QQQ']);
       assert.equal(seenRequests.length, 2);
-      assert.deepEqual(seenRequests[0], { symbol: 'US.NVDA', num: '480', ext: '2' });
-      assert.deepEqual(seenRequests[1], { symbol: 'US.QQQ', num: '480', ext: '2' });
+      assert.deepEqual(seenRequests[0], { symbol: 'US.NVDA', num: '360', ext: '2' });
+      assert.deepEqual(seenRequests[1], { symbol: 'US.QQQ', num: '360', ext: '2' });
       assert.deepEqual(registered, ['US.NVDA', 'US.QQQ']);
 
       // Verify 00:59 UTC (ext=1) and 01:50 UTC (open minute) excluded; 01:00 UTC backfilled; 01:44 partial upgraded
@@ -1111,7 +1111,7 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
         ],
       );
 
-      // Incremental call: uses bounded num (ceil(11.5m)+20 = 32) instead of 480
+      // Incremental call: uses bounded num (ceil(11.5m)+20 = 32) instead of 360
       const res2 = await syncFutuOvernightStocks({
         store,
         rest,

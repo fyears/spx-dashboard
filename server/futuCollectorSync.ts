@@ -400,9 +400,9 @@ export async function syncFutuEodDailyAndMappings(opts: {
 /**
  * Incrementally pulls closed Blue Ocean overnight 1m bars (`extended_time=2` `/cur-kline`,
  * 0 `history-kline` unique-symbol quota) for overnight stocks & ETFs (`US.SPY`, `US.QQQ`,
- * watchlist equities). On cold start (`cursor` missing), fetches `num=480` (full 8-hour
- * overnight session) rather than seeding from `getLatestBarMeta` so any earlier overnight
- * DO outage gap is healed even when later WS bars already exist.
+ * watchlist equities). On cold start (`cursor` missing), fetches `num=360` (max supported by
+ * Futu `/cur-kline`, covering 6 hours) rather than seeding from `getLatestBarMeta` so any earlier
+ * overnight DO outage gap is healed even when later WS bars already exist.
  */
 export async function syncFutuOvernightStocks(opts: {
   store: MarketStore;
@@ -414,7 +414,7 @@ export async function syncFutuOvernightStocks(opts: {
   ensureRegistered?: (symbol: string) => Promise<void>;
 }): Promise<FutuIntradaySyncResult> {
   const { store, rest, cursor, symbols, nowMs, ensureRegistered } = opts;
-  const paceMs = opts.paceMs ?? 150;
+  const paceMs = opts.paceMs ?? 250;
   const currentMinuteSec = Math.floor(nowMs / 60_000) * 60;
 
   const uniqueSymbols: string[] = [];
@@ -443,8 +443,8 @@ export async function syncFutuOvernightStocks(opts: {
     const lastSec = cursor.lastSyncedBarSec.get(cursorKey);
     const num =
       lastSec === undefined
-        ? 480
-        : Math.min(480, Math.max(30, Math.ceil((nowMs / 1000 - lastSec) / 60) + 20));
+        ? 360
+        : Math.min(360, Math.max(30, Math.ceil((nowMs / 1000 - lastSec) / 60) + 20));
 
     try {
       const bars = await rest.fetchIntradayKlines(sym, num, 2);

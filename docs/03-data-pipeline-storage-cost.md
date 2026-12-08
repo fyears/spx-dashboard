@@ -137,7 +137,7 @@ flowchart LR
 | `isFutuOvernight` (`OVERNIGHT`) | `00:00 – 04:02`（早）<br>`19:58 – 23:59`（次日为交易日） | 美股交易夜 | 若已授权 Futu OAuth：DO 保持唤醒并连 Futu WS（`SPY/QQQ/ES/NQ`+个股）；否则 DO 休眠 |
 | `isCmeFuturesSyncWindow` | `00:00 – 17:24` & `18:00 – 23:59` | 交易日 / 次日交易日 | DO 每 5m 通过 Futu REST 增量同步 `US.ESmain` 与 `US.NQmain`（避开 `17:25–17:59` 维护） |
 | `isFutuIndexSyncWindow` | `09:31 – 16:10` | 交易日 | DO 每 5m 通过 Futu REST 同步 `US..SPX` 与 `US..NDX` 真实成交量 1m K 线 |
-| `isFutuOvernightStocksSyncWindow` | `19:58 – 04:15`（含 `04:00–04:15` 收尾） | 美股交易夜 | DO 首次唤醒及每 5m 调 Futu `/cur-kline` (`extended_time=2`, `0` 历史额度) 同步 `SPY/QQQ` 与 `spotWatchlist` 个股夜盘 `futu-cur-1m`（冷启动 `num=480` 自愈断线缺口并升级 `-partial`） |
+| `isFutuOvernightStocksSyncWindow` | `19:58 – 04:15`（含 `04:00–04:15` 收尾） | 美股交易夜 | DO 首次唤醒及每 5m 调 Futu `/cur-kline` (`extended_time=2`, `0` 历史额度) 同步 `SPY/QQQ` 与 `spotWatchlist` 个股夜盘 `futu-cur-1m`（冷启动 `num=360` 自愈断线缺口并升级 `-partial`） |
 | `isFutuEodSyncWindow` | `16:05 – 16:45` | 交易日 | DO 执行一次 EOD：修补指数零成交量日期 + 同步 6 标的 `ktype=2` 日线 + 重算并写 `daily_mappings` |
 | `CLOSED` | 休市时段 | 周末 / 节假日 / 未授权夜盘 | DO 清空内部定时器、断开上游 WS、全量刷写 D1 与 R2 后设下一次 Alarm（`03:58 ET` 或 `19:58 ET`）进入 **Hibernation 休眠（0 算力成本）** |
 
@@ -288,7 +288,7 @@ flowchart LR
 #### B. 富途云端（Futu OpenAPI）额度与限频消耗
 1. **认证与费用**：只读 `scope=quote:read` 授权，无按次计费 credits，但受**接口限频（错误码 `-12011` / `-12009`）**及富途账号级别的 **`history-kline` 历史唯一标的数量额度**约束。
 2. **DO 自动同步消耗**：
-   - 日内 `5m` 增量：日内与全天 CME 窗口同步 `US.ESmain`, `US.NQmain`（全天 CME 窗口）与 `US..SPX`, `US..NDX`（RTH 窗口，先试免费 `cur-kline`，无数据才退回 `history-kline`）；美东 `19:58–04:15 ET` 夜盘窗口同步 `US.SPY`, `US.QQQ` 及 `spotWatchlist` 全部个股（`cur-kline` `extended_time=2`，`0` `history-kline` 额度，冷启动拉 `480` 根自动自愈整夜断线缺口并升级 `-partial`，之后每 5m 增量带 3m 重叠，每次间隔 `150ms`）。
+   - 日内 `5m` 增量：日内与全天 CME 窗口同步 `US.ESmain`, `US.NQmain`（全天 CME 窗口）与 `US..SPX`, `US..NDX`（RTH 窗口，先试免费 `cur-kline`，无数据才退回 `history-kline`）；美东 `19:58–04:15 ET` 夜盘窗口同步 `US.SPY`, `US.QQQ` 及 `spotWatchlist` 全部个股（`cur-kline` `extended_time=2`，`0` `history-kline` 额度，冷启动拉 `360` 根自动自愈断线缺口并升级 `-partial`，之后每 5m 增量带 3m 重叠，每次间隔 `250ms`）。
    - 收盘 EOD：仅固定对 **6 个核心标的**（`SPX, ESmain, SPY, NDX, NQmain, QQQ`）调 `history-kline` 拉日线及修补零量指数日。**固定仅占用 6 个 `history-kline` 唯一标的额度**。
 3. **ATM Straddle 额度差异（重要约束）**：
    - **RTH 实时录制**（DO NBBO 或 `POST /api/straddle/record-live` / `GET /api/straddle/live`）：Futu 模式走 `POST /api/v1.0/quote/stock-quote`，**消耗 0 个 `history-kline` 标的额度**。
