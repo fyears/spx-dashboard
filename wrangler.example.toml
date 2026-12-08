@@ -42,6 +42,13 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 # bucket_name = "spx-market-archive"
 
 # Durable Object collector (24x5 background collector + browser Hibernation WS hub):
+# Activation schedule is code-defined in `COLLECTOR_SCHEDULE_SPEC` (`server/marketSchedule.ts`)
+# and paired with the DST-invariant 15-minute Cloudflare Cron trigger below:
+#   - `*/15 * * * *`: hits :00/:15/:30/:45 (aligns with 04:00 SIP, 07:28->07:30 Flow premarket,
+#     09:15 GTH halt, 09:30 RTH, 16:00 close, 16:15->17:00 Curb, 20:00->20:15 GTH Night, 20:30 EOD),
+#     wakes MarketCollectorDO (`POST /internal/watchdog`) and drives hourly `:15` D1->R2 + compaction.
+#   - Precise DO Wall-Clock Alarms (`computeNextCollectorWakeMs`): `04:00`, `07:28`, `19:58`, `20:06`, `20:13 ET`
+#     plus 60s active-state watchdog alarms.
 [[durable_objects.bindings]]
 name = "MARKET_COLLECTOR"
 class_name = "MarketCollectorDO"

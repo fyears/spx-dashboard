@@ -14,8 +14,12 @@ import {
 } from '../server/futuCollectorSync.ts';
 import { FutuCloudRestClient } from '../server/futuRest.ts';
 import {
+  COLLECTOR_SCHEDULE_SPEC,
+  computeNextCollectorWakeMs,
   etWallTimeToEpochMs,
   getEtClockSnapshot,
+  getNextUsTradingDayStr,
+  getUsMarketWindowState,
   isCmeFuturesSyncWindow,
   isFutuEodSyncWindow,
   isFutuIndexSyncWindow,
@@ -1139,6 +1143,125 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
     } finally {
       globalThis.fetch = origFetch;
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('models extended GTH/Pre-market Flow/RTH/Curb windows, trading-day rollovers, and DO wake schedule invariants', () => {
+    assert.equal(COLLECTOR_SCHEDULE_SPEC.cloudflareCron, '*/15 * * * *');
+    assert.deepEqual(COLLECTOR_SCHEDULE_SPEC.doWakeEtTimes, ['04:00', '07:28', '19:58', '20:06', '20:13']);
+
+    // 1. getNextUsTradingDayStr handles normal weekdays, Fri->Mon, and pre-holiday skips (2026-12-24 -> 2026-12-28)
+    assert.equal(getNextUsTradingDayStr('2026-12-08'), '2026-12-09');
+    assert.equal(getNextUsTradingDayStr('2026-12-11'), '2026-12-14'); // Friday -> Monday
+    assert.equal(getNextUsTradingDayStr('2026-12-24'), '2026-12-28'); // Christmas Thu -> Fri -> next Mon
+
+    // 2. Session state matrix across ET windows (hasYehangsheKey = true)
+    const gthMorning = getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 5, 50), false, 0, true);
+    assert.equal(gthMorning.isSpxGthMorning, true);
+    assert.equal(gthMorning.isSpxGthNight, false);
+    assert.equal(gthMorning.isSpxGthWindow, true);
+    assert.equal(gthMorning.isSpxOptionQuoteWindow, true);
+    assert.equal(gthMorning.activeSpxOptionExpiry, '2026-12-08');
+    assert.equal(gthMorning.isYehangsheFlowWindow, false);
+    assert.equal(gthMorning.shouldBeAwake, true);
+
+    const preFlow = getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 7, 30), false, 0, true);
+    assert.equal(preFlow.isSpxGthMorning, true);
+    assert.equal(preFlow.isYehangsheHours, true);
+    assert.equal(preFlow.isYehangsheFlowWindow, true);
+    assert.equal(preFlow.activeSpxOptionExpiry, '2026-12-08');
+    assert.equal(preFlow.window, 'EXTENDED');
+    assert.equal(preFlow.shouldBeAwake, true);
+
+    const rth = getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 10, 0), false, 0, true);
+    assert.equal(rth.isRth, true);
+    assert.equal(rth.window, 'RTH');
+    assert.equal(rth.isSpxOptionQuoteWindow, true);
+    assert.equal(rth.isYehangsheFlowWindow, true);
+    assert.equal(rth.activeSpxOptionExpiry, '2026-12-08');
+
+    const tueCurb = getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 16, 20), false, 0, true);
+    assert.equal(tueCurb.isSpxCurbWindow, true);
+    assert.equal(tueCurb.isYehangsheFlowWindow, true);
+    assert.equal(tueCurb.isSpxOptionQuoteWindow, true);
+    assert.equal(tueCurb.activeSpxOptionExpiry, '2026-12-09');
+
+    const friCurb = getUsMarketWindowState(etWallTimeToEpochMs('2026-12-11', 16, 20), false, 0, true);
+    assert.equal(friCurb.isSpxCurbWindow, true);
+    assert.equal(friCurb.activeSpxOptionExpiry, '2026-12-14');
+
+    const postMarket = getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 18, 0), false, 0, true);
+    assert.equal(postMarket.window, 'EXTENDED');
+    assert.equal(postMarket.isYehangsheHours, true);
+    assert.equal(postMarket.isSpxOptionQuoteWindow, false);
+    assert.equal(postMarket.isYehangsheFlowWindow, false);
+    assert.equal(postMarket.activeSpxOptionExpiry, null);
+
+    // GTH Night (20:15 ET Mon eve) must wake DO even WITHOUT Futu OAuth when YHS Key is configured
+    const gthNightNoFutu = getUsMarketWindowState(etWallTimeToEpochMs('2026-12-07', 20, 15), false, 0, true);
+    assert.equal(gthNightNoFutu.isSpxGthNight, true);
+    assert.equal(gthNightNoFutu.isSpxGthWindow, true);
+    assert.equal(gthNightNoFutu.isSpxOptionQuoteWindow, true);
+    assert.equal(gthNightNoFutu.activeSpxOptionExpiry, '2026-12-08');
+    assert.equal(gthNightNoFutu.window, 'OVERNIGHT');
+    assert.equal(gthNightNoFutu.shouldBeAwake, true);
+
+    // Saturday afternoon -> closed
+    const satClosed = getUsMarketWindowState(etWallTimeToEpochMs('2026-12-12', 14, 0), true, 0, true);
+    assert.equal(satClosed.window, 'CLOSED');
+    assert.equal(satClosed.shouldBeAwake, false);
+    assert.equal(satClosed.activeSpxOptionExpiry, null);
+
+    // 3. computeNextCollectorWakeMs invariant: every returned wake time enters an active shouldBeAwake window
+    const testCases: Array<{
+      label: string;
+      nowMs: number;
+      hasFutuOAuth: boolean;
+      hasYhsKey: boolean;
+      expectedEt: string;
+    }> = [
+      {
+        label: 'Monday 20:09 ET without Futu OAuth wakes at 20:13 ET GTH Night',
+        nowMs: etWallTimeToEpochMs('2026-12-07', 20, 9),
+        hasFutuOAuth: false,
+        hasYhsKey: true,
+        expectedEt: '2026-12-07 20:13:00',
+      },
+      {
+        label: 'Friday 20:20 ET wakes Sunday 19:58 ET with Futu OAuth',
+        nowMs: etWallTimeToEpochMs('2026-12-11', 20, 20),
+        hasFutuOAuth: true,
+        hasYhsKey: true,
+        expectedEt: '2026-12-13 19:58:00',
+      },
+      {
+        label: 'Friday 20:20 ET without Futu OAuth wakes Sunday 20:13 ET GTH Night',
+        nowMs: etWallTimeToEpochMs('2026-12-11', 20, 20),
+        hasFutuOAuth: false,
+        hasYhsKey: true,
+        expectedEt: '2026-12-13 20:13:00',
+      },
+      {
+        label: 'Sunday 20:20 ET without Futu or YHS wakes Monday 04:00 ET',
+        nowMs: etWallTimeToEpochMs('2026-12-13', 20, 20),
+        hasFutuOAuth: false,
+        hasYhsKey: false,
+        expectedEt: '2026-12-14 04:00:00',
+      },
+      {
+        label: 'Tuesday 03:30 ET with Futu=false & YHS=true wakes 04:00 ET Equities',
+        nowMs: etWallTimeToEpochMs('2026-12-08', 3, 30),
+        hasFutuOAuth: false,
+        hasYhsKey: true,
+        expectedEt: '2026-12-08 04:00:00',
+      },
+    ];
+    for (const tc of testCases) {
+      const wakeMs = computeNextCollectorWakeMs(tc.nowMs, tc.hasFutuOAuth, tc.hasYhsKey);
+      const wakeClock = getEtClockSnapshot(wakeMs);
+      assert.equal(`${wakeClock.dateStr} ${wakeClock.hms}`, tc.expectedEt, tc.label);
+      const wakeWin = getUsMarketWindowState(wakeMs, tc.hasFutuOAuth, 0, tc.hasYhsKey);
+      assert.equal(wakeWin.shouldBeAwake, true, `${tc.label}: must be awake at wake time`);
     }
   });
 });

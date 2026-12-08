@@ -607,18 +607,35 @@ export class HiroAccumulator {
   }
 }
 
+const SPX_FLOW_OPEN_SEC = 9 * 3600 + 30 * 60;
+const SPX_FLOW_CLOSE_RTH_SEC = 16 * 3600;
+const SPX_FLOW_CLOSE_CURB_SEC = 17 * 3600;
+
 /**
- * Filters a HIRO series to RTH (`09:30–16:00 ET`) and optionally trims the final N minutes before close.
+ * Returns true when `ms` falls within SPX options flow trading hours (`09:30:00–17:00:00 ET`, Mon–Fri),
+ * spanning RTH (`09:30–16:00 ET`) and Cboe Curb (`16:00–17:00 ET`).
+ */
+export function isSpxFlowSessionEtTimestamp(ms: number): boolean {
+  const { isWeekday, secOfDay } = getEtClockSec(ms);
+  return isWeekday && secOfDay >= SPX_FLOW_OPEN_SEC && secOfDay <= SPX_FLOW_CLOSE_CURB_SEC;
+}
+
+/**
+ * Filters a HIRO series to RTH (`09:30–16:00 ET`, default) or RTH + Cboe Curb (`09:30–17:00 ET` when
+ * `opts.includeCurb` is true and `closeTrimMinutes === 0`), and optionally trims trailing minutes before close.
  */
 export function filterHiroDisplaySeries<T extends { timeMs: number }>(
   series: readonly T[],
   closeTrimMinutes: SkewbotCloseTrimMinutes,
+  opts?: { includeCurb?: boolean },
 ): T[] {
+  const includeCurb = Boolean(opts?.includeCurb) && closeTrimMinutes === 0;
+  const maxSec = includeCurb ? SPX_FLOW_CLOSE_CURB_SEC : SPX_FLOW_CLOSE_RTH_SEC;
   const out: T[] = [];
   for (const pt of series) {
-    if (!isRthEtTimestamp(pt.timeMs)) continue;
-    const { secOfDay } = getEtClockSec(pt.timeMs);
-    if (secOfDay < 9 * 3600 + 30 * 60 || secOfDay > 16 * 3600) continue;
+    if (!includeCurb && !isRthEtTimestamp(pt.timeMs)) continue;
+    const { isWeekday, secOfDay } = getEtClockSec(pt.timeMs);
+    if (!isWeekday || secOfDay < SPX_FLOW_OPEN_SEC || secOfDay > maxSec) continue;
     if (isInCloseTrimWindow(pt.timeMs, closeTrimMinutes)) continue;
     out.push(pt);
   }

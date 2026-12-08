@@ -77,9 +77,9 @@ flowchart LR
     R2Curated["Silver/Gold curated: 9 D1 确定性流 + curated/{nbbo,flow,ticks} + _manifests/"]
   end
 
-  YHS_WS -->|"04:00-20:05 ET: SPX/股票/29合约NBBO/多标的·全到期 Flow"| DO
+  YHS_WS -->|"04:00-20:05 股票/指数 + GTH/RTH/Curb 29 SPXW NBBO + 07:28-17:02 Flow"| DO
   YHS_REST -->|"09:31-16:15 ET: 5m Heatmap + 开收盘 GEX"| DO
-  FUTU_WS -->|"19:58-04:02 ET: 夜盘 SPY/QQQ/ES/NQ/个股"| DO
+  FUTU_WS -->|"19:58-04:02 ET: 夜盘 SPY/QQQ/ES/NQ/个股 (与 GTH 并发)"| DO
   FUTU_REST -->|"5m 增量 ES/NQ/SPX/NDX + 16:05 EOD 日线/映射"| DO
 
   DO -->|"30s 刷盘: 1m K线 & skewbot_points"| DB1
@@ -108,11 +108,11 @@ flowchart LR
 | **美股现金指数 1m**（`US..SPX`, `US..NDX`） | **Futu（主）+ YHS（SPX 实时）** | Futu WS/REST + YHS WS `index-price` | DO / Engine | `NDX` 仅 Futu；`SPX` 成分股真实成交量仅 Futu 拥有（YHS 指数成交量为 0，切回 Futu 自动触发 `repairZeroVolumeIndexBarsFromFutu` 回补） |
 | **ETF & 个股 1m**（`SPY/QQQ` + Watchlist + 任意个股） | **双源协同** | YHS WS `stock-trades` & REST `ohlc`/`bars`；Futu WS `quote`/`ticker` & REST `ext=[1,2]` | DO / `/api/futu/ws` / `StockFeed` | **YHS 实测目前仅覆盖 04:00–20:00 ET**（`stocks.ohlc` / `stock_state` / `lit_trades` 均在 `20:00 ET` 停更，尚未接入美股 23h 夜盘）；**Futu `ext=2` 独占 `20:00–04:00 ET` 夜盘**，DO 与 `StockFeed` 均会自动通过 `cur-kline` (`ext=2`) 补齐缺口 |
 | **官方日线**（`ktype=2`） | **Futu（6 标的）+ YHS（SPX/SPY/QQQ/个股）** | REST | DO EOD (`16:05–16:45 ET`) / `/api/daily` | 双源共享 `bars (ktype=2)`；均统一对齐至美东零点（`etDateToMidnightEpochSec`）以主键去重 |
-| **SPXW 0DTE 29 合约实时 NBBO** | **Yehangshe 独占** | WS (`/v1/stream` 频道 `option-quotes`) | DO RTH (`09:28–16:02 ET`) | 0 credits 实时推流驱动 DO Skewbot（5s 帧）与 DO `SPX` 1m ATM Straddle 主源；**全量原始 NBBO 仅入 R2** |
-| **多标的·全到期期权订单流**（单腿 + 多腿） | **Yehangshe 独占** | WS (`/v1/flow/stream` 频道 `flow`, `filter.tickers`) | DO RTH (`09:28–16:02 ET`) | 0 credits 订阅 `SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ` + `spotWatchlist` 全到期日及 `order`+`package` 全量落 R2；DO 内存同时维护 `SPXW` 0DTE Skewbot/FlowPulse 与单腿 `flowNbboBook`（SPX Straddle 降级兜底及全 Watchlist 实时 1m Straddle `do-flow-nbbo`） |
+| **SPXW 29 合约实时 NBBO** | **Yehangshe 独占** | WS (`/v1/stream` 频道 `option-quotes`) | DO 全期权窗：`00:00–09:16` GTH 早盘 + `09:28–16:02` RTH + `16:03–17:02` Curb（次日合约）+ `20:13–23:59` GTH 夜盘（次日合约） | 0 credits 实时推流驱动 DO Skewbot（5s 帧）与 DO `SPX` 1m ATM Straddle 主源；按 `activeSpxOptionExpiry` 自动滚动到期日并用 `ES-basis`/`SPY*ratio`/Put-Call Parity 解析盘外基准点位；**全量原始 NBBO 仅入 R2** |
+| **多标的·全到期期权订单流**（单腿 + 多腿） | **Yehangshe 独占** | WS (`/v1/flow/stream` 频道 `flow`, `filter.tickers`，豁免 4009 上限) | DO `07:28–17:02 ET`（交易日） | 0 credits 订阅 `SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ` + `spotWatchlist` 全到期日与 `order`+`package`：**覆盖 07:30–09:25 ETF/个股盘前、RTH、16:00–16:15 ETF 盘后及 16:00–17:00 SPX Cboe Curb** 全量落 R2；DO 内存同时维护 `flowNbboBook`（ETF/个股盘前后及 RTH 1m Straddle `do-flow-nbbo` + SPX RTH/Curb 降级）、Curb/RTH `HIRO`（`09:30–17:00`），以及 Skewbot/FlowPulse |
 | **Dealer Heatmap 5m Top-20** | **Yehangshe 独占** | REST (`/v1/derived/heatmap/{ticker}/snapshot` & `/history`) | DO 60s 轮询（每 5m 边界）/ 手动或脚本回填 | 1 credit/snapshot（`ETag` 304 与 503 为 0 credit）；10 credits/非空历史页 |
 | **开盘/收盘 1m Dealer GEX** | **Yehangshe 独占** | REST (`dealer-gex/{ticker}/history-1m` & `/live`) | DO `09:32–16:15` & `16:00–16:08 ET` / 手动接口 | 开盘 GEX DO 调 `history-1m`（10 credits），收盘 GEX 调 `/live`（1 credit） |
-| **1m ATM Straddle（实时 DO + 补录/Node）** | **YHS NBBO/Flow NBBO（DO 实时全标的）+ Futu（历史补录/Node）** | DO 双边 `nbboBook` + `flowNbboBook` (`nbbo_bid/ask_usd`)；Futu REST | DO 60s（SPX + `SPY/QQQ` + Watchlist）/ `/api/straddle/{fill,live,record-live}` | `SPX` 主用 `/v1/stream`（`do-nbbo`）并在断流时自动切 `/v1/flow/stream`（`do-flow-nbbo`，无现价时 Put-Call Parity 反推）；`SPY/QQQ` 与 Watchlist 个股取最近到期日单腿 Flow NBBO（含 `0.35%` 漂移护栏）实时录 1m（0 credits）；Futu 历史补录按合约耗唯一标的额度 |
+| **1m ATM Straddle（实时 DO + 补录/Node）** | **YHS NBBO/Flow NBBO（DO 实时全标的）+ Futu（历史补录/Node）** | DO 双边 `nbboBook` + `flowNbboBook` (`nbbo_bid/ask_usd`)；Futu REST | DO 60s（`SPX` GTH+RTH+Curb；`SPY/QQQ`+Watchlist `07:28–17:02 ET`）/ `/api/straddle/{fill,live,record-live}` | `SPX` 全 GTH/RTH/Curb 主用 `/v1/stream`（`do-nbbo`）并在 RTH/Curb 断流时自动切 `/v1/flow/stream`（`do-flow-nbbo`，盘外通过 `resolveSpxReferenceSpot`：`ES-basis`/`SPY*ratio`/Put-Call Parity 解析基准点位并入库 `sessionDate = activeSpxOptionExpiry`）；`SPY/QQQ` 与 Watchlist 个股覆盖 `07:30–09:25` 盘前、RTH 及 `16:00–16:15` 盘后实时录 1m（0 credits）；Futu 历史补录按合约耗唯一标的额度 |
 | **Skewbot 多期限链路 & Futu 兜底** | **Futu** | REST (`option-expiration`, `option-chain`, `quote/snapshot`) | `/api/skewbot/spx/{expirations,snapshot}` | 当使用 `/skewbot` 查看远月到期日、Term 曲线或非 DO 模式时，由 Futu REST 按需拉取 |
 | **历史单张期权 1m NBBO 查询** | **Yehangshe** | REST (`/v1/options/contract-quote-history/{contract}`) | Worker `/api/yehangshe/option-quote-history` & Python 脚本 | 服务端加密 Key 代理查询或离线回测下载（约 `79 units/合约·交易日`） |
 
@@ -127,37 +127,40 @@ flowchart LR
 
 ### 3.1 美东市场时间窗口状态机（[`server/marketSchedule.ts`](../server/marketSchedule.ts)）
 
-所有交易日判定基于 [`shared/usHolidays.ts`](../shared/usHolidays.ts)（内置 2026–2027 年美股休市日）。DO 的清醒/休眠切换与任务触发严格受以下 ET 窗口控制：
+所有交易日判定基于 [`shared/usHolidays.ts`](../shared/usHolidays.ts)（内置 2026–2027 年美股休市日）。DO 的清醒/休眠、三路并发 WS 启停与 Cloudflare Cron 边界对齐统一受代码真源 **`COLLECTOR_SCHEDULE_SPEC`**（[`server/marketSchedule.ts`](../server/marketSchedule.ts)）与 [`wrangler.example.toml`](../wrangler.example.toml) 控制：
 
-| 窗口 / 状态函数 | 美东时间范围（ET） | 适用日 | 触发动作 |
+| 窗口 / 状态函数 | 美东时间范围（ET） | 适用日 | 触发动作与并发隔离策略 |
 | --- | --- | --- | --- |
-| `isYehangsheHours` (`EXTENDED`/`RTH`) | `04:00:00 – 20:05:59` | 交易日 | DO 唤醒；直连 YHS `/v1/stream`（`index-price` + `stock-trades`）；断开 Futu Overnight WS |
-| `isRth` (`RTH`) | `09:28:00 – 16:02:59` | 交易日 | 叠加订阅 YHS `option-quotes`（29 个 SPXW 0DTE 合约）+ 开启 YHS `/v1/flow/stream`（`filter.tickers` 含 `SPX/SPXW/SPXO/VIX/VIXW/SPY/QQQ`+Watchlist 全到期单/多腿）+ 每分钟写 SPX ATM Straddle + 5s 计算 Skewbot/FlowPulse |
-| `isHeatmapWindow` | `09:31:00 – 16:15:59` | 交易日 | DO 按 5m 边界错峰抓取 `heatmapWatchlist` 12 标的快照（带 15s 归档偏移 `nowMs - 15_000`） |
+| `isYehangsheHours` (`EXTENDED`/`RTH`) | `04:00:00 – 20:05:59` | 交易日 | DO 清醒；在 `/v1/stream` 订阅 `index-price`（SPX）与 `stock-trades`（Watchlist 股票/ETF）；`20:06 ET` 动态退订股市频道以防夜盘无效订阅 |
+| `isRth` (`RTH`) | `09:28:00 – 16:02:59` | 交易日 | 当日 SPXW 0DTE 常规盘（`activeSpxOptionExpiry = dateStr`）；激活 Flow Pulse、RTH 现货优先定价及默认 `30m +2σ` 摸顶基线 |
+| `isSpxGthMorning` / `isSpxGthNight` (`isSpxGthWindow`) | `00:00 – 09:16`（早）<br>`20:13 – 23:59`（夜，次日为交易日） | 交易日 / 交易前夜 | **Cboe GTH**：早盘沿用 `dateStr`、夜盘自动滚动至 `nextDateStr`（跨 `00:00 ET` 换日时保持 `nbboBook`/`subscribedContracts`/`skewbotSession` 连续不丢）；仅订阅 `option-quotes` 29 合约，用 `resolveSpxReferenceSpot`（`ES-basis` / `SPY*ratio` / Put-Call Parity）锚定中心行权价并 5s 实时写入 `skewbot_points` 与 1m `atm_straddle_1m` |
+| `isSpxCurbWindow` (`SPX Curb`) | `16:03:00 – 17:02:59` | 交易日 | **Cboe Curb**：当日 0DTE 已于 `16:00 ET` 停盘，`activeSpxOptionExpiry` 自动通过 `getNextUsTradingDayStr()` 滚动至下一交易日合约；继续运行 Skewbot 5s、SPX 1m Straddle 及 SPX Curb HIRO |
+| `isYehangsheFlowWindow` | `07:28:00 – 17:02:59` | 交易日 | 连接 YHS `/v1/flow/stream`（0 credits、免 `4009` 封顶）：归档全市场多标的 Flow 至 R2，支撑 **07:30–09:25 ETF/个股盘前**、RTH、**16:00–16:15 ETF 盘后** 1m ATM Straddle 与 **09:30–17:00 SPX HIRO**（Flow Pulse 仍严格限定 `isRth`） |
+| `isHeatmapWindow` | `09:31:00 – 16:15:59` | 交易日 | 经 MCP 实证 YHS Derived Heatmap 仅在 RTH 更新，维持 `09:31–16:15` 5m 错峰轮询（`heatmapWatchlist`），0 额外夜盘空耗 |
 | 开盘 / 收盘 Dealer GEX | `09:32 – 16:15`（开）<br>`16:00 – 16:08`（收） | 交易日 | DO 每 60s 批量补全当日尚无记录的标（开盘每批最多 3 标，收盘最多 4 标） |
-| `isFutuOvernight` (`OVERNIGHT`) | `00:00 – 04:02`（早）<br>`19:58 – 23:59`（次日为交易日） | 美股交易夜 | 若已授权 Futu OAuth：DO 保持唤醒并连 Futu WS（`SPY/QQQ/ES/NQ`+个股）；否则 DO 休眠 |
-| `isCmeFuturesSyncWindow` | `00:00 – 17:24` & `18:00 – 23:59` | 交易日 / 次日交易日 | DO 每 5m 通过 Futu REST 增量同步 `US.ESmain` 与 `US.NQmain`（避开 `17:25–17:59` 维护） |
+| `isFutuOvernight` (`OVERNIGHT`) | `00:00 – 04:02`（早）<br>`19:58 – 23:59`（次日为交易日） | 美股交易夜 | 若已授权 Futu OAuth：DO 保持唤醒并连 Futu WS（`SPY/QQQ/ES/NQ`+个股）；**`20:13–03:59 ET` 与 YHS `option-quotes`（GTH）彻底解耦、双路并发运行** |
+| `isCmeFuturesSyncWindow` | `00:00 – 17:24` & `18:00 – 23:59` | 交易日 / 次日交易日 | DO 每 5m 通过 Futu REST 增量同步 `US.ESmain` 与 `US.NQmain`（避开 `17:25–17:59` 维护），同步后反哺 `lastSpotByTicker['ESmain']` |
 | `isFutuIndexSyncWindow` | `09:31 – 16:10` | 交易日 | DO 每 5m 通过 Futu REST 同步 `US..SPX` 与 `US..NDX` 真实成交量 1m K 线 |
 | `isFutuOvernightStocksSyncWindow` | `19:58 – 04:15`（含 `04:00–04:15` 收尾） | 美股交易夜 | DO 首次唤醒及每 5m 调 Futu `/cur-kline` (`extended_time=2`, `0` 历史额度) 同步 `SPY/QQQ` 与 `spotWatchlist` 个股夜盘 `futu-cur-1m`（冷启动 `num=360` 自愈断线缺口并升级 `-partial`） |
-| `isFutuEodSyncWindow` | `16:05 – 16:45` | 交易日 | DO 执行一次 EOD：修补指数零成交量日期 + 同步 6 标的 `ktype=2` 日线 + 重算并写 `daily_mappings` |
-| `CLOSED` | 休市时段 | 周末 / 节假日 / 未授权夜盘 | DO 清空内部定时器、断开上游 WS、全量刷写 D1 与 R2 后设下一次 Alarm（`03:58 ET` 或 `19:58 ET`）进入 **Hibernation 休眠（0 算力成本）** |
+| `isFutuEodSyncWindow` | `16:05 – 16:45` | 交易日 | DO 执行一次 EOD：修补指数零成交量日期 + 同步 6 标的 `ktype=2` 日线 + 重算并写 `daily_mappings` 并立即刷新 DO `spxLatestBasis/Ratio` |
+| `CLOSED` | 休市时段 | 周五 `20:06+` / 周六全天 / 周日 `<19:58` / 节假日 | DO 清空内部定时器、断开三路 WS、全量刷写 D1 与 R2 后由 `computeNextCollectorWakeMs` 按能力精准设下一 Alarm（`04:00` / `07:28` / `19:58` / `20:06` / `20:13 ET`）进入 **Hibernation 休眠（0 算力成本）** |
 
-### 3.2 长期流式连接（Durable Object）
-[`server/collectorDo.ts`](../server/collectorDo.ts) 在活跃期维持以下长连：
-1. **Yehangshe `/v1/stream`**：优先用 `fetch` 携带 `Authorization: Bearer <key>` + `Sec-WebSocket-Extensions: permessage-deflate` 发起 101 升级；失败则回退 `POST /v1/stream/token` 换取 10 分钟短期令牌以子协议 `['dataplus-v1', token]` 连接（`reconnectActiveStreamsIfDue` 与 `streamConnecting` 互斥锁支持 5s 级快速无并发重连，不再等待 60s Alarm）。对 `stock-trades` 频道执行 `isNonOhlcStockTradeRow` 前置过滤（丢弃 `canceled`/`cancelled` 及非 OHLC 合规的 SIP 字符串成交条件如 `W`/`P`/`Z`/`U`/`4`/`7`/`V`/`B`/`G`/`H`/`C`/`N`/`R`/`M`/`Q`/`6`/`9`，保留数值条件 `1`/`115`），再经 `WsBarAggregator` 严格因果待确认门控（`ingestTickWithStatus`）拦截孤立异常坏点并阻止未确认坏点向前端 `/api/ws/live` 广播。RTH 内按当前 `latestSpot` 选取非对称核心平值双边 `[-15, -10, -5, 0, +5, +10, +15]`（14 档）+ OTM Put 翅膀 `[-85, -70, -55, -45, -35, -30, -25, -20]`（8 档）+ OTM Call 翅膀 `[+20, +25, +30, +35, +45, +55, +70]`（7 档）= **29 个 SPXW 0DTE 合约**；当现货偏离中心行权价 `>= 10 pt` 时增量退订旧合约并从 `nbboBook`/`nbboLastArchived` 立即清除退订键，同时在 `onFast5sTick` 中剔除非活跃集合、超过 `45s` 未更新或现货已偏移 `> 4 pt && > 8s` 的过期滞留报价，并在非 RTH 自动清空 `nbboBook`。
-2. **Yehangshe `/v1/flow/stream`**：仅 RTH 连接，通过 `filter: { tickers }`（上限 50 个标的）订阅 `['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'SPY', 'QQQ']` + `spotWatchlist`（不设 `expirations` 与 `kind` 过滤，覆盖全部到期日与 `order` 单腿/`package` 多腿；带 `flowConnecting` 互斥与 5s 级自动重连）。接收端按精确 `row.ticker` 与 OCC `parseOccContract` 根代码分类校验（杜绝 `SPXL`/`SPXS`/`SPXT`/`SPXU` 子串误匹配），全量帧分别归档至 R2 `flow/{SPX,SPXO,VIX,...}/`；DO 内存双轨并行：① 仅放行 `root === 'SPXW'` 0DTE 非多腿单笔经 `seenSpx0dteFlowByAggId` 去重进入 Skewbot 与 Flow Pulse 引擎；② 同时将 `SPXW` 0DTE 及 `SPY`/`QQQ`/Watchlist 个股近 7 日最近到期单腿的 `nbbo_bid_usd`/`nbbo_ask_usd`（现货 `±5%`、`<=240s` TTL）写入轻量化 `flowNbboBook`，驱动全观察列表 1m ATM Straddle（`do-flow-nbbo`）与 SPX `/v1/stream` 断流无缝兜底。
-3. **Futu Overnight WS**：仅在 `isFutuOvernight && hasFutuOAuth` 时开启，订阅 `['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain']` 及 `spotWatchlist` 中全部个股的 `quote` 与 `ticker`（带 `futuConnecting` 互斥与 5s 级退避重连，将断线空窗降至 5s 内）。
-4. **DO Hibernation WS Hub (`/api/ws/live`)**：面向浏览器提供 `ticks`, `skewbot`, `flow`, `heatmap`, `status` 五频道广播。配置 `WebSocketRequestResponsePair('ping', 'pong')` 使浏览器保活心跳完全不唤醒 DO JS 线程。
+### 3.2 长期流式连接（Durable Object · 三路独立生命周期解耦）
+[`server/collectorDo.ts`](../server/collectorDo.ts) 在活跃期独立管控以下长连（互不阻塞）：
+1. **Yehangshe `/v1/stream`（股票/指数与 SPXW NBBO 双子频道动态热插拔）**：优先用 `fetch` 携带 `Authorization: Bearer <key>` + `Sec-WebSocket-Extensions: permessage-deflate` 发起 101 升级；失败则回退 `POST /v1/stream/token`（`reconnectActiveStreamsIfDue` + `streamConnecting` 互斥支持 5s 级无并发重连）。连接维持期内按 `syncYehangsheStreamSubscriptions` 动态管理两路子订阅：① `index-price` + `stock-trades` 仅在 `04:00–20:05 ET` 订阅，对 `stock-trades` 执行 `isNonOhlcStockTradeRow` 前置过滤与 `WsBarAggregator` 因果异常值门控，并在 `20:06 ET` 自动发送 `unsubscribe` 退订股票频道；② `option-quotes` 在 `isSpxOptionQuoteWindow`（`00:00–17:02` 与次日为交易日的 `20:13–23:59 ET`）持续在线，依托 `resolveSpxReferenceSpot`（RTH 现价 → `ESmain - basis` / `SPY * ratio` 择最新鲜 → 配对 `nbboBook` Put-Call Parity → `prevClose`）选出以平值 `[-15..+15]`（14 档）+ OTM Put `[-85..-20]`（8 档）+ OTM Call `[+20..+70]`（7 档）= **29 个 `activeSpxOptionExpiry` 合约**；到期切换（`16:03 Curb` / `20:13 夜盘`）或中心偏移 `>= 10 pt` 时增量退订并清理 `nbboBook`。遇到上游 `4009` 20 GB 压缩限流时，仅对 `/v1/stream` 做流级隔离。
+2. **Yehangshe `/v1/flow/stream`（`07:28–17:02 ET` 全盘，0 credits，免 `4009` 限制）**：通过 `filter: { tickers }`（上限 50 个标的）订阅 `['SPX', 'SPXW', 'SPXO', 'VIX', 'VIXW', 'SPY', 'QQQ']` + `spotWatchlist` 全到期日及单/多腿。接收端按精确 `row.ticker` 与 OCC `parseOccContract` 分类（杜绝 `SPXL`/`SPXS`/`SPXT`/`SPXU` 误匹配），全量帧分别归档至 R2 `flow/`；DO 内存三轨并行：① **`SPX`/`SPXW` 全到期**在 `09:30–17:00 ET`（RTH + Curb）全部喂入因果 **HIRO** 引擎（Curb 缺现价时自动用 `resolveSpxReferenceSpot` / `underlying_price_usd`）；② **`activeSpxOptionExpiry` 单腿 `SPXW`** 经 `seenSpx0dteFlowByAggId`（5m TTL）增量去重后喂入 Skewbot `Paper` 曲面与 RTH 专属 Flow Pulse；③ **`SPY`/`QQQ`/Watchlist 与 `SPXW`** 近 7 日最近到期单腿 NBBO（含 `0.35%` 漂移护栏、`<=240s` TTL）写入轻量化 `flowNbboBook`，驱动 **`07:30–09:25` 盘前、RTH 与 `16:00–16:15` 盘后**多标的 1m ATM Straddle（`do-flow-nbbo`）与 SPX RTH/Curb 降级兜底。
+3. **Futu Overnight WS（`19:58–04:02 ET` 与 GTH 并行）**：在 `isFutuOvernight && hasFutuOAuth` 时开启，订阅 `['US.SPY', 'US.QQQ', 'US.ESmain', 'US.NQmain']` 及 `spotWatchlist` 全部个股的 `quote` 与 `ticker`；接收到的 `US.SPY` / `US.ESmain` Tick 同时实时更新 DO 内存 `latestSpxRefSpot`，确保 `20:13–03:59 ET` 夜盘 GTH 期权平值锚定随期货波动实时重居中。
+4. **DO Hibernation WS Hub (`/api/ws/live`)**：面向浏览器提供 `ticks`, `skewbot`, `flow`, `hiro`, `heatmap`, `status` 六频道广播，配合 `WebSocketRequestResponsePair('ping', 'pong')` 零唤醒保活。
 
-### 3.3 DO 内部周期定时器 vs Worker CronJob
+### 3.3 DO 内部周期定时器 vs Worker CronJob（全天候激活对照表）
 
-| 调度机制 | 周期 / 表达式 | 核心执行内容 |
+| 调度机制 | 周期 / 表达式 / 美东时刻 | 核心执行内容 |
 | --- | --- | --- |
-| **DO 快定时器 (`onFast5sTick`)** | `5s` | 累计 `dailyStats.activeSec`；调 `reconnectActiveStreamsIfDue` 检查并 5s 级触发活跃窗口 WS 重连；冷启动首次进入窗口时立即触发 `syncFutuRestIfDue`；检查期权中心行权价；从 `nbboBook`（45s 报价新鲜度）+ 60s `recentFlowEvents`（清理 5m `seenSpx0dteFlowByAggId`）计算 Skewbot Frame，写 `pendingD1Skewbot`、`skewbot` R2 缓冲并广播；更新 `flowPulseGenerations`（保留 16m / 180 帧）计算并广播 Flow Pulse |
-| **DO D1 刷盘器 (`flushD1Batches`)** | `30s` | 将 `WsBarAggregator` 中到期闭合并含 `dirty` 开盘分钟的 1m K 线写入 D1 `bars`；将 `pendingD1Skewbot` 批量写入 D1 `skewbot_points` |
-| **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① RTH 每分钟采集 `SPX`（主用 `do-nbbo`，断流兜底 `do-flow-nbbo`）及 `SPY`/`QQQ`/Watchlist 全部标的的最近到期 1m ATM Straddle 写入 `atm_straddle_1m`；② Heatmap 窗口按 5m 边界轮询 12 标的（并发 4，兼容独立 `yehangsheHeatmapKey`）；③ `09:32–16:15` / `16:00–16:08` 补开收盘 GEX；④ 每 `5 分钟` 触发一次 `syncFutuRestIfDue`；⑤ 每 `5 分钟`全量刷写 R2（平时仅当单标的达 `3 MiB / 40,000 行`或全流达 `10 MiB / 60,000 行`时选择性重排刷出重队列）；⑥ 持久化 `dailyStats` 并广播 `status` |
-| **DO Alarm 看门狗** | 活跃 `60s` / 休眠至开盘前 2m | 活跃态每 60s 续约一次 `setAlarm(now + 60_000)` 防止 DO 意外回收；休眠态设置下一 `03:58 ET`（或有 Futu OAuth 时的 `19:58 ET`）精确唤醒 |
-| **Worker Cron / Node 15m 周期调度** | `*/15 * * * *`（[`wrangler.example.toml`](../wrangler.example.toml) & [`runGroundTruthCronCycle`](../server/archiveApi.ts)） | 每次触发做三件事：<br>1. `POST https://collector/internal/watchdog`：兜底唤醒/校验 DO 调度状态。<br>2. `runHourlyD1ArchiveIfDue()`：每小时 `:15` 分运行 **9 流** D1→R2 导出（回填批上限 `BACKLOG_MAX_PARTITIONS=80`）；触发每日 `20:30 ET` EOD 终态化扫描（回扫近 3 天历史分区打标 `finalized='true'`）；若上轮留下积压（`fullRunActive`/`resumeCursor`），在 `:30/:45/:00` 自动续跑，否则跳过。<br>3. `runRawCompactionIfDue()` + 自动 `reconcileD1WithR2()` & `writeGroundTruthManifest()`：仅当 D1 未完成重度回填（`!fullRunActive && done && partitionsWritten < 80`）让位，正常 RTH 导出（约 55 分区）同步推进，以**Worker Isolate 隔离调度**执行按小时流式/时间切片融合（将 `nbbo`/`flow`/`ticks` 合并至 `curated/{stream}/{TICKER}/{DATE}/{HH}/`）、对账全量分区并更新 `_manifests/ground-truth-latest.json` |
+| **DO 快定时器 (`onFast5sTick`)** | `5s` | 累计 `dailyStats.activeSec`；5s 级触发活跃流重连与 `syncYehangsheStreamSubscriptions`（`04:00` 加股票 / `16:03` 切 Curb 到期日 / `20:06` 退订股票）；① **`09:30–17:00 ET`** 发射 HIRO 5s 点并广播；② **`isSpxOptionQuoteWindow`（GTH + RTH + Curb）** 使用 `resolveSpxReferenceSpot` 计算并写入 `skewbot_points`（`sessionDate = activeSpxOptionExpiry`，非 RTH 静默期若 NBBO 无新报价则 30s 节流防重复刷空点）；③ 严格仅 **`isRth`** 更新 `flowPulseGenerations` 并广播 Flow Pulse |
+| **DO D1 刷盘器 (`flushD1Batches`)** | `30s` | 将 `WsBarAggregator` 到期闭合与开盘分钟写入 D1 `bars`；将 `pendingD1Skewbot` 与 `pendingD1Hiro` 批量写入 `DB` |
+| **DO 慢定时器 (`onSlow60sTick`)** | `60s` | ① `isSpxOptionQuoteWindow` 期间每分钟写 `SPX` ATM Straddle（`sessionDate = activeSpxOptionExpiry`），`isYehangsheFlowWindow`（`07:28–17:02`）期间写 `SPY`/`QQQ`/Watchlist 个股 1m Straddle（覆盖 `07:30` 盘前与 `16:15` 盘后）；② Heatmap 窗口（`09:31–16:15`）轮询 12 标的；③ 开盘 `09:32–16:15` / 收盘 `16:00–16:08` 补 GEX；④ 每 `5m` 调 `syncFutuRestIfDue`；⑤ 每 `5m` 全量刷 R2（重标的达 `3 MiB / 40,000 行`选择性提前刷出）；⑥ 持久化 `dailyStats` 与 `collector_daily_stats_history_v1` 并广播 `status` |
+| **DO Alarm 看门狗 & 精确唤醒** | 活跃 `60s` / 休眠定点<br>美东 wake：**`04:00`、`07:28`、`19:58`、`20:06`、`20:13 ET`** | 活跃态每 `60s` 续约 `setAlarm(now + 60_000)`；休眠态由 `computeNextCollectorWakeMs(now, hasFutuOAuth, hasYehangsheKey)` 精准对齐至下一可清醒美东时刻——**即使未授权 Futu OAuth，只要配了 YHS Key 也会在交易前夜 `20:13 ET` 自动唤醒采集 Cboe GTH Night**，避开节假日与周末 0 算力空耗 |
+| **Cloudflare Worker Cron / Node 15m** | **`*/15 * * * *`**（[`wrangler.example.toml`](../wrangler.example.toml) & [`runGroundTruthCronCycle`](../server/archiveApi.ts)） | 按 DST 无关的 **`:00 / :15 / :30 / :45`** 全天候触发，精准覆盖所有整刻会话边界（`04:00`、`07:30`、`09:15`、`09:30`、`16:00`、`16:15`、`17:00`、`20:00`、`20:15`、`20:30 ET`）：<br>1. `POST https://collector/internal/watchdog`：兜底唤醒并校验 DO 多流状态。<br>2. `runHourlyD1ArchiveIfDue()`：每小时 `:15` 分运行 **10 流**（含 `hiro_points`）D1→R2 导出；每日 `20:30 ET` 触发 EOD 终态化（`dateStr` 当天完结日标 `finalized='true'`，与次日 `nextDateStr` 夜盘 GTH 互不冲突）；积压时每 `15m` 续跑。<br>3. `runRawCompactionIfDue()` + `reconcileD1WithR2()` & `writeGroundTruthManifest()`：按小时流式融合 `curated/{nbbo,flow,ticks}`（包含盘前/GTH/Curb 小时分片并在该小时 `+10m` 终态化）与全量对账，发布 `_manifests/ground-truth-latest.json` |
 
 ---
 

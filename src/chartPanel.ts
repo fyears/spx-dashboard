@@ -3138,16 +3138,24 @@ export class UnifiedSpxChartPanel {
       return;
     }
 
-    const sessionRangeByDate = new Map<string, { high: number; low: number }>();
+    const rthRangeByDate = new Map<string, { high: number; low: number }>();
+    const allRangeByDate = new Map<string, { high: number; low: number }>();
     for (const b of this.displayBars) {
-      if (!isRegularTradingHourBar(b.time)) continue;
       const d = getEtCalendarDateKey(b.time);
-      const cur = sessionRangeByDate.get(d);
-      if (!cur) {
-        sessionRangeByDate.set(d, { high: b.high, low: b.low });
+      const curAll = allRangeByDate.get(d);
+      if (!curAll) {
+        allRangeByDate.set(d, { high: b.high, low: b.low });
       } else {
-        if (b.high > cur.high) cur.high = b.high;
-        if (b.low < cur.low) cur.low = b.low;
+        if (b.high > curAll.high) curAll.high = b.high;
+        if (b.low < curAll.low) curAll.low = b.low;
+      }
+      if (!isRegularTradingHourBar(b.time)) continue;
+      const curRth = rthRangeByDate.get(d);
+      if (!curRth) {
+        rthRangeByDate.set(d, { high: b.high, low: b.low });
+      } else {
+        if (b.high > curRth.high) curRth.high = b.high;
+        if (b.low < curRth.low) curRth.low = b.low;
       }
     }
 
@@ -3159,7 +3167,6 @@ export class UnifiedSpxChartPanel {
     if (tickerMap && tickerMap.size > 0) {
       for (let i = 0; i < this.displayBars.length; i++) {
         const b = this.displayBars[i]!;
-        if (!isRegularTradingHourBar(b.time)) continue;
         let found: AtmStraddlePoint | null = null;
         if (tfSec <= 60) {
           found = tickerMap.get(b.time) ?? null;
@@ -3176,7 +3183,7 @@ export class UnifiedSpxChartPanel {
           matchedPoints[i] = found;
           this.straddleByDisplayTime.set(b.time, found);
           this.latestStraddlePoint = found;
-          const sessDate = getEtCalendarDateKey(b.time);
+          const sessDate = found.sessionDate || getEtCalendarDateKey(b.time);
           if (!this.straddleSessionStartByDate.has(sessDate)) {
             this.straddleSessionStartByDate.set(sessDate, found.straddle);
           }
@@ -3196,16 +3203,15 @@ export class UnifiedSpxChartPanel {
       const b = this.displayBars[i]!;
       const p = matchedPoints[i];
       if (p) {
-        const sessDate = getEtCalendarDateKey(b.time);
-        const range = sessionRangeByDate.get(sessDate);
+        const sessDate = p.sessionDate || getEtCalendarDateKey(b.time);
+        const range = rthRangeByDate.get(sessDate) ?? allRangeByDate.get(sessDate) ?? allRangeByDate.get(getEtCalendarDateKey(b.time));
         const sessionMid = range ? (range.high + range.low) / 2 : b.close;
         const stRange = straddleRangeByDate.get(sessDate);
         const straddleMid = stRange ? (stRange.high + stRange.low) / 2 : p.straddle;
         const plottedValue = +(sessionMid + (p.straddle - straddleMid)).toFixed(4);
         const nextP = i + 1 < this.displayBars.length ? matchedPoints[i + 1] : null;
-        const sameSession =
-          nextP !== null &&
-          sessDate === getEtCalendarDateKey(this.displayBars[i + 1]!.time);
+        const nextSessDate = nextP ? nextP.sessionDate || getEtCalendarDateKey(this.displayBars[i + 1]!.time) : null;
+        const sameSession = nextP !== null && sessDate === nextSessDate;
         const segColor =
           i === this.displayBars.length - 1 || sameSession ? '#a855f7' : 'rgba(0, 0, 0, 0)';
         lineData.push({

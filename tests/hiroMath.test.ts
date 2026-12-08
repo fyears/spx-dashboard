@@ -7,7 +7,9 @@ import { gzipSync } from 'node:zlib';
 import {
   HiroAccumulator,
   computeCausalHiroSignals,
+  filterHiroDisplaySeries,
   inferCustomerTradeDirection,
+  isSpxFlowSessionEtTimestamp,
   parseHiroOccContract,
   resolveTradeVolatility,
   type HiroSeriesPoint,
@@ -448,6 +450,82 @@ describe('hiroMath strict-causal core', () => {
       const dates = await store.listHiroDates('SPX', 10);
       assert.equal(dates.length, 1);
       assert.equal(dates[0]!.sessionDate, sessionDate);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('filters RTH vs Cboe Curb HIRO series and reconstructs 16:00-17:00 ET Curb flow from R2 with Curb spot fallback', async () => {
+    const sessionDate = '2026-12-08';
+    const preOpenMs = etWallTimeToEpochMs(sessionDate, 9, 25);
+    const rthOpenMs = etWallTimeToEpochMs(sessionDate, 9, 30);
+    const rthMidMs = etWallTimeToEpochMs(sessionDate, 15, 50);
+    const curbMidMs = etWallTimeToEpochMs(sessionDate, 16, 25);
+    const afterCurbMs = etWallTimeToEpochMs(sessionDate, 17, 5);
+    const satMs = etWallTimeToEpochMs('2026-12-12', 12, 0);
+
+    assert.equal(isSpxFlowSessionEtTimestamp(preOpenMs), false);
+    assert.equal(isSpxFlowSessionEtTimestamp(rthOpenMs), true);
+    assert.equal(isSpxFlowSessionEtTimestamp(curbMidMs), true);
+    assert.equal(isSpxFlowSessionEtTimestamp(afterCurbMs), false);
+    assert.equal(isSpxFlowSessionEtTimestamp(satMs), false);
+
+    const pts = [preOpenMs, rthOpenMs, rthMidMs, curbMidMs, afterCurbMs].map((timeMs) => ({ timeMs }));
+    assert.deepEqual(
+      filterHiroDisplaySeries(pts, 0).map((p) => p.timeMs),
+      [rthOpenMs, rthMidMs],
+      'default HIRO filter remains strictly 09:30-16:00 ET',
+    );
+    assert.deepEqual(
+      filterHiroDisplaySeries(pts, 0, { includeCurb: true }).map((p) => p.timeMs),
+      [rthOpenMs, rthMidMs, curbMidMs],
+      'includeCurb=true with closeTrimMinutes=0 includes 16:00-17:00 ET Curb',
+    );
+    assert.deepEqual(
+      filterHiroDisplaySeries(pts, 30, { includeCurb: true }).map((p) => p.timeMs),
+      [rthOpenMs],
+      'closeTrimMinutes > 0 disables Curb and trims trailing 30m before RTH close',
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), 'spx-hiro-curb-'));
+    const store = new SqliteMarketStore(join(dir, 'mkt.db'));
+    await store.init();
+    try {
+      const tCurb = etWallTimeToEpochMs(sessionDate, 16, 20);
+      const curbFlowLines = [
+        JSON.stringify({
+          event_ts_ms: tCurb,
+          kind: 'order',
+          contract_symbol: 'O:SPXW261209C06055000',
+          right: 'C',
+          max_strike_usd: 6055,
+          expiration: '2026-12-09',
+          contracts: 20,
+          premium_usd: 42000,
+          side: 'at_ask',
+          avg_fill_usd: 21.0,
+          nbbo_bid_usd: 20.5,
+          nbbo_ask_usd: 21.0,
+          min_iv_pct: 0.16,
+          underlying_price_usd: 6056.25,
+        }),
+      ].join('\n');
+      const bucket = createMockR2({
+        'curated/flow/SPX/2026-12-08/16/flow-SPX-20261208T16.ndjson.gz': gzipSync(curbFlowLines),
+      });
+
+      const res = await reconstructHiroFromR2Date(
+        { bucket, store },
+        { ticker: 'SPX', sessionDate, stepSec: 5 },
+      );
+      assert.equal(res.flowRows, 1);
+      assert.ok(res.written >= 1);
+
+      const saved = await store.getHiroSession('SPX', sessionDate);
+      const curbSaved = saved.filter((p) => p.timeSec >= Math.floor(tCurb / 1000));
+      assert.ok(curbSaved.length >= 1, 'Curb flow rows at 16:xx must produce stored hiro_points');
+      assert.equal(curbSaved[0]!.spot, 6056.25, 'Curb spot falls back cleanly to underlying_price_usd');
+      assert.ok(curbSaved[0]!.hiroAll > 4_000_000);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -664,4 +664,157 @@ describe('/health subpage auth gate & healthApi backend', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('evaluates ws_streams across GTH Morning, Pre-market Flow, and Curb while keeping after-hours auto-jump', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-health-ext-'));
+    const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+    const hmStore = new SqliteHeatmapStore(join(dir, 'hm.db'));
+    await marketStore.init();
+    await hmStore.init();
+
+    const db = marketStore.getD1Adapter();
+    const hmDb = hmStore.getD1Adapter();
+    const { bucket } = createMemoryR2Bucket();
+
+    const makeCollectorStatus = (
+      overrides: Partial<CollectorStatusResponse>,
+    ): CollectorStatusResponse => ({
+      runtime: 'worker-do',
+      mode: 'active',
+      marketWindow: 'OVERNIGHT',
+      etDate: '2026-12-08',
+      etTime: '03:00:00',
+      hasApiKey: true,
+      hasFutuOAuth: true,
+      futuTransport: 'ws-cloud',
+      streamWsState: 'connected',
+      streamWsDetail: 'Connected',
+      flowWsState: 'sleeping',
+      flowWsDetail: 'Outside flow window',
+      futuWsState: 'connected',
+      futuWsDetail: 'Connected',
+      subscribedContractsCount: 28,
+      subscribedCenterStrike: 6050,
+      frontExpiry: '2026-12-08',
+      latestSpot: 6050,
+      lastEventTsMs: Date.UTC(2026, 11, 8, 8, 0, 0),
+      lastRecvTsMs: Date.UTC(2026, 11, 8, 8, 0, 0),
+      lastBiTemporalLagMs: 120,
+      futuReconnectAttempt: 0,
+      spotWatchlist: ['SPX', 'SPY', 'QQQ'],
+      heatmapWatchlist: ['SPX'],
+      buffered: { nbbo: 0, flow: 0, ticks: 0, heatmap: 0, skewbot: 0 },
+      lastFlushAtMs: null,
+      nextAlarmMs: null,
+      forceWakeUntilMs: null,
+      dailyStats: {
+        date: '2026-12-08',
+        activeSec: 120,
+        estEgressBytes: 1024,
+        estEgressLimitBytes: 0,
+        flowEgressBytes: 0,
+        d1RowsWritten: 10,
+        d1RowsLimit: 2_000_000,
+        r2Puts: 1,
+        r2PutsLimit: 40_000,
+        r2BytesWritten: 512,
+        nbboRowsArchived: 50,
+        flowRowsArchived: 0,
+        tickRowsArchived: 0,
+        futuBarsWritten: 5,
+        heatmapCreditsUsed: 0,
+        r2DroppedEntries: 0,
+        capTrippedReason: null,
+      },
+      ...overrides,
+    });
+
+    try {
+      // Seed Tuesday 2026-12-08 activity
+      await marketStore.upsertBars(
+        'US..SPX',
+        1,
+        [{ time: Math.floor(Date.UTC(2026, 11, 8, 8, 0, 0) / 1000), open: 6050, high: 6051, low: 6049, close: 6050, volume: 0 }],
+        'yehangshe-ws-1m',
+      );
+
+      // 1. GTH Morning (03:00 ET): expects streamWs + FutuWS connected, flowWs sleeping -> status 'ok'
+      const gthOverview = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+          collectorStatus: makeCollectorStatus({}),
+        },
+        { nowMs: Date.UTC(2026, 11, 8, 8, 0, 0) }, // 03:00 EST
+      );
+      assert.equal(gthOverview.viewMode, 'live');
+      assert.equal(gthOverview.checks.find((c) => c.id === 'ws_streams')?.status, 'ok');
+
+      // 2. Pre-market Flow (07:45 ET): expects streamWs + flowWs connected (Futu sleeping)
+      const preFlowMissing = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+          collectorStatus: makeCollectorStatus({
+            marketWindow: 'EXTENDED',
+            etTime: '07:45:00',
+            flowWsState: 'disconnected',
+            futuWsState: 'sleeping',
+          }),
+        },
+        { nowMs: Date.UTC(2026, 11, 8, 12, 45, 0) }, // 07:45 EST
+      );
+      assert.equal(preFlowMissing.viewMode, 'live');
+      const flowErr = preFlowMissing.checks.find((c) => c.id === 'ws_streams');
+      assert.equal(flowErr?.status, 'error');
+      assert.match(flowErr?.summary ?? '', /\/v1\/flow=disconnected/);
+
+      const preFlowOk = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+          collectorStatus: makeCollectorStatus({
+            marketWindow: 'EXTENDED',
+            etTime: '07:45:00',
+            flowWsState: 'connected',
+            futuWsState: 'sleeping',
+          }),
+        },
+        { nowMs: Date.UTC(2026, 11, 8, 12, 45, 0) }, // 07:45 EST
+      );
+      assert.equal(preFlowOk.checks.find((c) => c.id === 'ws_streams')?.status, 'ok');
+
+      // 3. Cboe Curb (16:20 ET): auto-jumps to after-hours-latest; ws_streams becomes idle
+      const curbOverview = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+          collectorStatus: makeCollectorStatus({
+            marketWindow: 'EXTENDED',
+            etTime: '16:20:00',
+            flowWsState: 'connected',
+            futuWsState: 'sleeping',
+          }),
+        },
+        { nowMs: Date.UTC(2026, 11, 8, 21, 20, 0) }, // 16:20 EST
+      );
+      assert.equal(curbOverview.viewMode, 'after-hours-latest');
+      assert.equal(curbOverview.autoJumped, true);
+      assert.equal(curbOverview.checks.find((c) => c.id === 'ws_streams')?.status, 'idle');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

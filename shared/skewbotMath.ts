@@ -263,8 +263,8 @@ const RTH_CLOSE_SEC = 16 * 3600; // 57600
 export const SKEWBOT_CLOSE_TRIM_OPTIONS = [0, 5, 30] as const;
 export type SkewbotCloseTrimMinutes = (typeof SKEWBOT_CLOSE_TRIM_OPTIONS)[number];
 
-/** Returns ET weekday status and seconds since midnight ET (`0..86399`). */
-export function getEtClockSec(ms: number): { isWeekday: boolean; secOfDay: number } {
+/** Returns ET weekday/day-of-week status and seconds since midnight ET (`0..86399`). */
+export function getEtClockSec(ms: number): { isWeekday: boolean; weekday: string; secOfDay: number } {
   let wd = '';
   let h = 0;
   let m = 0;
@@ -279,6 +279,7 @@ export function getEtClockSec(ms: number): { isWeekday: boolean; secOfDay: numbe
   }
   return {
     isWeekday: wd !== 'Sat' && wd !== 'Sun',
+    weekday: wd,
     secOfDay: h * 3600 + m * 60 + s,
   };
 }
@@ -289,6 +290,21 @@ export function isRthEtTimestamp(ms: number): boolean {
   return isWeekday && secOfDay >= RTH_OPEN_SEC && secOfDay <= RTH_CLOSE_SEC;
 }
 
+const GTH_NIGHT_START_SEC = 20 * 3600 + 13 * 60;
+const CURB_END_SEC = 17 * 3600 + 2 * 60;
+
+/**
+ * Returns true when `ms` falls inside extended SPXW option trading hours
+ * (`Mon-Fri 00:00-17:02 ET` covering Morning GTH + RTH + Curb, plus `Sun-Thu 20:13-23:59 ET` Night GTH).
+ */
+export function isSpxExtendedOptionEtTimestamp(ms: number): boolean {
+  const { weekday, secOfDay } = getEtClockSec(ms);
+  if (weekday === 'Sat') return false;
+  if (weekday === 'Sun') return secOfDay >= GTH_NIGHT_START_SEC;
+  if (weekday === 'Fri') return secOfDay <= CURB_END_SEC;
+  return secOfDay <= CURB_END_SEC || secOfDay >= GTH_NIGHT_START_SEC;
+}
+
 /** Returns true when `ms` is inside the pre-close trim window (`[16:00 - closeTrimMinutes, 16:00] ET`, Mon–Fri). */
 export function isInCloseTrimWindow(ms: number, closeTrimMinutes: number): boolean {
   if (!(closeTrimMinutes > 0)) return false;
@@ -297,17 +313,28 @@ export function isInCloseTrimWindow(ms: number, closeTrimMinutes: number): boole
   return isWeekday && secOfDay >= cutoffSec && secOfDay <= RTH_CLOSE_SEC;
 }
 
-/** Filters a Skewbot series for RTH plotting, optional pre-close trim, and trailing display timespan without mutating the input. */
+/**
+ * Filters a Skewbot series for RTH-only (`includeExtended = false`, default) or full GTH+RTH+Curb
+ * (`includeExtended = true`) plotting, optional pre-close trim, and trailing display timespan.
+ */
 export function filterSkewbotDisplaySeries(
   series: readonly SkewbotSeriesPoint[],
-  opts?: { closeTrimMinutes?: number; timespanMs?: number },
+  opts?: { closeTrimMinutes?: number; timespanMs?: number; includeExtended?: boolean },
 ): SkewbotSeriesPoint[] {
   const trimMin = Math.max(0, Number(opts?.closeTrimMinutes ?? 0));
   const cutoffSec = RTH_CLOSE_SEC - trimMin * 60;
+  const includeExtended = Boolean(opts?.includeExtended);
   const filtered = series.filter((p) => {
     const { isWeekday, secOfDay } = getEtClockSec(p.timeMs);
-    if (!isWeekday || secOfDay < RTH_OPEN_SEC) return false;
-    return trimMin > 0 ? secOfDay < cutoffSec : secOfDay <= RTH_CLOSE_SEC;
+    if (!includeExtended) {
+      if (!isWeekday || secOfDay < RTH_OPEN_SEC) return false;
+      return trimMin > 0 ? secOfDay < cutoffSec : secOfDay <= RTH_CLOSE_SEC;
+    }
+    if (!isSpxExtendedOptionEtTimestamp(p.timeMs)) return false;
+    if (trimMin > 0 && isWeekday && secOfDay >= cutoffSec && secOfDay <= CURB_END_SEC) {
+      return false;
+    }
+    return true;
   });
   const spanMs = Number(opts?.timespanMs ?? 0);
   if (!(spanMs > 0) || filtered.length === 0) return filtered;

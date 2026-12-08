@@ -8,6 +8,7 @@ import {
   findRichStrikes,
   isInCloseTrimWindow,
   isRthEtTimestamp,
+  isSpxExtendedOptionEtTimestamp,
   reconstructReplayFrame,
   stabilizeCausalLiquidity,
   type SkewbotCloseTrimMinutes,
@@ -216,7 +217,9 @@ let collectorWsClient: CollectorWsClient | null = null;
 let historyReqSeq = 0;
 let liveBackTermNodes: TermExpiryNode[] = [];
 
+type SkewbotSessionDisplayMode = 'rth' | 'extended';
 const CLOSE_TRIM_STORAGE_KEY = 'spx-skewbot.closeTrimMin.v1';
+const SESSION_MODE_STORAGE_KEY = 'spx-skewbot.sessionMode.v1';
 const HISTORY_CACHE_LIMIT = 6;
 interface CachedHistoryEntry {
   frontExpiry: string;
@@ -239,12 +242,41 @@ function saveCloseTrim(min: SkewbotCloseTrimMinutes): void {
   } catch { /* ignore */ }
 }
 
+function loadSavedSessionMode(): SkewbotSessionDisplayMode | null {
+  try {
+    const raw = localStorage.getItem(SESSION_MODE_STORAGE_KEY);
+    if (raw === 'rth' || raw === 'extended') return raw;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function saveSessionMode(mode: SkewbotSessionDisplayMode): void {
+  try {
+    localStorage.setItem(SESSION_MODE_STORAGE_KEY, mode);
+  } catch { /* ignore */ }
+}
+
 let closeTrimMin: SkewbotCloseTrimMinutes = loadSavedCloseTrim();
+let savedSessionMode: SkewbotSessionDisplayMode | null = loadSavedSessionMode();
+const fetchedLiveDates = new Set<string>();
 let historyLoading = false;
 let historyLoadingLabel = '';
 let historyLoadError: string | null = null;
 let historyAbortCtrl: AbortController | null = null;
 const historyCache = new Map<string, CachedHistoryEntry>();
+
+function getEffectiveIncludeExtended(): boolean {
+  if (savedSessionMode === 'extended') return true;
+  if (savedSessionMode === 'rth') return false;
+  return session.series.length > 0 && !session.series.some((p) => isRthEt(p.timeMs));
+}
+
+function syncSessionModeUi(): void {
+  const activeMode: SkewbotSessionDisplayMode = getEffectiveIncludeExtended() ? 'extended' : 'rth';
+  document.querySelectorAll<HTMLButtonElement>('#sb-session-mode-group .sb-seg[data-session-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.sessionMode === activeMode);
+  });
+}
 
 function syncCloseTrimUi(): void {
   document.querySelectorAll<HTMLButtonElement>('.sb-seg[data-close-trim]').forEach((btn) => {
@@ -369,8 +401,8 @@ function saveLocalSession(s: SkewbotSessionState): void {
 
 function mergeSeriesPoints(a: SkewbotSeriesPoint[], b: SkewbotSeriesPoint[]): SkewbotSeriesPoint[] {
   const bySec = new Map<number, SkewbotSeriesPoint>();
-  for (const p of a) if (isRthEt(p.timeMs)) bySec.set(Math.floor(p.timeMs / 1000), p);
-  for (const p of b) if (isRthEt(p.timeMs)) bySec.set(Math.floor(p.timeMs / 1000), p);
+  for (const p of a) if (isSpxExtendedOptionEtTimestamp(p.timeMs)) bySec.set(Math.floor(p.timeMs / 1000), p);
+  for (const p of b) if (isSpxExtendedOptionEtTimestamp(p.timeMs)) bySec.set(Math.floor(p.timeMs / 1000), p);
   return Array.from(bySec.values()).sort((x, y) => x.timeMs - y.timeMs).slice(-2400);
 }
 
@@ -462,7 +494,7 @@ async function fetchBackendHistory(
     for (const sp of data.points) {
       try {
         const parsed = JSON.parse(sp.payloadJson) as SkewbotSeriesPoint;
-        if (parsed && typeof parsed.timeMs === 'number' && isRthEt(parsed.timeMs)) {
+        if (parsed && typeof parsed.timeMs === 'number' && isSpxExtendedOptionEtTimestamp(parsed.timeMs)) {
           loaded.push(parsed);
           targetSaved.add(sp.timeSec);
         }
@@ -550,6 +582,7 @@ function getFilteredSeries(): SkewbotSeriesPoint[] {
   return filterSkewbotDisplaySeries(session.series, {
     closeTrimMinutes: closeTrimMin,
     timespanMs: Number(timespanSelect.value || 0),
+    includeExtended: getEffectiveIncludeExtended(),
   });
 }
 
@@ -621,6 +654,8 @@ function updateDiagnostics(
     let note: string;
     if (historyLoading) {
       note = `正在加载 ${historyLoadingLabel || activeDate} 历史数据...`;
+    } else if (session.series.length > 0 && !getEffectiveIncludeExtended() && !session.series.some((x) => isRthEt(x.timeMs))) {
+      note = `已有 ${session.series.length} 条盘外 GTH/Curb 记录，点击上方“含GTH”即可查看（当前“仅RTH”）`;
     } else if (session.series.length > 0 && closeTrimMin > 0) {
       note = `当前全部 ${session.series.length} 条记录均位于收盘前 ${closeTrimMin}m 忽略区间，切换为“全天”可查看`;
     } else if (historyLoadError) {
@@ -759,6 +794,7 @@ function updateDiagnostics(
 }
 
 function renderAll(): void {
+  syncSessionModeUi();
   const pts = getFilteredSeries();
   if (scrubberFollowLive || scrubberCursor < 0 || scrubberCursor >= pts.length) {
     scrubberCursor = Math.max(0, pts.length - 1);
@@ -785,6 +821,7 @@ function renderAll(): void {
   const fullRthPts = filterSkewbotDisplaySeries(session.series, {
     closeTrimMinutes: closeTrimMin,
     timespanMs: 0,
+    includeExtended: false,
   });
   const opts = (view: string) => ({
     regime,
@@ -1100,6 +1137,20 @@ document.querySelectorAll<HTMLButtonElement>('.sb-seg[data-mode]').forEach((btn)
   });
 });
 
+document.querySelectorAll<HTMLButtonElement>('#sb-session-mode-group .sb-seg[data-session-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode: SkewbotSessionDisplayMode = btn.dataset.sessionMode === 'extended' ? 'extended' : 'rth';
+    savedSessionMode = mode;
+    saveSessionMode(mode);
+    sharedTimeRange = null;
+    for (const v of TIME_VIEWS) delete zooms[v];
+    clearAllHover();
+    scrubberFollowLive = true;
+    syncSessionModeUi();
+    renderAll();
+  });
+});
+
 document.querySelectorAll<HTMLButtonElement>('.sb-tog[data-ctrl]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const ctrlName = btn.dataset.ctrl ?? '';
@@ -1164,9 +1215,37 @@ document.querySelectorAll<HTMLButtonElement>('.sb-tog[data-ctrl]').forEach((btn)
   });
 });
 
+document.querySelectorAll<HTMLButtonElement>('#sb-session-mode-group .sb-seg[data-session-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode: SkewbotSessionDisplayMode = btn.dataset.sessionMode === 'extended' ? 'extended' : 'rth';
+    savedSessionMode = mode;
+    saveSessionMode(mode);
+    sharedTimeRange = null;
+    for (const v of TIME_VIEWS) delete zooms[v];
+    clearAllHover();
+    scrubberFollowLive = true;
+    syncSessionModeUi();
+    renderAll();
+  });
+});
+
 document.querySelectorAll<HTMLButtonElement>('.sb-expand-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     btn.closest('.sb-card')?.classList.toggle('expanded');
+    renderAll();
+  });
+});
+
+document.querySelectorAll<HTMLButtonElement>('#sb-session-mode-group .sb-seg[data-session-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode: SkewbotSessionDisplayMode = btn.dataset.sessionMode === 'extended' ? 'extended' : 'rth';
+    savedSessionMode = mode;
+    saveSessionMode(mode);
+    sharedTimeRange = null;
+    for (const v of TIME_VIEWS) delete zooms[v];
+    clearAllHover();
+    scrubberFollowLive = true;
+    syncSessionModeUi();
     renderAll();
   });
 });
@@ -1659,6 +1738,20 @@ document.querySelectorAll<HTMLButtonElement>('.sb-seg[data-close-trim]').forEach
   });
 });
 
+document.querySelectorAll<HTMLButtonElement>('#sb-session-mode-group .sb-seg[data-session-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode: SkewbotSessionDisplayMode = btn.dataset.sessionMode === 'extended' ? 'extended' : 'rth';
+    savedSessionMode = mode;
+    saveSessionMode(mode);
+    sharedTimeRange = null;
+    for (const v of TIME_VIEWS) delete zooms[v];
+    clearAllHover();
+    scrubberFollowLive = true;
+    syncSessionModeUi();
+    renderAll();
+  });
+});
+
 $<HTMLButtonElement>('term-clear-pins-btn').addEventListener('click', () => { termPins = []; renderAll(); });
 $<HTMLButtonElement>('sb-reset-view-btn').addEventListener('click', () => resetViewZoom());
 $<HTMLButtonElement>('sb-mobile-menu-btn').addEventListener('click', () => {
@@ -1702,7 +1795,7 @@ async function fetchDoLiveSkewbot(): Promise<boolean> {
     if (!data.ok || !data.frame) return false;
     const today = getEtToday();
     const targetDate = data.sessionDate || today;
-    if (!isRthEt(Date.now()) && targetDate !== today) {
+    if (targetDate < today) {
       return false;
     }
     doRuntimeActive = true;
@@ -1710,7 +1803,7 @@ async function fetchDoLiveSkewbot(): Promise<boolean> {
     if (badge) badge.textContent = 'DO NBBO + FLOW';
     const frame = data.frame;
     if (reviewDate === null) {
-      if (offHoursDisplayDate !== null && isRthEt(Date.now())) {
+      if (offHoursDisplayDate !== null) {
         offHoursDisplayDate = null;
       }
       if (session.sessionDate !== targetDate) {
@@ -1719,6 +1812,10 @@ async function fetchDoLiveSkewbot(): Promise<boolean> {
       }
       if (!session.frontExpiry) session.frontExpiry = frame.frontExpiry;
       session.series = upsertPointSorted(session.series, frame.latestPoint);
+      if (targetDate !== today && !fetchedLiveDates.has(targetDate)) {
+        fetchedLiveDates.add(targetDate);
+        void fetchBackendHistory(targetDate, { showLoading: false });
+      }
       if (frame.termNodes.length <= 1 && liveBackTermNodes.length > 0) {
         const extra = liveBackTermNodes.filter((n) => n.expiry > frame.frontExpiry);
         if (extra.length > 0) {
@@ -1839,7 +1936,7 @@ async function initLiveSession(): Promise<void> {
     setHistoryLoading(false);
     renderAll();
   }
-  if (reviewDate === null && offHoursDisplayDate === null && (!doRuntimeActive || !isRthEt(Date.now()))) {
+  if (reviewDate === null && offHoursDisplayDate === null && (!doRuntimeActive || !latestFrame)) {
     void pollSnapshot(true);
   } else if (isRthEt(Date.now()) && liveBackTermNodes.length === 0) {
     void pollSnapshot(true);
@@ -1848,6 +1945,7 @@ async function initLiveSession(): Promise<void> {
 
 const initUrlDate = new URLSearchParams(window.location.search).get('date')?.trim() ?? '';
 syncCloseTrimUi();
+syncSessionModeUi();
 renderDateSelect();
 renderAll();
 restartTimer();

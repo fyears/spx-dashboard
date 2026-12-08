@@ -13,8 +13,8 @@
 
 ### 1. 五入口多页面终端
 - **`/`（[`index.html`](./index.html)）**：主行情与微结构终端（24h 融合 K 线、动态三坐标轴、SMC、VRVP、5m Dealer Heatmap、Opening Dealer GEX、ATM 0DTE Straddle、Flow Pulse 侧栏与图表 Overlay、Key Levels）。
-- **`/skewbot`（[`skewbot.html`](./skewbot.html)）**：SPX 0DTE（及多到期日）期权隐波曲面定量分析与日内回放终端（Black-76 / Put-Call Parity、FDV 固定 Delta 曲线、`0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX` / 因果 Peak 检测）。
-- **`/hiro`（[`hiro.html`](./hiro.html)）**：SPX HIRO（做市商实时对冲影响）监控与历史重建终端（All / 0DTE / Rest 拆分、Call vs Put 拆分、5m/15m 速度与 30m ±2σ 严格因果脉冲、GEX 墙位叠加、R2 一键历史补录与回放）。
+- **`/skewbot`（[`skewbot.html`](./skewbot.html)）**：SPX 0DTE（及多到期日）期权隐波曲面定量分析与日内回放终端（Black-76 / Put-Call Parity、FDV 固定 Delta 曲线、`0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX`；支持 Cboe GTH 早夜盘 + RTH + Curb 全时段实时采集与 `仅RTH / 含GTH` 视图切换，因果 Peak 摸顶信号严限 RTH）。
+- **`/hiro`（[`hiro.html`](./hiro.html)）**：SPX HIRO（做市商实时对冲影响）监控与历史重建终端（All / 0DTE / Rest 拆分、Call vs Put 拆分、5m/15m 速度与 30m ±2σ 严格因果脉冲、GEX 墙位叠加、RTH + `16:00–17:00 ET` Cboe Curb 实时采集、R2 一键含 Curb 历史补录与 `含Curb / 仅RTH` 视图切换）。
 - **`/visits`（[`visits.html`](./visits.html)）**：需登录后访问的站点访客与 18 类账号行为审计统计面板（基于独立库 `VISITS_DB`，统计口径剥离敏感原值并排除原始 IP 暴露）。
 - **`/health`（[`health.html`](./health.html)）**：需登录后访问的系统健康、数据流、10 流归档水位线、D1/R2 存储容量与夜航社 Credit 监控终端（盘中 WS+轮询实时刷新，盘后自动跳转至最新有量交易日，支持任意历史日期查看）。
 
@@ -38,13 +38,13 @@
 - **TradingView Light Mode 与丰富叠加图层**：包括交易时段框（Asia / London / NY）、**SMC（[`src/smc/`](./src/chartPanel.ts)）**、**VRVP**、**5m Dealer Heatmap & Opening Dealer GEX**、**ATM 0DTE Straddle** 以及 **Key Levels**（支持核心格式与置于 `.gitignore` `extensions/<name>/` 下的可选扩展；注：前端扩展打包进 `dist/`，服务端扩展扫描仅 Node 模式生效，细节见 [01 架构总览](./docs/01-architecture-overview.md)）。
 
 ### 4. Skewbot、HIRO 与 Flow Pulse 实时期权量化
-- **Skewbot（[`shared/skewbotMath.ts`](./shared/skewbotMath.ts)）**：Worker 部署下由 `MarketCollectorDO` 每 5s 消费内存 SPXW 0DTE NBBO（26 合约）与 60s 成交流零额外积分算出实时隐波曲面并推送至 `/skewbot`；非 0DTE、非 RTH 或 Futu 模式下自动降级为多到期日快照接口。所有指标（Put-Call Parity 隐含远期、Black-76 `effSpot`、`dealerIv` 零买价剔除、FDV、`0d Tilt`、`Flex`、`Shear` 与 MAD+STD 峰值报警）均**严格因果**且支持日内快照重建回放。
-- **HIRO（[`shared/hiroMath.ts`](./shared/hiroMath.ts), [`server/hiroBackfill.ts`](./server/hiroBackfill.ts)）**：实时零额外额度消费 `/v1/flow/stream` 全部 SPX/SPXW 期权订单（Quote Rule + 严格因果 Lee-Ready + `[0.03, 2.50]` 小数 IV 钳制），拆分 `0DTE` vs `Rest`、隔离多腿 `package`，通过 DO 每 5s 写入 `hiro_points`（独立于 `/v1/stream` NBBO 护栏）并支持 Worker 流式 R2 历史重建与严格因果实证评估（详见 [08 HIRO 与实证研究](./docs/08-hiro-module.md)）。
-- **Flow Pulse（[`shared/flowPulse/`](./shared/flowPulse/engine.ts)）**：面向 SPX 0DTE 的纯只读因果成交流脉冲检测，内置预热与昨收污染清洗、`FULL_TAPE` / `SAMPLED_SNAPSHOT` 双剖面、G1–G4 100 分制评分、三分支状态机（逆势反转 `fast_pivot_reversal` / 顺势点火防追高护栏 / 微结构共振分层）与 OTM 尾部买盘遥测（当前 DO 传参缺口详见 [05 Flow Pulse 文档](./docs/05-flow-pulse-module.md)）。
+- **Skewbot（[`shared/skewbotMath.ts`](./shared/skewbotMath.ts)）**：Worker 部署下由 `MarketCollectorDO` 在 Cboe GTH 早/夜盘（`00:00–09:16` / `20:13–23:59 ET`）+ RTH + Cboe Curb（`16:03–17:02 ET`）全时段每 5s 消费内存 SPXW 0DTE NBBO（26 合约）零额外积分算出实时隐波曲面并推送至 `/skewbot`；非 RTH 期间采用严格因果参考现货层级（RTH 现货 > `ESmain - basis` / `SPY * ratio` > Put-Call Parity 远期 > 昨收）；非 0DTE 或 Futu 模式下自动降级为多到期日快照接口。所有指标（Put-Call Parity 隐含远期、Black-76 `effSpot`、`dealerIv` 零买价剔除、FDV、`0d Tilt`、`Flex`、`Shear` 与 30m +2σ MAD+STD 摸顶信号）均**严格因果**，其中 30m +2σ 摸顶信号严限 RTH。
+- **HIRO（[`shared/hiroMath.ts`](./shared/hiroMath.ts), [`server/hiroBackfill.ts`](./server/hiroBackfill.ts)）**：实时零额外额度消费 `/v1/flow/stream` 全部 SPX/SPXW 期权订单（RTH + `16:00–17:00 ET` Cboe Curb；Quote Rule + 严格因果 Lee-Ready + `[0.03, 2.50]` 小数 IV 钳制），拆分 `0DTE` vs `Rest`、隔离多腿 `package`，通过 DO 每 5s 写入 `hiro_points`（独立于 `/v1/stream` NBBO 护栏）并支持 Worker 流式 R2 含 Curb 历史重建与严格因果实证评估（详见 [08 HIRO 与实证研究](./docs/08-hiro-module.md)）。
+- **Flow Pulse（[`shared/flowPulse/`](./shared/flowPulse/engine.ts)）**：面向 SPX 0DTE 的纯只读因果成交流脉冲检测（严限 `isRth`，`/v1/flow/stream` 盘前 `07:28–09:27` 与 Curb 仍正常存档与计算 Straddle/HIRO），内置预热与昨收污染清洗、`FULL_TAPE` / `SAMPLED_SNAPSHOT` 双剖面、G1–G4 100 分制评分、三分支状态机与 OTM 尾部买盘遥测（当前 DO 传参缺口详见 [05 Flow Pulse 文档](./docs/05-flow-pulse-module.md)）。
 
 ### 5. 纯真实 K 线落盘 + D1 热库 / R2 双时态冷归档
 - **24h 合成柱严禁落库**：`bars` 表严格拦截 `synthetic=true` 与未闭合半残柱，仅存各标的官方真实 1m 与日线；24h 跨标的互补序列仅在 [`server/synth.ts`](./server/synth.ts) 响应阶段纯内存动态合成。
-- **Cloudflare 采集与双层存储**：`MarketCollectorDO` 在美东交易窗口内长期驻留 WS 与 `5s / 30s / 60s` 定时器；Worker `*/15 * * * *` Cron 执行 DO Watchdog 自愈唤醒，并在每小时 `:15` 将 D1 增量导出为 `ARCHIVE_R2` Gzip NDJSON 永久归档（详细配额与月成本测算见 [03 数据采集存储与成本](./docs/03-data-pipeline-storage-cost.md)）。
+- **Cloudflare 采集与双层存储**：`MarketCollectorDO` 依据 `COLLECTOR_SCHEDULE_SPEC`（[`server/marketSchedule.ts`](./server/marketSchedule.ts)）通过并发解耦 WS（YHS 股市 `04:00–20:05 ET` + Cboe GTH/RTH/Curb SPXW + Flow `07:28–17:02 ET` + Futu 夜盘 `19:58–04:02 ET`）与精准 ET Alarm（`04:00` / `07:28` / `19:58` / `20:06` / `20:13 ET` + 60s watchdog）按需驻留与 `5s / 30s / 60s` 定时刷盘；Worker DST 免疫 `*/15 * * * *` Cron 执行 DO Watchdog 自愈唤醒，并在每小时 `:15` 将 D1 增量导出为 `ARCHIVE_R2` Gzip NDJSON 永久归档（详细配额与月成本测算见 [03 数据采集存储与成本](./docs/03-data-pipeline-storage-cost.md)）。
 
 ---
 
@@ -80,7 +80,7 @@
 │   ├── apiCore.ts                      # 运行时共享 API 路由核 (/api/*)
 │   ├── engine.ts                       # 核心行情引擎 (本地优先历史页、24h 调度、Futu 同步与回填)
 │   ├── collectorDo.ts                  # MarketCollectorDO (24×5 流式采集、OAuth 刷新代理、R2 流冲刷)
-│   ├── marketSchedule.ts               # ET 时钟、CME/RTH/EOD 窗口判定与 SPXW 26 合约生成器
+│   ├── marketSchedule.ts               # COLLECTOR_SCHEDULE_SPEC、ET 时钟/GTH/Curb/Flow/EOD 窗口与 SPXW 26 合约生成器
 │   ├── futuCollectorSync.ts            # DO 与 Worker 触发的富途 1m/日线同步及 daily_mappings 更新
 │   ├── synth.ts                        # 24h 纯内存四层合成、CME 18:00 ET 交易日历与三级映射计算
 │   ├── stockFeed.ts                    # 美股个股即时行情源调度 (8s Futu 轮询 / 30s YHS 冷却)

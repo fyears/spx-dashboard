@@ -16,12 +16,12 @@
 | **文档总览目录** | 快速定位章节与核心表名/接口 | [docs/README.md](./docs/README.md) |
 | **01. 系统现状与架构总览** | 全局拓扑（CF Worker vs Node VPS）、前端五入口（`/`、`/skewbot`、`/hiro`、`/visits`、`/health`）、完整 API 清单、架构师审计已知问题 | [docs/01-architecture-overview.md](./docs/01-architecture-overview.md) |
 | **02. 账号、密码与私钥安全** | `accounts` 登录鉴权、PBKDF2/HMAC 会话 Cookie、限流熔断、AES-256-GCM 私钥加密、Futu PKCE & DO 单例 Token 刷新、Yehangshe 防伪造 | [docs/02-auth-crypto-secrets.md](./docs/02-auth-crypto-secrets.md) |
-| **03. 数据采集、数仓与成本** | **（核心数仓 · 含开篇 TL;DR 速查表）** Ground Truth 事后路径 vs 运行时路径粒度/频率总表、Futu vs YHS 11 条链路、REST/WS 触发时刻表、DO 长期流式 vs CronJob、3 套 D1 13 表 & R2 v2 流（`5 raw` + `3 curated` + `10 D1`）、成本额度模型、**历史回测可用性矩阵与 NBBO/Flow 注意事项（第 5.3 节）** | [docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) |
-| **04. Skewbot 模块** | DO vs Futu 双路数据源、Put-Call Parity Black-76、FDV / `0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX`、严格因果峰值与 **`30m +2σ` 摸顶做空提示**、回放重建 | [docs/04-skewbot-module.md](./docs/04-skewbot-module.md) |
-| **05. Flow Pulse 模块** | DO 5s 成交流帧、预热与昨收污染清洗、`FULL_TAPE` vs `SAMPLED_SNAPSHOT`、G1–G4 评分、三分支状态机与护栏、OTM 遥测及 DO 传参缺口 | [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) |
-| **06. Ticker 更新与跨标的换算** | 4 种行情更新模式、`WsBarAggregator`、`SPX/ES/SPY` & `NDX/NQ/QQQ` 双向换算、CME 18:00 ET 日历、`daily_mappings`、24h 内存合成、多轴与 Heatmap 对齐 | [docs/06-ticker-updates-and-conversion.md](./docs/06-ticker-updates-and-conversion.md) |
+| **03. 数据采集、数仓与成本** | **（核心数仓 · 含开篇 TL;DR 速查表）** Ground Truth 事后路径 vs 运行时路径、Futu vs YHS 11 条链路、`COLLECTOR_SCHEDULE_SPEC`（YHS 股市 `04:00–20:05`、Cboe GTH/RTH/Curb `SPXW` NBBO+Skewbot、Flow `07:28–17:02` 盘前后+Curb、DO 并发 WS 解耦与 `04:00`/`07:28`/`19:58`/`20:06`/`20:13 ET` Alarm + Cron `*/15` 边界矩阵）、3 套 D1 13 表 & R2 v2 流（`5 raw` + `3 curated` + `10 D1`）、成本额度与第 5.3 节回测矩阵 | [docs/03-data-pipeline-storage-cost.md](./docs/03-data-pipeline-storage-cost.md) |
+| **04. Skewbot 模块** | DO vs Futu 双路数据源（含 GTH 早夜盘 + RTH + Curb 实时采集与 `仅RTH / 含GTH` 视图切换）、Put-Call Parity Black-76、FDV / `0d Tilt` / `Richness` / `Flex` / `Shear` / 流动性 / `Front GEX`、严格因果峰值与 **`30m +2σ` 摸顶做空提示**（严限 RTH）、回放重建 | [docs/04-skewbot-module.md](./docs/04-skewbot-module.md) |
+| **05. Flow Pulse 模块** | DO 5s 成交流帧（`/v1/flow/stream` `07:28–17:02 ET` 全盘存档，Flow Pulse 严限 `isRth`）、预热与昨收污染清洗、`FULL_TAPE` vs `SAMPLED_SNAPSHOT`、G1–G4 评分、三分支状态机与护栏、OTM 遥测及 DO 传参缺口 | [docs/05-flow-pulse-module.md](./docs/05-flow-pulse-module.md) |
+| **06. Ticker 更新与跨标的换算** | 4 种行情更新模式、`WsBarAggregator`、`SPX/ES/SPY` & `NDX/NQ/QQQ` 双向换算、CME 18:00 ET 日历、`daily_mappings`、24h 内存合成、多轴 / 全时段 Straddle 叠加与 Heatmap 对齐 | [docs/06-ticker-updates-and-conversion.md](./docs/06-ticker-updates-and-conversion.md) |
 | **07. Skewbot Playbook 交易手册与图像 OCR** | 官方 Playbook 思路、7 张官网图片完整 OCR、Tilt 四象限 / ATM Vol / Flex 入场法则、仓库字段对齐、可检验假设矩阵 H1–H9 与 **6 日严格因果实证回测方法与结论（第 5 节）** | [docs/07-skewbot-playbook.md](./docs/07-skewbot-playbook.md) |
-| **08. HIRO 模块与严谨实证研究** | SpotGamma HIRO 严格因果计算、DO 5s 实时流 + Worker 安全 R2 补录（第 10 条 D1 确定性流 `hiro_points`）、`/hiro` 终端及 **2 日 R2/D1 实盘数据严格因果实证研究（第 4 节）** | [docs/08-hiro-module.md](./docs/08-hiro-module.md) |
+| **08. HIRO 模块与严谨实证研究** | SpotGamma HIRO 严格因果计算（RTH + `16:00–17:00 ET` Cboe Curb）、DO 5s 实时流 + Worker 安全 R2 补录（第 10 条 D1 确定性流 `hiro_points`）、`/hiro` 终端（含 `含Curb / 仅RTH` 切换）及 **2 日 R2/D1 实盘数据严格因果实证研究（第 4 节）** | [docs/08-hiro-module.md](./docs/08-hiro-module.md) |
 
 ---
 

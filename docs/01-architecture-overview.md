@@ -11,8 +11,8 @@
 | 访问路径 | HTML 入口 | 前端主模块 | 核心功能定位 | 鉴权要求 |
 | --- | --- | --- | --- | --- |
 | `/` 或 `/index.html` | [`index.html`](../index.html) | [`src/main.ts`](../src/main.ts), [`src/chartPanel.ts`](../src/chartPanel.ts) | 24h 多标的融合行情与复盘主终端（SPX/ES/SPY、NDX/NQ/QQQ、任意美股个股；叠加 Dealer Heatmap、ATM Straddle、Key Levels、SMC、VRVP、Flow Pulse） | 生产 Worker 强制账号登录；Node 依环境变量开关 |
-| `/skewbot` 或 `/skewbot.html` | [`skewbot.html`](../skewbot.html) | [`src/skewbot.ts`](../src/skewbot.ts), [`src/skewbotCharts.ts`](../src/skewbotCharts.ts) | SPX 0DTE Skewbot 终端（0d Tilt / Flex / Shear / FDV / Liquidity / Smile Curve / Term Structure 实时监控与历史逐帧回放） | 同全站门控 |
-| `/hiro` 或 `/hiro.html` | [`hiro.html`](../hiro.html) | [`src/hiro.ts`](../src/hiro.ts), [`src/hiroCharts.ts`](../src/hiroCharts.ts) | SPX HIRO 实时做市商对冲流终端（All / 0DTE / Rest 累计对冲流、Call vs Put、5m/15m 速度与 30m ±2σ 脉冲、GEX 墙位、一键 R2 历史补录与回放） | 同全站门控 |
+| `/skewbot` 或 `/skewbot.html` | [`skewbot.html`](../skewbot.html) | [`src/skewbot.ts`](../src/skewbot.ts), [`src/skewbotCharts.ts`](../src/skewbotCharts.ts) | SPX 0DTE Skewbot 终端（0d Tilt / Flex / Shear / FDV / Liquidity / Smile Curve / Term Structure；支持 Cboe GTH 早夜盘 + RTH + Curb 全时段实时采集与 `仅RTH / 含GTH` 切换，`30m +2σ` 摸顶信号严限 RTH） | 同全站门控 |
+| `/hiro` 或 `/hiro.html` | [`hiro.html`](../hiro.html) | [`src/hiro.ts`](../src/hiro.ts), [`src/hiroCharts.ts`](../src/hiroCharts.ts) | SPX HIRO 实时做市商对冲流终端（All / 0DTE / Rest 累计对冲流、Call vs Put、5m/15m 速度与 30m ±2σ 脉冲、GEX 墙位、RTH + `16:00–17:00 ET` Cboe Curb 实时采集、一键 R2 含 Curb 历史补录与 `含Curb / 仅RTH` 切换） | 同全站门控 |
 | `/visits` 或 `/visits.html` | [`visits.html`](../visits.html) | [`src/visits.ts`](../src/visits.ts) | 访客与行为审计终端（按 `<ip, ua>` 聚合人数、按小时/天/国家/UA/动作/账号统计，严禁向浏览器返回原始 IP） | **仅登录账号可访问**（未登录返回 `401`） |
 | `/health` 或 `/health.html` | [`health.html`](../health.html) | [`src/health.ts`](../src/health.ts) | 系统健康与数仓监控终端（8 项端到端诊断、DO 安全水位线、10 流 D1→R2 水位线与对账、D1/R2 存储容量、YHS Credit 账单与余额；盘中 WS+自动刷新、盘后自动跳最新有量日、支持任意历史日期查看） | **仅登录账号可访问**（未登录返回 `401`） |
 
@@ -60,7 +60,7 @@ flowchart TB
   Browser -->|"WS /api/futu/ws (服务端鉴权代理)"| Worker
   Worker --> ApiCore
   Worker -->|"internal/status, control, futu-token, skewbot-live, hiro-live"| DO
-  Cron -->|"每15m watchdog + 每小时:15 D1->R2 归档"| Worker
+  Cron -->|"每15m watchdog(全时区DST免疫) + :15 D1->R2归档"| Worker
   DO --> D1Main
   DO --> D1Hm
   DO --> R2
@@ -86,13 +86,13 @@ flowchart TB
 ### 2.1 Cloudflare 生产云端模式（主生产形态）
 * **入口**：[`server/worker.ts`](../server/worker.ts)（部署配置模版见 [`wrangler.example.toml`](../wrangler.example.toml)）。
 * **静态资源**：`[assets]` 绑定 `ASSETS`（`./dist`），`run_worker_first = true`，所有请求先经过 Worker 的 HTTPS 强制检查与 [`server/siteAuth.ts`](../server/siteAuth.ts) 全站鉴权门控。
-* **24×5 后台采集器与实时枢纽**：[`server/collectorDo.ts`](../server/collectorDo.ts) 中的 Durable Object 类 `MarketCollectorDO`（全局单例名 `global-collector-v1`，启用 SQLite-backed DO 存储 `new_sqlite_classes = ["MarketCollectorDO"]`），负责长连 Yehangshe / Futu WS、维护内存聚合器、5s 计算 Skewbot & Flow Pulse、轮询 Heatmap / GEX、同步 Futu 日内与 EOD K 线、写 D1 与缓冲写 R2，并通过 Hibernation WebSocket（`/api/ws/live`）向浏览器多频道广播。
+* **24×5 后台采集器与实时枢纽**：[`server/collectorDo.ts`](../server/collectorDo.ts) 中的 Durable Object 类 `MarketCollectorDO`（全局单例名 `global-collector-v1`，启用 SQLite-backed DO 存储 `new_sqlite_classes = ["MarketCollectorDO"]`），按并发解耦生命周期长连上游 WS（YHS 股市 `04:00–20:05`、Cboe GTH/RTH/Curb `SPXW` NBBO/Skewbot/Straddle、Flow `07:28–17:02`、Futu 夜盘 `19:58–04:02`，并在夜盘并发运行 YHS `option-quotes` 与 Futu WS），配合精准 ET Alarm（`04:00` / `07:28` / `19:58` / `20:06` / `20:13 ET` + 60s watchdog）按需唤醒与退订，5s 计算 Skewbot / HIRO / Flow Pulse、1m 全时段录制 ATM Straddle、轮询 Heatmap / GEX、同步 Futu 日内与 EOD K 线、写 D1 与缓冲写 R2，并通过 Hibernation WebSocket（`/api/ws/live`）向浏览器多频道广播。
 * **三库分离的 D1 + R2 永久冷存**：
-  * `DB`（示例名 `spx-dashboard-db`）：行情主表、日映射、点位、Straddle、Skewbot 点、KV 状态、账号与加密凭证。
+  * `DB`（示例名 `spx-dashboard-db`）：行情主表、日映射、点位、Straddle、Skewbot 点、HIRO 点、KV 状态、账号与加密凭证。
   * `HEATMAP_DB`（示例名 `spx-heatmap-db`，未配置时回退 `DB`）：压缩后的 1m/5m Dealer Heatmap 分桶与开收盘 Dealer GEX。
   * `VISITS_DB`（示例名 `spx-visits-db`）：访客行为小时聚合表与登录防爆破限流表（读写隔离，不干扰行情库）。
-  * `ARCHIVE_R2`（示例名 `spx-market-archive`）：Medallion 双层 Gzip NDJSON 双时态永久数仓（DO 流式 `5` 前缀 + `curated/{nbbo,flow,ticks}` 按小时流式/时间切片去重融合 `3` 流 + D1 确定性收敛 `9` 流 + `_manifests/ground-truth-latest.json`，均带 `sha256` 与 `finalized` 标记）。
-* **Cron Trigger**：`crons = ["*/15 * * * *"]`，驱动 DO watchdog 巡检与 [`runGroundTruthCronCycle`](../server/archiveApi.ts)（每小时 `:15` D1→R2 `9` 流导出 + `20:30 ET` EOD 终态化扫描 + 错峰隔离 `curated/` 按小时流式融合 + D1↔R2 对账 + Manifest 发布）。
+  * `ARCHIVE_R2`（示例名 `spx-market-archive`）：Medallion 双层 Gzip NDJSON 双时态永久数仓（DO 流式 `5` 前缀 + `curated/{nbbo,flow,ticks}` 按小时流式/时间切片去重融合 `3` 流 + D1 确定性收敛 `10` 流 + `_manifests/ground-truth-latest.json`，均带 `sha256` 与 `finalized` 标记）。
+* **Cron Trigger**：`crons = ["*/15 * * * *"]`（UTC `*/15` 与美东夏/冬令时恒为整数对齐，天然免疫 DST 切换），驱动 DO watchdog 巡检与 [`runGroundTruthCronCycle`](../server/archiveApi.ts)（每小时 `:15` D1→R2 `10` 流导出 + `20:30 ET` EOD 终态化扫描 + 错峰隔离 `curated/` 按小时流式融合 + D1↔R2 对账 + Manifest 发布）。
 
 ### 2.2 Node.js VPS / 本地开发模式
 * **入口**：[`server/index.ts`](../server/index.ts)，要求 Node.js `>= 23.6.0`（环境运行实测为 `v26.14.0`，原生 strip-types + 内置 `node:sqlite`）。
@@ -116,8 +116,8 @@ flowchart TB
 | [`server/futuRest.ts`](../server/futuRest.ts), [`server/futuWs.ts`](../server/futuWs.ts) | 富途纯云端 REST（`webapi.futunn.com`）与 WS 客户端；含日内 K 线右端点转左端点标准化 | 运行时无关 |
 | [`server/yehangsheRest.ts`](../server/yehangsheRest.ts) | 夜航社纯云端 REST 客户端（`api.yehangshe.com`）：额度查询、WS Token、OHLC/Bars、Heatmap、Dealer GEX、202 物化重试 | 运行时无关 |
 | [`server/accountCrypto.ts`](../server/accountCrypto.ts), [`server/siteAuth.ts`](../server/siteAuth.ts), [`server/oauth.ts`](../server/oauth.ts) | PBKDF2-SHA256、AES-256-GCM、Cookie HMAC-SHA256 鉴权与防爆破限流、Futu OAuth 2.1 + PKCE 管理 | 运行时无关 |
-| [`server/marketSchedule.ts`](../server/marketSchedule.ts) | 美东交易窗口状态机（RTH / EXTENDED / OVERNIGHT / CLOSED / CME / Futu EOD / Heatmap）、SPXW 0DTE 26 合约构造与 OCC 解析 | 运行时无关 |
-| [`server/r2Archive.ts`](../server/r2Archive.ts), [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts), [`server/r2Compactor.ts`](../server/r2Compactor.ts), [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts), [`server/r2S3Client.ts`](../server/r2S3Client.ts), [`server/archiveApi.ts`](../server/archiveApi.ts) | R2 v2 Ground Truth 流式压缩/`StreamingSha256` 校验、`9` 流 D1→R2 导出、`curated/{nbbo,flow,ticks}` 按小时时间切片融合与 Manifest、R2→D1 无损重灌与对账、Node S3 SigV4 客户端及共享 `/api/archive/*` 路由 | 运行时无关 |
+| [`server/marketSchedule.ts`](../server/marketSchedule.ts) | 集中声明 `COLLECTOR_SCHEDULE_SPEC`（CF Cron 与 DO Alarm 边界）、美东交易窗口状态机（YHS 股市 `04:00–20:05`、Cboe GTH 早/夜盘 + Curb、`activeSpxOptionExpiry`、`isYehangsheFlowWindow` `07:28–17:02`、Futu 夜盘/EOD、Heatmap）、SPXW 0DTE 26 合约构造与 OCC 解析 | 运行时无关 |
+| [`server/r2Archive.ts`](../server/r2Archive.ts), [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts), [`server/r2Compactor.ts`](../server/r2Compactor.ts), [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts), [`server/r2S3Client.ts`](../server/r2S3Client.ts), [`server/archiveApi.ts`](../server/archiveApi.ts) | R2 v2 Ground Truth 流式压缩/`StreamingSha256` 校验、`10` 流 D1→R2 导出、`curated/{nbbo,flow,ticks}` 按小时时间切片融合与 Manifest、R2→D1 无损重灌与对账、Node S3 SigV4 客户端及共享 `/api/archive/*` 路由 | 运行时无关 |
 | [`server/futuCollectorSync.ts`](../server/futuCollectorSync.ts) | DO 专用 Futu 增量 1m（CME 期货 + 现金指数）与 EOD（零量修复 + 6 日线 + `daily_mappings`）同步逻辑 | 运行时无关 |
 | [`server/visitsApi.ts`](../server/visitsApi.ts) | 访客统计非阻塞写入与 `/api/visits/stats` 聚合响应 | 运行时无关 |
 | [`server/healthApi.ts`](../server/healthApi.ts) | 系统健康诊断、D1/R2 水位线、存储体积、DO 配额与 Credit 聚合接口 (`/api/health/overview`) | 运行时无关 |

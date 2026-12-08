@@ -72,6 +72,13 @@
                   <button type="button" class="sb-seg" data-close-trim="30" title="忽略绘制收盘前 30 分钟（截断至 15:30 ET）">-30m</button>
                 </div>
               </div>
+              <div class="sb-field" title="切换 Skewbot 显示时段：仅RTH (09:30–16:00 ET) 或 含GTH（包含 Cboe GTH 夜盘/早盘及 Curb 盘后，30m +2σ 信号仍严格仅限 RTH）">
+                <span>时段</span>
+                <div class="sb-seg-group" id="sb-session-mode-group" role="group" aria-label="Skewbot 显示时段">
+                  <button type="button" class="sb-seg active" data-session-mode="rth">仅RTH</button>
+                  <button type="button" class="sb-seg" data-session-mode="extended">含GTH</button>
+                </div>
+              </div>
               <button type="button" id="sb-clear-btn" class="sb-btn">清本地</button>
             </div>
           </div>

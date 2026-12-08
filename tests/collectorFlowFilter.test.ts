@@ -13,6 +13,11 @@ import {
   classifyYehangsheFlowRow,
   type CollectorDoEnv,
 } from '../server/collectorDo.ts';
+import {
+  etWallTimeToEpochMs,
+  getUsMarketWindowState,
+  type UsMarketWindowState,
+} from '../server/marketSchedule.ts';
 import { SqliteMarketStore } from '../server/store/sqliteStore.ts';
 import { formatEtDate } from '../server/yehangsheRest.ts';
 import type { CollectorStatusResponse } from '../shared/types.ts';
@@ -1535,6 +1540,437 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       const savedKv = JSON.parse(savedKvRaw) as Record<string, { activeSec: number; capTrippedReason: string | null }>;
       assert.equal(savedKv['2026-12-07']?.activeSec, 0);
       assert.equal(savedKv['2026-12-07']?.capTrippedReason, null);
+    } finally {
+      for (const inst of doInstances) {
+        inst.stopInMemoryIntervals();
+      }
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports concurrent YHS option-quotes + Futu overnight WS, dynamic 04:00/20:06 equity subs, causal spot hierarchy, midnight GTH preservation, and extended straddles without polluting Flow Pulse', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-do-gth-extended-'));
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    let fakeNowMs = etWallTimeToEpochMs('2026-12-07', 20, 15); // Mon 20:15 ET: GTH Night + Futu Overnight concurrently!
+    Date.now = () => fakeNowMs;
+
+    const doInstances: Array<{ stopInMemoryIntervals: () => void }> = [];
+
+    try {
+      const masterSecret = 'gth-extended-secret-1234';
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      await marketStore.init();
+      await marketStore.upsertAccount({
+        username: 'gth-user',
+        passwordHash: await hashPassword('pw-gth-99999', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-gth-key-0001', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: await encryptSecret(
+          JSON.stringify({
+            clientId: 'gth-client',
+            redirectUri: 'https://example.com/cb',
+            scope: 'quote:read',
+            accessToken: 'futu-access-gth',
+            refreshToken: 'futu-refresh-gth',
+            expiresAtMs: fakeNowMs + 86_400_000,
+            updatedAtMs: fakeNowMs,
+          }),
+          masterSecret,
+        ),
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'SPY', 'QQQ'],
+          heatmapWatchlist: ['SPX'],
+        }),
+        updatedAt: fakeNowMs,
+      });
+
+      // Seed daily mapping & previous close for US..SPX (basis = +25, ratio = 10)
+      await marketStore.upsertDailyMapping('US..SPX', {
+        date: '2026-12-07',
+        basis: 25.0,
+        ratio: 10.0,
+        basisSource: 'live-aligned',
+        ratioSource: 'live-aligned',
+      });
+      await marketStore.upsertBars(
+        'US..SPX',
+        2,
+        [{ time: Math.floor(Date.UTC(2026, 11, 7, 5, 0, 0) / 1000), open: 6040, high: 6055, low: 6035, close: 6050, volume: 0 }],
+        'futu-eod-daily',
+      );
+
+      const d1 = marketStore.getD1Adapter();
+      const storageMap = new Map<string, unknown>();
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-gth-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets() {
+          return [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+
+      const streamSent: Array<Record<string, unknown>> = [];
+      const streamListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockStreamWs = {
+        accept() {},
+        send(raw: string) {
+          streamSent.push(JSON.parse(raw) as Record<string, unknown>);
+        },
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = streamListeners.get(type) ?? [];
+          arr.push(fn);
+          streamListeners.set(type, arr);
+        },
+      };
+
+      const flowListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockFlowWs = {
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = flowListeners.get(type) ?? [];
+          arr.push(fn);
+          flowListeners.set(type, arr);
+        },
+      };
+
+      const futuSent: Array<Record<string, unknown>> = [];
+      const futuListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockFutuWs = {
+        accept() {},
+        send(raw: string) {
+          futuSent.push(JSON.parse(raw) as Record<string, unknown>);
+        },
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = futuListeners.get(type) ?? [];
+          arr.push(fn);
+          futuListeners.set(type, arr);
+        },
+      };
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://stream.yehangshe.com/v1/stream') {
+          return { status: 101, webSocket: mockStreamWs, text: async () => '' } as unknown as Response;
+        }
+        if (url === 'https://stream.yehangshe.com/v1/flow/stream') {
+          return { status: 101, webSocket: mockFlowWs, text: async () => '' } as unknown as Response;
+        }
+        if (url === 'https://webapi-quote.futunn.com/ws') {
+          return { status: 101, webSocket: mockFutuWs, text: async () => '' } as unknown as Response;
+        }
+        if (url.startsWith('https://api.yehangshe.com/v1/stocks/index-price/')) {
+          return Response.json({ data: { price: 6050, as_of: '2026-12-07T21:00:00Z' } });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const doInst = new MarketCollectorDO(ctx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doInst as unknown as { stopInMemoryIntervals: () => void });
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        ensureScheduleState: (allowSleep: boolean) => Promise<void>;
+        ensurePrevCloseAndSkewbotHydrated: (sessionDate: string) => Promise<void>;
+        resetDailyStatsIfNeeded: (etDate: string, activeOptionExpiry?: string | null) => void;
+        resolveSpxReferenceSpot: (nowMs: number, win: UsMarketWindowState, targetExpiry?: string | null) => number | null;
+        onFast5sTick: () => Promise<void>;
+        recordAtmStraddleMinute: (nowMs: number, etDate: string, win?: UsMarketWindowState) => Promise<void>;
+        latestSpot: number | null;
+        latestSpxCashTickAtMs: number;
+        spxPrevClose: number;
+        spxLatestBasis: number | null;
+        spxLatestRatio: number | null;
+        lastSpotByTicker: Map<string, { price: number; tsMs: number }>;
+        nbboBook: Map<string, { occNoPrefix: string; expiry: string; right: 'CALL' | 'PUT'; strike: number; bid: number; ask: number; mid: number; bidSize: number; askSize: number; eventTsMs: number; recvTsMs: number }>;
+        subscribedContracts: string[];
+        subscribedCenterStrike: number | null;
+        frontExpiry: string | null;
+        skewbotSession: unknown;
+        latestFlowPulseResult: unknown;
+        flowPulseGenerations: unknown[];
+        cumFlowByContract: Map<string, unknown>;
+      };
+
+      const waitFor = async (pred: () => boolean, label: string) => {
+        for (let i = 0; i < 40; i++) {
+          if (pred()) return;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+
+      // 1. Mon 20:15 ET GTH Night: BOTH streamWs AND futuWs open concurrently; streamWs subscribes ONLY option-quotes!
+      await internal.ensureScheduleState(false);
+      await waitFor(
+        () =>
+          (streamListeners.get('message')?.length ?? 0) > 0 &&
+          futuSent.some((m) => m.action === 'auth'),
+        'concurrent GTH streamWs & FutuWS handshake',
+      );
+      for (const fn of streamListeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'hello' }) });
+      }
+      for (const fn of futuListeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ event: 'auth', data: { ret_code: 0 } }) });
+      }
+
+      const stNight = (await (await doInst.fetch(new Request('https://collector/internal/status'))).json()) as CollectorStatusResponse;
+      assert.equal(stNight.streamWsState, 'connected', 'streamWs must run during 20:15 ET GTH Night');
+      assert.equal(stNight.futuWsState, 'connected', 'futuWs must run concurrently during 20:15 ET GTH Night');
+      assert.equal(stNight.flowWsState, 'sleeping', 'flowWs must sleep during 20:15 ET GTH Night');
+      assert.equal(stNight.frontExpiry, '2026-12-08', 'GTH Night must subscribe to next trading day SPXW expiry');
+      assert.equal(
+        streamSent.some((m) => m.type === 'subscribe' && m.channel === 'option-quotes'),
+        true,
+        'streamWs must subscribe option-quotes during GTH Night',
+      );
+      assert.equal(
+        streamSent.some((m) => m.type === 'subscribe' && (m.channel === 'stock-trades' || m.channel === 'index-price')),
+        false,
+        'streamWs must NOT subscribe stock-trades/index-price before 04:00 ET',
+      );
+
+      // 2. Midnight rollover (Tue 00:01 ET) must preserve active GTH Night SPXW subscription & nbboBook
+      internal.nbboBook.set('SPXW261208C06050000', {
+        occNoPrefix: 'SPXW261208C06050000',
+        expiry: '2026-12-08',
+        right: 'CALL',
+        strike: 6050,
+        bid: 18.0,
+        ask: 18.4,
+        mid: 18.2,
+        bidSize: 10,
+        askSize: 10,
+        eventTsMs: fakeNowMs,
+        recvTsMs: fakeNowMs,
+      });
+      fakeNowMs = etWallTimeToEpochMs('2026-12-08', 0, 1);
+      await internal.ensureScheduleState(false);
+      assert.equal(internal.frontExpiry, '2026-12-08');
+      assert.equal(internal.nbboBook.has('SPXW261208C06050000'), true, 'midnight rollover preserves active GTH nbboBook');
+      assert.ok(internal.subscribedContracts.length > 0, 'midnight rollover preserves subscribed SPXW contracts');
+
+      // 3. At 04:00 ET Equities Open, streamWs dynamically adds index-price & stock-trades WITHOUT dropping option-quotes
+      streamSent.length = 0;
+      fakeNowMs = etWallTimeToEpochMs('2026-12-08', 4, 0);
+      await internal.ensureScheduleState(false);
+      assert.equal(streamSent.some((m) => m.type === 'subscribe' && m.channel === 'index-price'), true);
+      assert.equal(streamSent.some((m) => m.type === 'subscribe' && m.channel === 'stock-trades'), true);
+      assert.equal(streamSent.some((m) => m.type === 'unsubscribe' && m.channel === 'option-quotes'), false);
+
+      // And at 20:06 ET (before 20:13 Night GTH), equities are dynamically unsubscribed without closing streamWs
+      streamSent.length = 0;
+      fakeNowMs = etWallTimeToEpochMs('2026-12-08', 20, 14);
+      const preNightWin = getUsMarketWindowState(fakeNowMs, true, 0, true);
+      internal.frontExpiry = '2026-12-09';
+      await internal.ensureScheduleState(false);
+      assert.equal(preNightWin.isYehangsheHours, false);
+      assert.equal(streamSent.some((m) => m.type === 'unsubscribe' && m.channel === 'index-price'), true);
+      assert.equal(streamSent.some((m) => m.type === 'unsubscribe' && m.channel === 'stock-trades'), true);
+
+      // 4. Causal resolveSpxReferenceSpot hierarchy:
+      // Reset to Tue 2026-12-08 05:50 ET GTH Morning
+      fakeNowMs = etWallTimeToEpochMs('2026-12-08', 5, 50);
+      const gthWin = getUsMarketWindowState(fakeNowMs, false, 0, true);
+      internal.frontExpiry = '2026-12-08';
+      internal.spxPrevClose = 6050;
+      internal.spxLatestBasis = 25;
+      internal.spxLatestRatio = 10;
+      internal.latestSpot = 6048;
+      internal.latestSpxCashTickAtMs = fakeNowMs - 500_000; // stale cash
+      internal.lastSpotByTicker.clear();
+      internal.nbboBook.clear();
+
+      // Only stale cash + prevClose -> fallback to latestSpot/prevClose
+      assert.equal(internal.resolveSpxReferenceSpot(fakeNowMs, gthWin, '2026-12-08'), 6048);
+
+      // Add Put-Call Parity paired NBBO at K=6060 (C=12.0, P=10.5 -> PCP = 6061.5)
+      internal.nbboBook.set('SPXW261208C06060000', {
+        occNoPrefix: 'SPXW261208C06060000',
+        expiry: '2026-12-08',
+        right: 'CALL',
+        strike: 6060,
+        bid: 11.8,
+        ask: 12.2,
+        mid: 12.0,
+        bidSize: 5,
+        askSize: 5,
+        eventTsMs: fakeNowMs - 1000,
+        recvTsMs: fakeNowMs - 1000,
+      });
+      internal.nbboBook.set('SPXW261208P06060000', {
+        occNoPrefix: 'SPXW261208P06060000',
+        expiry: '2026-12-08',
+        right: 'PUT',
+        strike: 6060,
+        bid: 10.3,
+        ask: 10.7,
+        mid: 10.5,
+        bidSize: 5,
+        askSize: 5,
+        eventTsMs: fakeNowMs - 1000,
+        recvTsMs: fakeNowMs - 1000,
+      });
+      assert.equal(internal.resolveSpxReferenceSpot(fakeNowMs, gthWin, '2026-12-08'), 6061.5, 'PCP overrides stale cash');
+
+      // Add fresh ESmain (6088 - 25 = 6063) -> overrides PCP
+      internal.lastSpotByTicker.set('ESMAIN', { price: 6088, tsMs: fakeNowMs - 20_000 });
+      assert.equal(internal.resolveSpxReferenceSpot(fakeNowMs, gthWin, '2026-12-08'), 6063, 'fresh ESmain - basis overrides PCP');
+
+      // Add fresher SPY (606.8 * 10 = 6068) -> overrides older ESmain
+      internal.lastSpotByTicker.set('SPY', { price: 606.8, tsMs: fakeNowMs - 2_000 });
+      assert.equal(internal.resolveSpxReferenceSpot(fakeNowMs, gthWin, '2026-12-08'), 6068, 'fresher SPY * ratio overrides older ESmain');
+
+      // Add fresh cash tick (6069.5) -> highest priority
+      internal.latestSpot = 6069.5;
+      internal.latestSpxCashTickAtMs = fakeNowMs - 1_000;
+      assert.equal(internal.resolveSpxReferenceSpot(fakeNowMs, gthWin, '2026-12-08'), 6069.5, 'fresh cash SPX tick takes top priority');
+
+      // 5. Extended-session recordAtmStraddleMinute & Flow Pulse strict RTH isolation:
+      // GTH Morning 05:50 ET SPX straddle recorded at K=6060 (when reference spot = 6061.5 via PCP)
+      internal.latestSpxCashTickAtMs = 0;
+      internal.lastSpotByTicker.clear();
+      const minGthSec = Math.floor(fakeNowMs / 60_000) * 60;
+      await internal.recordAtmStraddleMinute(fakeNowMs, '2026-12-08', gthWin);
+      const spxGthRows = await marketStore.getStraddleRange('SPX', minGthSec, minGthSec);
+      assert.equal(spxGthRows.length, 1, 'SPX ATM straddle records during GTH Morning');
+      assert.equal(spxGthRows[0]!.source, 'do-nbbo');
+      assert.equal(spxGthRows[0]!.straddle, 22.5);
+
+      // Pre-market Flow 07:45 ET -> flowWs connects; SPY pre-market flow creates SPY straddle; Flow Pulse stays null (non-RTH)
+      fakeNowMs = etWallTimeToEpochMs('2026-12-08', 7, 45);
+      await internal.ensureScheduleState(false);
+      await waitFor(() => (flowListeners.get('message')?.length ?? 0) > 0, 'pre-market flowWs connect');
+      for (const fn of flowListeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            type: 'flow',
+            channel: 'flow',
+            rows: [
+              {
+                aggregate_id: 'pre-spy-c',
+                ticker: 'SPY',
+                contract_symbol: 'O:SPY261208C00607000',
+                expiration: '2026-12-08',
+                right: 'C',
+                kind: 'order',
+                contracts: 5,
+                premium_usd: 900,
+                min_strike_usd: 607,
+                max_strike_usd: 607,
+                nbbo_bid_usd: 1.78,
+                nbbo_ask_usd: 1.82,
+                underlying_price_usd: 607.1,
+                occurred_at: new Date(fakeNowMs - 2000).toISOString(),
+              },
+              {
+                aggregate_id: 'pre-spy-p',
+                ticker: 'SPY',
+                contract_symbol: 'O:SPY261208P00607000',
+                expiration: '2026-12-08',
+                right: 'P',
+                kind: 'order',
+                contracts: 5,
+                premium_usd: 850,
+                min_strike_usd: 607,
+                max_strike_usd: 607,
+                nbbo_bid_usd: 1.68,
+                nbbo_ask_usd: 1.72,
+                underlying_price_usd: 607.1,
+                occurred_at: new Date(fakeNowMs - 1000).toISOString(),
+              },
+            ],
+          }),
+        });
+      }
+      const preFlowWin = getUsMarketWindowState(fakeNowMs, false, 0, true);
+      const minPreSec = Math.floor(fakeNowMs / 60_000) * 60;
+      await internal.recordAtmStraddleMinute(fakeNowMs, '2026-12-08', preFlowWin);
+      const spyPreRows = await marketStore.getStraddleRange('SPY', minPreSec, minPreSec);
+      assert.equal(spyPreRows.length, 1, 'SPY pre-market 07:45 ET flow records ATM straddle');
+      assert.equal(spyPreRows[0]!.source, 'do-flow-nbbo');
+      assert.equal(spyPreRows[0]!.straddle, 3.5);
+
+      // Even if SPX 0DTE flow arrives outside RTH, onFast5sTick must NOT update Flow Pulse
+      internal.cumFlowByContract.set('6060_C', {
+        strike: 6060,
+        right: 'CALL',
+        cumBuyUsd: 100_000,
+        cumSellUsd: 0,
+        cumBuyVol: 10,
+        cumSellVol: 0,
+        askSweep: false,
+        bidSweep: false,
+      });
+      await internal.onFast5sTick();
+      assert.equal(internal.latestFlowPulseResult, null, 'Flow Pulse must stay null outside RTH');
+      assert.equal(internal.flowPulseGenerations.length, 0);
+
+      // Cboe Curb 16:20 ET -> SPX ATM straddle rolls cleanly to next trading day expiry (2026-12-09)
+      fakeNowMs = etWallTimeToEpochMs('2026-12-08', 16, 20);
+      const curbWin = getUsMarketWindowState(fakeNowMs, false, 0, true);
+      internal.frontExpiry = '2026-12-09';
+      internal.latestSpot = 6065;
+      internal.latestSpxCashTickAtMs = fakeNowMs - 1000;
+      internal.nbboBook.set('SPXW261209C06065000', {
+        occNoPrefix: 'SPXW261209C06065000',
+        expiry: '2026-12-09',
+        right: 'CALL',
+        strike: 6065,
+        bid: 16.0,
+        ask: 16.4,
+        mid: 16.2,
+        bidSize: 5,
+        askSize: 5,
+        eventTsMs: fakeNowMs - 1000,
+        recvTsMs: fakeNowMs - 1000,
+      });
+      internal.nbboBook.set('SPXW261209P06065000', {
+        occNoPrefix: 'SPXW261209P06065000',
+        expiry: '2026-12-09',
+        right: 'PUT',
+        strike: 6065,
+        bid: 15.6,
+        ask: 16.0,
+        mid: 15.8,
+        bidSize: 5,
+        askSize: 5,
+        eventTsMs: fakeNowMs - 1000,
+        recvTsMs: fakeNowMs - 1000,
+      });
+      const minCurbSec = Math.floor(fakeNowMs / 60_000) * 60;
+      await internal.recordAtmStraddleMinute(fakeNowMs, '2026-12-08', curbWin);
+      const spxCurbRows = await marketStore.getStraddleRange('SPX', minCurbSec, minCurbSec);
+      assert.equal(spxCurbRows.length, 1, 'SPX ATM straddle records during 16:20 ET Curb');
+      assert.equal(spxCurbRows[0]!.sessionDate, '2026-12-09', 'Curb SPX straddle uses rolled next-day expiry');
+      assert.equal(spxCurbRows[0]!.source, 'do-nbbo');
+      assert.equal(spxCurbRows[0]!.straddle, 32.0);
     } finally {
       for (const inst of doInstances) {
         inst.stopInMemoryIntervals();

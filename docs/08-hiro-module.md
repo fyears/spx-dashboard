@@ -52,11 +52,11 @@ $$\mathrm{HIRO}_i = d_i \cdot \Delta_i \cdot Q_i \cdot 100 \cdot S_i$$
 HIRO 模块完全复用现有 `/v1/flow/stream`、`curated/` R2 流与 `MarketCollectorDO` 内存状态，**消耗 0 额外上游 API 积分**：
 
 1. **实时路径（[`server/collectorDo.ts`](../server/collectorDo.ts)）**：
-   - **流式摄入**：在 `handleYehangsheFlowMessage` 中拦截全部 `archiveTicker === 'SPX'`（覆盖 `SPX` + `SPXW` 全到期合约）的 RTH 成交流并实时喂入每日 `HiroAccumulator`；当流水线自身缺少有效盘口时，允许回落查询 DO 内存 `nbboBook` 与 `flowNbboBook`（45s 时效内）。
-   - **5s 快照与断流免疫**：在 `onFast5sTick` 中，**故意置于 `if (this.nbboBook.size < 6) return;` 护栏之前**触发 `hiroAccumulator.snapshot()`；即使 `/v1/stream` 触发上游 `4009` 出口上限断流导致 Skewbot 暂停，只要 `/v1/flow/stream` 与现货 Tick 在线，HIRO 仍可每 5s 持续生成、`flushD1Batches` 批量写入 `DB.hiro_points`（每批 `8` 行遵守 D1 100 参数上限）并通过 `/api/ws/live?channels=hiro` 实时广播。
+   - **流式摄入**：在 `handleYehangsheFlowMessage` 中拦截全部 `archiveTicker === 'SPX'`（覆盖 `SPX` + `SPXW` 全到期合约）在 **`09:30–17:00 ET`**（[`isSpxFlowSessionEtTimestamp`](../shared/hiroMath.ts)，涵盖 **RTH + 16:00–17:00 Cboe Curb 盘后**）的成交流并实时喂入每日 `HiroAccumulator`；Curb 期间若现价停更，自动使用 `resolveSpxReferenceSpot`（`ES-basis` / `SPY*ratio` / Put-Call Parity）或 `underlying_price_usd`；当流水线自身缺少有效盘口时，回落查询 DO `nbboBook` 与 `flowNbboBook`（45s 时效内）。
+   - **5s 快照与断流免疫**：在 `onFast5sTick` 中，**故意置于 `if (this.nbboBook.size < 6) return;` 护栏之前**且在 `win.isRth || win.isSpxCurbWindow` 时触发 `hiroAccumulator.snapshot()`；即使 `/v1/stream` 触发上游 `4009` 出口上限断流导致 Skewbot 暂停，只要 `/v1/flow/stream` 与参考现货在线，HIRO 仍可每 5s 持续生成、`flushD1Batches` 批量写入 `DB.hiro_points`（每批 `8` 行遵守 D1 100 参数上限）并通过 `/api/ws/live?channels=hiro` 实时广播。
    - **重启恢复**：`ensureHiroHydrated` 在 DO 重启时从 `DB.hiro_points` 读回当日尾端 20 分钟滚动序列（恢复 `historyRing` 与累计总量）并带并发互斥防覆盖，避免丢失盘中已累计基线。
 2. **历史补录与重建（[`server/hiroBackfill.ts`](../server/hiroBackfill.ts) & [`scripts/backfill-hiro.ts`](../scripts/backfill-hiro.ts)）**：
-   - **Worker 内存安全流式重建**：[`reconstructHiroFromR2Date`](../server/hiroBackfill.ts) 通过 [`forEachGunzipLine`](../server/r2Archive.ts) 逐行流式读取 R2 `curated/flow/SPX/...`（缺失时自动回退原始 `flow/SPX/` 分片），匹配同小时 `ticks` 与 `DB.skewbot_points` / `bars` / `HEATMAP_DB` 构造零前瞻上下文；
+   - **Worker 内存安全流式重建**：[`reconstructHiroFromR2Date`](../server/hiroBackfill.ts) 扫描 `SPX_FLOW_HOURS = ['09'..'17']`，通过 [`forEachGunzipLine`](../server/r2Archive.ts) 逐行流式读取 R2 `curated/flow/SPX/...`（缺失时自动回退原始 `flow/SPX/` 分片），匹配同小时 `ticks` 与 `DB.skewbot_points` / `bars` / `HEATMAP_DB`（`>16:00 ET` Curb 无实时 tick 时回落 `row.underlying_price_usd`）构造严格因果上下文（[`isSpxFlowSessionEtTimestamp`](../shared/hiroMath.ts) `09:30–17:00 ET`）；
    - **CLI 批量运维**：`node scripts/backfill-hiro.ts --wrangler [--dry-run] [--date YYYY-MM-DD]` 动态解析本地 `wrangler.toml` 绑定名（禁止硬编码敏感 ID），支持将 R2 历史与 D1 参考数据缓存至 `/tmp/hiro-cache`，并以 `CREATE TABLE IF NOT EXISTS hiro_points` + 8 行分片 SQL 批量灌入远端 D1。
 3. **第 10 条 D1 → R2 确定性收敛流（[`server/r2Archive.ts`](../server/r2Archive.ts), [`server/d1ArchiveExporter.ts`](../server/d1ArchiveExporter.ts), [`server/r2Rehydrator.ts`](../server/r2Rehydrator.ts)）**：
    - 归档路径模板：`hiro_points/SPX/{YYYY-MM-DD}/hiro_points-SPX-{YYYYMMDD}.ndjson.gz`（按日 `WATERMARK_STREAM_SPECS` 增量导出与 `20:30 ET` EOD 终态化，写入 `schema_version='2'`、`sha256`、`event_ts_ms` + `recv_ts_ms`，支持 [`rehydrateD1FromR2`](../server/r2Rehydrator.ts) 无损恢复与 `reconcileD1WithR2` 对账）。
@@ -74,7 +74,7 @@ HIRO 模块完全复用现有 `/v1/flow/stream`、`curated/` R2 流与 `MarketCo
 | `/api/hiro/spx/backfill` | `POST` | 鉴权后调用 [`reconstructHiroFromR2Date`](../server/hiroBackfill.ts) 重建指定或全部 R2 历史日写入 D1，并后台触发 `exportD1ArchiveToR2(..., { streams: ['hiro_points'] })` |
 | `/api/hiro/spx/points` | `POST` | 支持外部/回放批量写入 `hiro_points`（单次上限 `5,000` 点、单点 JSON 上限 `16 KB`） |
 
-前端提供三联同步可交互画布：**主累计曲线**（`All / 0DTE / Rest` 对比 `SPX Spot` + 可选 GEX Walls 与背离三角）、**Call vs Put 期权类型拆分**（可切 `All / 0DTE / Rest`）、**5m/15m 滚动速度与严格因果 30m ±2σ 脉冲包络**；配套时间轴拖拽回放、尾盘 `-5m / -30m` 过滤、R2 可补录日期识别与右上角 **「⚡ 补录当日」** 一键重建。
+前端提供三联同步可交互画布：**主累计曲线**（`All / 0DTE / Rest` 对比 `SPX Spot` + 可选 GEX Walls 与背离三角）、**Call vs Put 期权类型拆分**（可切 `All / 0DTE / Rest`）、**5m/15m 滚动速度与严格因果 30m ±2σ 脉冲包络**；配套时间轴拖拽回放、尾盘 `-5m / -30m` 过滤、**`盘后: 含Curb / 仅RTH` 切换**（`spx-hiro.includeCurb.v1`，默认含 Curb，当选 `-5m/-30m` 尾盘截断时自动收敛回 RTH）、R2 可补录日期识别与右上角 **「⚡ 补录当日」** 一键重建。
 
 ---
 

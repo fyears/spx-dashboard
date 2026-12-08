@@ -168,6 +168,7 @@ const canvases = {
 };
 
 const CLOSE_TRIM_STORAGE_KEY = 'spx-hiro.closeTrimMin.v1';
+const INCLUDE_CURB_STORAGE_KEY = 'spx-hiro.includeCurb.v1';
 
 function loadCloseTrim(): SkewbotCloseTrimMinutes {
   try {
@@ -177,6 +178,16 @@ function loadCloseTrim(): SkewbotCloseTrimMinutes {
     // ignore
   }
   return 0;
+}
+
+function loadIncludeCurb(): boolean {
+  try {
+    const v = localStorage.getItem(INCLUDE_CURB_STORAGE_KEY);
+    if (v === '0') return false;
+  } catch {
+    // ignore
+  }
+  return true;
 }
 
 const ctrl: HiroCtrlFlags = {
@@ -206,6 +217,7 @@ const initialDateParam = new URLSearchParams(window.location.search).get('date')
 let activeDate = /^\d{4}-\d{2}-\d{2}$/.test(initialDateParam) ? initialDateParam : getEtToday();
 let autoJumpDone = /^\d{4}-\d{2}-\d{2}$/.test(initialDateParam);
 let closeTrimMin: SkewbotCloseTrimMinutes = loadCloseTrim();
+let includeCurb = loadIncludeCurb();
 let windowSpanMs = 0;
 let manualTimeRange: HiroTimeRange | null = null;
 let hoverMs: number | null = null;
@@ -249,6 +261,10 @@ function syncCloseTrimUi(): void {
   document.querySelectorAll<HTMLButtonElement>('#hr-close-trim-group .hr-seg[data-close-trim]').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.dataset.closeTrim ?? 0) === closeTrimMin);
   });
+  document.querySelectorAll<HTMLButtonElement>('#hr-curb-group .hr-seg[data-curb]').forEach((btn) => {
+    const isCurbBtn = btn.dataset.curb === '1';
+    btn.classList.toggle('active', isCurbBtn ? includeCurb && closeTrimMin === 0 : !includeCurb || closeTrimMin > 0);
+  });
   if (closeTrimMin > 0) {
     const cutoffLabel = closeTrimMin === 5 ? '15:55' : '15:30';
     closeTrimBadge.textContent = `尾盘截断 -${closeTrimMin}m (<${cutoffLabel} ET)`;
@@ -260,7 +276,7 @@ function syncCloseTrimUi(): void {
 
 function rebuildDerivedSeries(): void {
   const prevLen = displaySeries.length;
-  displaySeries = filterHiroDisplaySeries(rawSeries, closeTrimMin);
+  displaySeries = filterHiroDisplaySeries(rawSeries, closeTrimMin, { includeCurb });
   causalSignals = computeCausalHiroSignals(displaySeries);
 
   if (displaySeries.length === 0) {
@@ -647,7 +663,7 @@ async function triggerBackfillSelectedDate(): Promise<void> {
     }
     const item = data.results[0];
     if (item && item.written === 0) {
-      showError(`${activeDate} 补录完成但写入 0 条（原因：${item.skipped ?? '无有效 RTH Flow'}，扫描 Flow ${item.flowRows} 条）。`);
+      showError(`${activeDate} 补录完成但写入 0 条（原因：${item.skipped ?? '无有效 RTH/Curb Flow'}，扫描 Flow ${item.flowRows} 条）。`);
     }
     await loadHistoryForDate(activeDate, false);
   } catch (err) {
@@ -835,6 +851,20 @@ function wireControls(): void {
       closeTrimMin = val === 5 || val === 30 ? val : 0;
       try {
         localStorage.setItem(CLOSE_TRIM_STORAGE_KEY, String(closeTrimMin));
+      } catch {
+        // ignore
+      }
+      syncCloseTrimUi();
+      rebuildDerivedSeries();
+      renderAll();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('#hr-curb-group .hr-seg[data-curb]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      includeCurb = btn.dataset.curb === '1';
+      try {
+        localStorage.setItem(INCLUDE_CURB_STORAGE_KEY, includeCurb ? '1' : '0');
       } catch {
         // ignore
       }

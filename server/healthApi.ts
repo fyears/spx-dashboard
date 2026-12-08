@@ -639,13 +639,15 @@ export async function buildHealthOverview(
           collector.futuWsState === 'connected'),
     );
 
-  // RTH (09:28-16:02 ET) is always considered live; early morning premarket/overnight is live if today already has data;
-  // after RTH close (>16:02 ET) or during CLOSED weekends/holidays it switches to after-hours latest active day.
+  // RTH (09:28-16:02 ET) is always live; pre-market (04:00-09:27 ET) and early-morning GTH/Futu overnight (00:00-04:02 ET)
+  // are live once today has activity; after RTH close (>16:02 ET) or CLOSED weekends it jumps to after-hours latest active day.
   const isLiveSession =
     marketWin.isRth ||
     (marketWin.clock.mins <= 16 * 60 + 2 &&
       ((marketWin.isYehangsheHours && marketWin.clock.mins < 9 * 60 + 28 && todayHasActivity) ||
-        (marketWin.isFutuOvernight && marketWin.clock.mins < 4 * 60 + 2 && todayHasActivity)));
+        ((marketWin.isFutuOvernight || marketWin.isSpxGthMorning) &&
+          marketWin.clock.mins < 4 * 60 + 2 &&
+          todayHasActivity)));
 
   const requestedDate = normalizeDateStr(opts?.requestedDate);
   let selectedDate: string;
@@ -1289,9 +1291,9 @@ export async function buildHealthOverview(
       detail: '当前展示非实时盘中窗口，DO 按交易时段自动唤醒/休眠。',
     });
   } else {
-    const wantYhs = marketWin.isYehangsheHours;
-    const wantFlow = marketWin.isRth;
-    const wantFutu = !wantYhs && marketWin.isFutuOvernight && collector.hasFutuOAuth;
+    const wantYhs = marketWin.isYehangsheHours || marketWin.isSpxOptionQuoteWindow;
+    const wantFlow = marketWin.isYehangsheFlowWindow;
+    const wantFutu = marketWin.isFutuOvernight && collector.hasFutuOAuth;
     const problems: string[] = [];
     if (wantYhs && collector.streamWsState !== 'connected') {
       problems.push(`/v1/stream=${collector.streamWsState}`);
@@ -1343,7 +1345,7 @@ export async function buildHealthOverview(
   // 4. Skewbot Continuity & Paper Flow Feed
   const skewbotStatus: HealthStatusLevel =
     skewbotStats.totalPoints === 0
-      ? marketWin.isRth || selectedDate !== todayEt
+      ? marketWin.isSpxOptionQuoteWindow || selectedDate !== todayEt
         ? 'warn'
         : 'idle'
       : skewbotStats.gapsOver30sCount > 3 || (maxGapSec !== null && maxGapSec > 180)
@@ -1359,7 +1361,7 @@ export async function buildHealthOverview(
         : `${skewbotStats.totalPoints} 点（Paper ${skewbotStats.paperPoints} · Curve ${skewbotStats.curvePoints}）`,
     detail:
       skewbotStats.totalPoints === 0
-        ? '仅 RTH 期间由 DO 5s 实时写入或前端历史回放保存'
+        ? 'Cboe GTH / RTH / Curb 期间由 DO 5s 实时写入或前端历史回放保存'
         : `最大点间隔 ${maxGapSec ?? 0}s（>30s 断档 ${skewbotStats.gapsOver30sCount} 次），ATM Straddle ${totalStraddleSelected} 分钟点`,
   });
 

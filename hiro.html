@@ -61,6 +61,13 @@
                   <button type="button" class="hr-seg" data-close-trim="30">-30m</button>
                 </div>
               </div>
+              <div class="hr-field" title="是否包含 16:00–17:00 ET Cboe Curb 盘后期权对冲流（仅在尾盘=全天时生效）">
+                <span>盘后</span>
+                <div class="hr-seg-group" id="hr-curb-group" role="group" aria-label="HIRO 盘后时段">
+                  <button type="button" class="hr-seg active" data-curb="1">含Curb</button>
+                  <button type="button" class="hr-seg" data-curb="0">仅RTH</button>
+                </div>
+              </div>
               <a href="/visits" class="hr-btn" style="text-decoration:none">访客</a>
             </div>
           </div>

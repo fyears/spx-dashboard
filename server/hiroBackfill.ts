@@ -5,8 +5,7 @@
  * strict causality (`spot`, `impliedForward`, `atmIv`, `netGexUsd` resolved <= `event_ts_ms`).
  */
 
-import { HiroAccumulator, type HiroSeriesPoint } from '../shared/hiroMath.ts';
-import { isRthEtTimestamp } from '../shared/skewbotMath.ts';
+import { HiroAccumulator, isSpxFlowSessionEtTimestamp, type HiroSeriesPoint } from '../shared/hiroMath.ts';
 import type { HiroBackfillItemResult, StoredHiroPoint } from '../shared/types.ts';
 import { etWallTimeToEpochMs } from './marketSchedule.ts';
 import {
@@ -22,7 +21,7 @@ import {
 import type { HeatmapStore } from './store/heatmapTypes.ts';
 import type { MarketStore } from './store/types.ts';
 
-const RTH_HOURS = ['09', '10', '11', '12', '13', '14', '15', '16'] as const;
+const SPX_FLOW_HOURS = ['09', '10', '11', '12', '13', '14', '15', '16', '17'] as const;
 
 interface TickSample {
   tsMs: number;
@@ -246,6 +245,7 @@ export async function reconstructHiroFromR2Date(
 
   const rthOpenMs = etWallTimeToEpochMs(sessionDate, 9, 30);
   const rthCloseMs = etWallTimeToEpochMs(sessionDate, 16, 0);
+  const flowCloseMs = etWallTimeToEpochMs(sessionDate, 17, 0);
   const rthOpenSec = Math.floor(rthOpenMs / 1000);
   const rthCloseSec = Math.floor(rthCloseMs / 1000);
 
@@ -323,8 +323,13 @@ export async function reconstructHiroFromR2Date(
   let nextEmitMs = rthOpenMs;
   let lastFlowTsMs = 0;
   let lastTick: TickSample | null = null;
+  let lastCurbSpot: TickSample | null = null;
 
-  const lookupContextAt = (tsMs: number, hourTicks: readonly TickSample[]) => {
+  const lookupContextAt = (
+    tsMs: number,
+    hourTicks: readonly TickSample[],
+    fallbackBarSpot = 0,
+  ) => {
     const curTick = upperBoundTs(hourTicks, (x) => x.tsMs, tsMs);
     const fallbackTick =
       !curTick && lastTick && tsMs >= lastTick.tsMs && tsMs - lastTick.tsMs <= 60_000
@@ -333,13 +338,22 @@ export async function reconstructHiroFromR2Date(
     const tSample = curTick ?? fallbackTick;
     const sSample = upperBoundTs(skewbotRefs, (x) => x.tsMs, tsMs);
     const barSpot = resolveCausalBarSpot(bars, tsMs);
-    let spot = barSpot ?? 0;
+    let spot = barSpot ?? fallbackBarSpot;
     if (tSample && sSample) {
       spot = tSample.tsMs >= sSample.tsMs ? tSample.price : sSample.spot;
     } else if (tSample) {
       spot = tSample.price;
     } else if (sSample) {
       spot = sSample.spot;
+    }
+    if (tsMs > rthCloseMs && lastCurbSpot && lastCurbSpot.tsMs <= tsMs) {
+      const hasFreshTick = Boolean(tSample && tsMs - tSample.tsMs <= 60_000);
+      const curbNewerThanSamples =
+        (!tSample || lastCurbSpot.tsMs > tSample.tsMs) &&
+        (!sSample || lastCurbSpot.tsMs >= sSample.tsMs);
+      if (!hasFreshTick && (curbNewerThanSamples || !(spot > 0))) {
+        spot = lastCurbSpot.price;
+      }
     }
     const gSample = upperBoundTs(gexRefs, (x) => x.tsMs, tsMs);
     return {
@@ -350,7 +364,7 @@ export async function reconstructHiroFromR2Date(
     };
   };
 
-  for (const hh of RTH_HOURS) {
+  for (const hh of SPX_FLOW_HOURS) {
     const flowObjects = await listHourObjects(deps.bucket, 'flow', cleanTicker, sessionDate, hh);
     if (flowObjects.length === 0) continue;
 
@@ -385,10 +399,10 @@ export async function reconstructHiroFromR2Date(
           return;
         }
         const eventTsMs = parseFlowEventTsMs(row);
-        if (!(eventTsMs > 0) || !isRthEtTimestamp(eventTsMs)) return;
-        if (eventTsMs < rthOpenMs || eventTsMs > rthCloseMs) return;
+        if (!(eventTsMs > 0) || !isSpxFlowSessionEtTimestamp(eventTsMs)) return;
+        if (eventTsMs < rthOpenMs || eventTsMs > flowCloseMs) return;
 
-        while (eventTsMs >= nextEmitMs && nextEmitMs <= rthCloseMs) {
+        while (eventTsMs >= nextEmitMs && nextEmitMs <= flowCloseMs) {
           if (acc.hasEvents()) {
             const ctx = lookupContextAt(nextEmitMs, hourTicks);
             if (ctx.spot > 0) {
@@ -404,10 +418,20 @@ export async function reconstructHiroFromR2Date(
         }
 
         const ctx = lookupContextAt(eventTsMs, hourTicks);
-        if (ctx.spot > 0) {
+        const curbUnderlying = Number(row.underlying_price_usd ?? 0);
+        const curTickRecent = upperBoundTs(hourTicks, (x) => x.tsMs, eventTsMs);
+        const hasFreshTick = Boolean(curTickRecent && eventTsMs - curTickRecent.tsMs <= 60_000);
+        const effectiveSpot =
+          eventTsMs > rthCloseMs && !hasFreshTick && Number.isFinite(curbUnderlying) && curbUnderlying > 0
+            ? curbUnderlying
+            : ctx.spot;
+        if (eventTsMs > rthCloseMs && Number.isFinite(curbUnderlying) && curbUnderlying > 0) {
+          lastCurbSpot = { tsMs: eventTsMs, price: curbUnderlying };
+        }
+        if (effectiveSpot > 0) {
           flowRows += 1;
           acc.ingestFlowRow(row, {
-            spot: ctx.spot,
+            spot: effectiveSpot,
             impliedForward: ctx.impliedForward,
             atmIv: ctx.atmIv,
             eventTsMs,
@@ -422,29 +446,14 @@ export async function reconstructHiroFromR2Date(
   }
 
   if (acc.hasEvents() && lastFlowTsMs > 0) {
-    const finalTsMs = Math.min(rthCloseMs, Math.max(nextEmitMs, Math.ceil(lastFlowTsMs / stepMs) * stepMs));
+    const finalTsMs = Math.min(flowCloseMs, Math.max(nextEmitMs, Math.ceil(lastFlowTsMs / stepMs) * stepMs));
     const alreadyEmitted = emitted.length > 0 && emitted[emitted.length - 1]!.timeMs >= finalTsMs;
     if (!alreadyEmitted) {
-      const sSample = upperBoundTs(skewbotRefs, (x) => x.tsMs, finalTsMs);
-      const tSample =
-        lastTick && finalTsMs >= lastTick.tsMs && finalTsMs - lastTick.tsMs <= 60_000 ? lastTick : null;
-      const barSpot = resolveCausalBarSpot(bars, finalTsMs);
-      let spot = barSpot ?? (emitted[emitted.length - 1]?.spot ?? 0);
-      if (tSample && sSample) {
-        spot = tSample.tsMs >= sSample.tsMs ? tSample.price : sSample.spot;
-      } else if (tSample) {
-        spot = tSample.price;
-      } else if (sSample) {
-        spot = sSample.spot;
-      }
-      if (spot > 0) {
-        const gSample = upperBoundTs(gexRefs, (x) => x.tsMs, finalTsMs);
+      const ctx = lookupContextAt(finalTsMs, [], emitted[emitted.length - 1]?.spot ?? 0);
+      if (ctx.spot > 0) {
         emitted.push(
           acc.snapshot(finalTsMs, {
-            spot,
-            impliedForward: sSample?.impliedForward ?? null,
-            atmIv: sSample?.atmIv ?? null,
-            netGexUsd: sSample?.netGexUsd ?? gSample?.netGexUsd ?? null,
+            ...ctx,
             eventTimeMs: lastFlowTsMs,
           }),
         );

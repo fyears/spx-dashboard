@@ -17,6 +17,7 @@ import {
   findRichStrikes,
   isInCloseTrimWindow,
   isRthEtTimestamp,
+  isSpxExtendedOptionEtTimestamp,
   recomputeSkewbotPointFromCurveSnapshot,
   reconstructReplayFrame,
   stabilizeCausalLiquidity,
@@ -908,5 +909,53 @@ describe('skewbotMath institutional calculations & bi-temporal preservation', ()
     const sigAt21Dense = denseSigs[denseSigs.length - 1]!;
     assert.ok(Math.abs(sigAt21Dense.upper2s! - sigs[21]!.upper2s!) < 1e-9);
     assert.ok(Math.abs(sigAt21Dense.zScore! - sigs[21]!.zScore!) < 1e-9);
+  });
+
+  it('supports extended GTH Night/Morning + Curb filtering while keeping default display and 30m +2s signals strictly RTH', () => {
+    const expiry = '2026-12-08';
+    const baseMs = Date.UTC(2026, 11, 8, 15, 0, 0);
+    const snap: SkewbotSpxSnapshotResponse = {
+      ok: true,
+      provider: 'yehangshe',
+      quotaUsed: 0,
+      timestampMs: baseMs,
+      recvTimestampMs: baseMs + 50,
+      spot: 6050,
+      prevClose: 6050,
+      frontExpiry: expiry,
+      chains: { [expiry]: buildSyntheticChain(6050, 6050, expiry, baseMs) },
+    };
+    const template = computeSkewbotFrame(snap, createEmptySessionState(expiry, expiry), null).latestPoint;
+    const mkAt = (timeMs: number): SkewbotSeriesPoint => ({ ...template, timeMs });
+
+    // 2026-12-07 Mon 20:15 ET (GTH Night), 2026-12-08 Tue 03:30 ET (GTH Morning), 10:00 ET (RTH),
+    // 16:30 ET (Curb), 18:00 ET (quiet gap), Sat 14:00 ET (closed)
+    const gthNightMs = Date.UTC(2026, 11, 8, 1, 15, 0); // Mon 20:15 EST
+    const gthMorningMs = Date.UTC(2026, 11, 8, 8, 30, 0); // Tue 03:30 EST
+    const rthMs = Date.UTC(2026, 11, 8, 15, 0, 0); // Tue 10:00 EST
+    const curbMs = Date.UTC(2026, 11, 8, 21, 30, 0); // Tue 16:30 EST
+    const quietGapMs = Date.UTC(2026, 11, 8, 23, 0, 0); // Tue 18:00 EST (between Curb 17:02 & Night 20:13)
+    const satMs = Date.UTC(2026, 11, 12, 19, 0, 0); // Sat 14:00 EST
+    const sunGthMs = Date.UTC(2026, 11, 14, 1, 15, 0); // Sun 20:15 EST
+
+    assert.equal(isSpxExtendedOptionEtTimestamp(gthNightMs), true);
+    assert.equal(isSpxExtendedOptionEtTimestamp(gthMorningMs), true);
+    assert.equal(isSpxExtendedOptionEtTimestamp(rthMs), true);
+    assert.equal(isSpxExtendedOptionEtTimestamp(curbMs), true);
+    assert.equal(isSpxExtendedOptionEtTimestamp(quietGapMs), false);
+    assert.equal(isSpxExtendedOptionEtTimestamp(satMs), false);
+    assert.equal(isSpxExtendedOptionEtTimestamp(sunGthMs), true);
+
+    const series = [gthNightMs, gthMorningMs, rthMs, curbMs, quietGapMs, satMs].map(mkAt);
+    assert.deepEqual(
+      filterSkewbotDisplaySeries(series).map((p) => p.timeMs),
+      [rthMs],
+      'default view must keep strictly RTH points',
+    );
+    assert.deepEqual(
+      filterSkewbotDisplaySeries(series, { includeExtended: true }).map((p) => p.timeMs),
+      [gthNightMs, gthMorningMs, rthMs, curbMs],
+      'includeExtended=true must retain GTH Night/Morning, RTH, and Curb while excluding quiet gap and Saturday',
+    );
   });
 });

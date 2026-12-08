@@ -6,6 +6,7 @@ import {
 } from '../shared/flowPulse/index.ts';
 import {
   HiroAccumulator,
+  isSpxFlowSessionEtTimestamp,
   type HiroNbboSample,
   type HiroSeriesPoint,
 } from '../shared/hiroMath.ts';
@@ -13,7 +14,6 @@ import {
   computeSkewbotFrame,
   createEmptySessionState,
   expiryToYears,
-  isRthEtTimestamp,
   solveImpliedVol,
   type SkewbotComputedFrame,
   type SkewbotFlowStrikeSample,
@@ -734,7 +734,9 @@ export class MarketCollectorDO {
   private futuConnecting = false;
 
   private streamReadyForSub = false;
-  private streamSubIsRth = false;
+  private streamEquitiesSubscribed = false;
+  private streamSubIndexTickers: string[] = [];
+  private streamSubStockTickers: string[] = [];
   private streamSubEtDate = '';
   private flowSubEtDate = '';
 
@@ -749,7 +751,12 @@ export class MarketCollectorDO {
   private subscribedCenterStrike: number | null = null;
   private frontExpiry: string | null = null;
   private latestSpot: number | null = null;
+  private latestSpxCashTickAtMs = 0;
+  private latestSpxRefSpot: number | null = null;
+  private latestSpxRefSpotAtMs = 0;
   private spxPrevClose = 0;
+  private spxLatestBasis: number | null = null;
+  private spxLatestRatio: number | null = null;
   private prevCloseLoadedDate = '';
   private lastEventTsMs: number | null = null;
   private lastRecvTsMs: number | null = null;
@@ -759,6 +766,7 @@ export class MarketCollectorDO {
   private latestSkewbotFrame: SkewbotComputedFrame | null = null;
   private skewbotHydratedDate = '';
   private lastSkewbotAtMs: number | null = null;
+  private lastSkewbotNbboRecvMs = 0;
   private pendingD1Skewbot: StoredSkewbotPoint[] = [];
 
   private hiroAccumulator: HiroAccumulator | null = null;
@@ -932,7 +940,7 @@ export class MarketCollectorDO {
     }
   }
 
-  private resetDailyStatsIfNeeded(etDate: string): void {
+  private resetDailyStatsIfNeeded(etDate: string, activeOptionExpiry: string | null = null): void {
     if (this.dailyStats.date === etDate) return;
     const prevSnapshot = { ...this.dailyStats };
     if (
@@ -943,6 +951,9 @@ export class MarketCollectorDO {
     ) {
       void this.persistDailyStatsHistorySnapshot(prevSnapshot);
     }
+    const preserveActiveOptionStream = Boolean(
+      activeOptionExpiry && this.frontExpiry === activeOptionExpiry,
+    );
     this.dailyStats = emptyDailyStats(etDate);
     this.streamCapTrippedReason = null;
     if (this.streamWsState === 'paused-cap') {
@@ -955,20 +966,6 @@ export class MarketCollectorDO {
     }
     this.flowEgressBytes = 0;
     this.streamEgressBytes = 0;
-    this.nbboBook.clear();
-    this.nbboLastArchived.clear();
-    this.flowNbboBook.clear();
-    this.lastSpotByTicker.clear();
-    this.lastStraddleMinuteByTicker.clear();
-    this.subscribedContracts = [];
-    this.subscribedCenterStrike = null;
-    this.recentFlowEvents = [];
-    this.cumFlowByContract.clear();
-    this.seenSpx0dteFlowByAggId.clear();
-    this.flowPulseGenerations = [];
-    this.latestSkewbotFrame = null;
-    this.skewbotSession = null;
-    this.skewbotHydratedDate = '';
     this.prevCloseLoadedDate = '';
     this.hiroAccumulator = null;
     this.hiroSessionDate = '';
@@ -979,6 +976,47 @@ export class MarketCollectorDO {
     this.openingGexChecked.clear();
     this.closingGexChecked.clear();
     this.heatmapEtags.clear();
+    this.lastStraddleMinuteSec = 0;
+    this.lastStraddleMinuteByTicker.clear();
+    this.flowPulseGenerations = [];
+    this.flowEventsSinceLastGen = 0;
+    this.latestFlowPulseResult = null;
+    for (const [tk, book] of this.flowNbboBook.entries()) {
+      for (const [qKey, q] of book.entries()) {
+        if (q.expiry < etDate) book.delete(qKey);
+      }
+      if (book.size === 0) this.flowNbboBook.delete(tk);
+    }
+
+    if (preserveActiveOptionStream) {
+      // Preserve live Cboe GTH option subscription & night-to-morning session across 00:00 ET midnight
+      for (const [occ, q] of this.nbboBook.entries()) {
+        if (q.expiry < etDate) {
+          this.nbboBook.delete(occ);
+          this.nbboLastArchived.delete(occ);
+        }
+      }
+      if (this.skewbotSession && this.skewbotSession.sessionDate !== activeOptionExpiry) {
+        this.skewbotSession = null;
+        this.skewbotHydratedDate = '';
+        this.latestSkewbotFrame = null;
+      }
+    } else {
+      this.nbboBook.clear();
+      this.nbboLastArchived.clear();
+      this.flowNbboBook.clear();
+      this.lastSpotByTicker.clear();
+      this.subscribedContracts = [];
+      this.subscribedCenterStrike = null;
+      this.frontExpiry = null;
+      this.recentFlowEvents = [];
+      this.cumFlowByContract.clear();
+      this.seenSpx0dteFlowByAggId.clear();
+      this.latestSkewbotFrame = null;
+      this.lastSkewbotNbboRecvMs = 0;
+      this.skewbotSession = null;
+      this.skewbotHydratedDate = '';
+    }
   }
 
   /**
@@ -1095,27 +1133,60 @@ export class MarketCollectorDO {
     this.refreshFlowSubscriptionSets();
   }
 
-  private async ensurePrevCloseAndSkewbotHydrated(etDate: string): Promise<void> {
-    if (this.prevCloseLoadedDate !== etDate) {
-      this.prevCloseLoadedDate = etDate;
-      try {
-        const daily = await this.store.getLatestBars('US..SPX', 2, 3);
-        const completedPrev = daily.filter((b) => formatEtDate(b.time * 1000) < etDate);
-        if (completedPrev.length > 0) {
-          this.spxPrevClose = completedPrev[completedPrev.length - 1]!.close;
-        } else if (daily.length > 0) {
-          this.spxPrevClose = daily[daily.length - 1]!.close;
-        }
-      } catch {
-        // non-fatal
+  private async ensurePrevCloseAndMappingsLoaded(etDate: string): Promise<void> {
+    if (this.prevCloseLoadedDate === etDate) return;
+    this.prevCloseLoadedDate = etDate;
+    try {
+      const [daily, mappingsMap] = await Promise.all([
+        this.store.getLatestBars('US..SPX', 2, 3),
+        this.store.getAllDailyMappings('US..SPX').catch(() => null),
+      ]);
+      const completedPrev = daily.filter((b) => formatEtDate(b.time * 1000) < etDate);
+      if (completedPrev.length > 0) {
+        this.spxPrevClose = completedPrev[completedPrev.length - 1]!.close;
+      } else if (daily.length > 0) {
+        this.spxPrevClose = daily[daily.length - 1]!.close;
       }
+      if (mappingsMap) {
+        const mappingDates = Object.keys(mappingsMap).sort();
+        for (let i = mappingDates.length - 1; i >= 0; i--) {
+          const m = mappingsMap[mappingDates[i]!];
+          if (!m || m.date > etDate) continue;
+          if (this.spxLatestBasis === null && m.basis !== null && Number.isFinite(m.basis)) {
+            this.spxLatestBasis = m.basis;
+          }
+          if (this.spxLatestRatio === null && m.ratio !== null && Number.isFinite(m.ratio) && m.ratio > 0) {
+            this.spxLatestRatio = m.ratio;
+          }
+          if (m.date <= etDate && m.basis !== null && m.ratio !== null) {
+            this.spxLatestBasis = m.basis;
+            this.spxLatestRatio = m.ratio;
+            break;
+          }
+        }
+      }
+    } catch {
+      // non-fatal
     }
+  }
 
-    if (this.skewbotHydratedDate !== etDate) {
-      this.skewbotHydratedDate = etDate;
+  private async ensurePrevCloseAndSkewbotHydrated(sessionDate: string): Promise<void> {
+    await this.ensurePrevCloseAndMappingsLoaded(sessionDate);
+
+    if (this.skewbotHydratedDate !== sessionDate) {
+      this.skewbotHydratedDate = sessionDate;
+      this.latestSkewbotFrame = null;
+      this.lastSkewbotAtMs = null;
+      this.lastSkewbotNbboRecvMs = 0;
+      this.recentFlowEvents = [];
+      this.cumFlowByContract.clear();
+      this.seenSpx0dteFlowByAggId.clear();
+      this.flowPulseGenerations = [];
+      this.flowEventsSinceLastGen = 0;
+      this.latestFlowPulseResult = null;
       try {
-        const existing = await this.store.getSkewbotSession(etDate, etDate);
-        const session = createEmptySessionState(etDate, etDate);
+        const existing = await this.store.getSkewbotSession(sessionDate, sessionDate);
+        const session = createEmptySessionState(sessionDate, sessionDate);
         for (const pt of existing.points) {
           try {
             const parsed = JSON.parse(pt.payloadJson);
@@ -1131,14 +1202,18 @@ export class MarketCollectorDO {
           }
         }
         this.skewbotSession = session;
-        this.frontExpiry = etDate;
+        this.frontExpiry = sessionDate;
+        if (session.series.length > 0) {
+          const tail = session.series[session.series.length - 1]!;
+          this.lastSkewbotAtMs = tail.recvTimeMs ?? tail.timeMs;
+        }
       } catch {
-        this.skewbotSession = createEmptySessionState(etDate, etDate);
-        this.frontExpiry = etDate;
+        this.skewbotSession = createEmptySessionState(sessionDate, sessionDate);
+        this.frontExpiry = sessionDate;
       }
       if (this.latestSpxNetGexUsd === 0) {
         try {
-          const openGex = await this.heatmapStore.getOpeningDealerGex('SPX', etDate);
+          const openGex = await this.heatmapStore.getOpeningDealerGex('SPX', sessionDate);
           const gexVal = openGex?.closeTotalGexUsd ?? openGex?.totalGexUsd ?? null;
           if (gexVal !== null && Number.isFinite(gexVal)) {
             this.latestSpxNetGexUsd = gexVal;
@@ -1148,6 +1223,107 @@ export class MarketCollectorDO {
         }
       }
     }
+  }
+
+  /**
+   * Resolves causal SPX reference spot across RTH, Cboe GTH, and Cboe Curb:
+   * 1) Fresh RTH/recent cash SPX index tick (`<= 120s`, or `latestSpot` in RTH),
+   * 2) Fresher of live `ESmain - basis` and live `SPY * ratio` (`<= 180s`),
+   * 3) Put-Call Parity implied forward `K + C - P` from fresh paired SPXW NBBO quotes,
+   * 4) Fallback to `latestSpot` or `spxPrevClose`.
+   */
+  private resolveSpxReferenceSpot(
+    nowMs: number,
+    win: UsMarketWindowState,
+    targetExpiry?: string | null,
+  ): number | null {
+    const cashFresh =
+      this.latestSpot !== null &&
+      this.latestSpot > 0 &&
+      ((this.latestSpxCashTickAtMs > 0 && nowMs - this.latestSpxCashTickAtMs <= 120_000) ||
+        (win.isRth && this.latestSpxCashTickAtMs === 0));
+    if (cashFresh && this.latestSpot) {
+      this.latestSpxRefSpot = this.latestSpot;
+      this.latestSpxRefSpotAtMs = nowMs;
+      return this.latestSpot;
+    }
+
+    const candidates: Array<{ price: number; tsMs: number }> = [];
+    const esEntry = this.lastSpotByTicker.get('ESmain') ?? this.lastSpotByTicker.get('ESMAIN');
+    if (
+      esEntry &&
+      esEntry.price > 0 &&
+      nowMs - esEntry.tsMs <= 180_000 &&
+      this.spxLatestBasis !== null
+    ) {
+      const synth = esEntry.price - this.spxLatestBasis;
+      if (synth > 0) candidates.push({ price: +synth.toFixed(2), tsMs: esEntry.tsMs });
+    }
+    const spyEntry = this.lastSpotByTicker.get('SPY');
+    if (
+      spyEntry &&
+      spyEntry.price > 0 &&
+      nowMs - spyEntry.tsMs <= 180_000 &&
+      this.spxLatestRatio !== null &&
+      this.spxLatestRatio > 0
+    ) {
+      const synth = spyEntry.price * this.spxLatestRatio;
+      if (synth > 0) candidates.push({ price: +synth.toFixed(2), tsMs: spyEntry.tsMs });
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => b.tsMs - a.tsMs);
+      const chosen = candidates[0]!.price;
+      this.latestSpxRefSpot = chosen;
+      this.latestSpxRefSpotAtMs = nowMs;
+      return chosen;
+    }
+
+    const exp = targetExpiry ?? win.activeSpxOptionExpiry ?? win.clock.dateStr;
+    if (exp && this.nbboBook.size >= 2) {
+      const byStrike = new Map<number, { call?: NbboQuote; put?: NbboQuote }>();
+      for (const q of this.nbboBook.values()) {
+        if (q.expiry !== exp || nowMs - q.recvTsMs > 180_000) continue;
+        if (!(q.bid > 0 && q.ask > 0 && q.ask >= q.bid && q.mid > 0)) continue;
+        const pair = byStrike.get(q.strike) ?? {};
+        if (q.right === 'CALL') pair.call = q;
+        else pair.put = q;
+        byStrike.set(q.strike, pair);
+      }
+      let bestDiff = Infinity;
+      let pcpSpot: number | null = null;
+      for (const [k, pair] of byStrike.entries()) {
+        if (!pair.call || !pair.put) continue;
+        const diff = Math.abs(pair.call.mid - pair.put.mid);
+        if (diff < bestDiff) {
+          const est = k + (pair.call.mid - pair.put.mid);
+          if (
+            Number.isFinite(est) &&
+            est > 0 &&
+            (!(this.spxPrevClose > 0) || Math.abs(est - this.spxPrevClose) / this.spxPrevClose <= 0.15)
+          ) {
+            bestDiff = diff;
+            pcpSpot = +est.toFixed(2);
+          }
+        }
+      }
+      if (pcpSpot !== null) {
+        this.latestSpxRefSpot = pcpSpot;
+        this.latestSpxRefSpotAtMs = nowMs;
+        return pcpSpot;
+      }
+    }
+
+    const fallback =
+      this.latestSpot && this.latestSpot > 0
+        ? this.latestSpot
+        : this.spxPrevClose > 0
+          ? this.spxPrevClose
+          : null;
+    if (fallback !== null) {
+      this.latestSpxRefSpot = fallback;
+      this.latestSpxRefSpotAtMs = nowMs;
+    }
+    return fallback;
   }
 
   private async ensureHiroHydrated(etDate: string): Promise<void> {
@@ -1234,8 +1410,9 @@ export class MarketCollectorDO {
 
   private buildStatusResponse(): CollectorStatusResponse {
     const now = Date.now();
-    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
-    this.resetDailyStatsIfNeeded(win.clock.dateStr);
+    const hasYhsKey = Boolean(this.yehangsheApiKey);
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs, hasYhsKey);
+    this.resetDailyStatsIfNeeded(win.clock.dateStr, win.activeSpxOptionExpiry);
     const doWideCap = this.checkDoWideSafetyCaps();
     const mode: CollectorStatusResponse['mode'] =
       now < this.forceWakeUntilMs
@@ -1251,7 +1428,7 @@ export class MarketCollectorDO {
       marketWindow: win.window,
       etDate: win.clock.dateStr,
       etTimeHms: win.clock.hms,
-      hasApiKey: Boolean(this.yehangsheApiKey),
+      hasApiKey: hasYhsKey,
       hasFutuOAuth: this.hasFutuOAuth,
       streamWsState: this.streamWsState,
       streamWsDetail: `${this.streamWsDetail} [${Math.round(this.streamEgressBytes / 1024)}KB v2-26c]`,
@@ -1268,7 +1445,7 @@ export class MarketCollectorDO {
       subscribedContractsCount: this.subscribedContracts.length,
       subscribedCenterStrike: this.subscribedCenterStrike,
       frontExpiry: this.frontExpiry,
-      latestSpot: this.latestSpot,
+      latestSpot: this.latestSpot ?? this.latestSpxRefSpot,
       lastEventTsMs: this.lastEventTsMs,
       lastRecvTsMs: this.lastRecvTsMs,
       lastBiTemporalLagMs:
@@ -1361,8 +1538,9 @@ export class MarketCollectorDO {
   private async ensureScheduleState(allowSleepTransition = true): Promise<void> {
     const now = Date.now();
     await this.reloadAccountConfig(false);
-    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
-    this.resetDailyStatsIfNeeded(win.clock.dateStr);
+    const hasYhsKey = Boolean(this.yehangsheApiKey);
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs, hasYhsKey);
+    this.resetDailyStatsIfNeeded(win.clock.dateStr, win.activeSpxOptionExpiry);
 
     const doCapReason = this.checkDoWideSafetyCaps();
     if (doCapReason) {
@@ -1390,18 +1568,30 @@ export class MarketCollectorDO {
       }
     }
 
-    const useYehangshe = win.isYehangsheHours || now < this.forceWakeUntilMs;
-    const useFutuOvernight = !useYehangshe && win.isFutuOvernight && this.hasFutuOAuth;
+    const wantYhsEquities = win.isYehangsheHours || now < this.forceWakeUntilMs;
+    const wantYhsOptions = win.isSpxOptionQuoteWindow && Boolean(win.activeSpxOptionExpiry);
+    const wantYhsStream = (wantYhsEquities || wantYhsOptions) && hasYhsKey;
+    const wantYhsFlow = (win.isYehangsheFlowWindow || now < this.forceWakeUntilMs) && hasYhsKey;
+    const wantFutuOvernight = win.isFutuOvernight && this.hasFutuOAuth;
 
-    if (!win.shouldBeAwake || (!useYehangshe && !useFutuOvernight)) {
+    if (
+      !win.shouldBeAwake ||
+      (!wantYhsStream && !wantYhsFlow && !wantFutuOvernight && !win.isYehangsheHours)
+    ) {
       if (allowSleepTransition) {
         await this.enterSleepMode(now, win.clock.dateStr);
       }
       return;
     }
 
-    await this.ensurePrevCloseAndSkewbotHydrated(win.clock.dateStr);
-    await this.ensureHiroHydrated(win.clock.dateStr);
+    if (win.activeSpxOptionExpiry) {
+      await this.ensurePrevCloseAndSkewbotHydrated(win.activeSpxOptionExpiry);
+    } else {
+      await this.ensurePrevCloseAndMappingsLoaded(win.clock.dateStr);
+    }
+    if (win.isRth || win.isSpxCurbWindow) {
+      await this.ensureHiroHydrated(win.clock.dateStr);
+    }
     this.startInMemoryIntervals();
 
     // Watchdog alarm every 60s keeps collector alive on Workers Paid without spin
@@ -1409,38 +1599,46 @@ export class MarketCollectorDO {
     this.nextAlarmMs = nextWatchdog;
     await this.ctx.storage.setAlarm(nextWatchdog);
 
-    if (useYehangshe) {
-      this.closeFutuWs('Yehangshe window active');
-      if (!this.yehangsheApiKey) {
-        if (!streamCapReason) {
-          this.streamWsState = 'paused-auth';
-          this.streamWsDetail = 'Missing Yehangshe API Key';
-        }
-        this.flowWsState = 'paused-auth';
-        this.flowWsDetail = 'Missing Yehangshe API Key';
-      } else {
-        if (!streamCapReason) {
-          if (!this.streamWs && now >= this.streamRetryAfterMs) {
-            void this.connectYehangsheStream(win.isRth, win.clock.dateStr);
-          } else if (this.streamWs && this.streamWsState === 'connected') {
-            this.syncYehangsheRthOptionSubscriptions(win.isRth, win.clock.dateStr);
-          }
-        }
-
-        if (win.isRth) {
-          if (!this.flowWs && now >= this.flowRetryAfterMs) {
-            void this.connectYehangsheFlow(win.clock.dateStr);
-          }
-        } else {
-          this.closeFlowWs('Outside 09:28-16:02 ET');
-        }
-      }
-    } else if (useFutuOvernight) {
-      this.closeStreamWs('Overnight window');
-      this.closeFlowWs('Overnight window');
+    if (wantFutuOvernight) {
       if (!this.futuWs && now >= this.futuRetryAfterMs) {
         void this.connectFutuOvernightWs();
       }
+    } else {
+      this.closeFutuWs('Outside overnight window');
+    }
+
+    if (!hasYhsKey) {
+      if ((wantYhsEquities || wantYhsOptions) && !streamCapReason) {
+        this.streamWsState = 'paused-auth';
+        this.streamWsDetail = 'Missing Yehangshe API Key';
+      }
+      if (win.isYehangsheFlowWindow || now < this.forceWakeUntilMs) {
+        this.flowWsState = 'paused-auth';
+        this.flowWsDetail = 'Missing Yehangshe API Key';
+      }
+      return;
+    }
+
+    if (wantYhsStream) {
+      if (!streamCapReason) {
+        if (!this.streamWs && now >= this.streamRetryAfterMs) {
+          void this.connectYehangsheStream(win);
+        } else if (this.streamWs && this.streamWsState === 'connected') {
+          this.syncYehangsheStreamSubscriptions(win, now);
+        }
+      }
+    } else {
+      this.closeStreamWs('Outside Yehangshe stream window');
+    }
+
+    if (wantYhsFlow) {
+      if (!this.flowWs && now >= this.flowRetryAfterMs) {
+        void this.connectYehangsheFlow(win.clock.dateStr);
+      } else {
+        this.flowSubEtDate = win.clock.dateStr;
+      }
+    } else {
+      this.closeFlowWs('Outside 07:28-17:02 ET Flow window');
     }
   }
 
@@ -1490,7 +1688,11 @@ export class MarketCollectorDO {
     this.closeFlowWs('Market closed / sleeping');
     this.closeFutuWs('Market closed / sleeping');
     await this.flushAll(true);
-    const wakeMs = computeNextCollectorWakeMs(nowMs, this.hasFutuOAuth);
+    const wakeMs = computeNextCollectorWakeMs(
+      nowMs,
+      this.hasFutuOAuth,
+      Boolean(this.yehangsheApiKey),
+    );
     this.nextAlarmMs = wakeMs;
     await this.ctx.storage.setAlarm(wakeMs);
     await this.ctx.storage.put('dailyStats', this.dailyStats);
@@ -1503,41 +1705,45 @@ export class MarketCollectorDO {
   }
 
   private reconnectActiveStreamsIfDue(now: number, win: UsMarketWindowState): void {
-    const useYehangshe = win.isYehangsheHours || now < this.forceWakeUntilMs;
-    const useFutuOvernight = !useYehangshe && win.isFutuOvernight && this.hasFutuOAuth;
+    const wantYhsEquities = win.isYehangsheHours || now < this.forceWakeUntilMs;
+    const wantYhsOptions = win.isSpxOptionQuoteWindow && Boolean(win.activeSpxOptionExpiry);
+    const wantYhsStream = (wantYhsEquities || wantYhsOptions) && Boolean(this.yehangsheApiKey);
+    const wantYhsFlow =
+      (win.isYehangsheFlowWindow || now < this.forceWakeUntilMs) && Boolean(this.yehangsheApiKey);
+    const wantFutuOvernight = win.isFutuOvernight && this.hasFutuOAuth;
 
-    if (useYehangshe) {
-      if (!this.yehangsheApiKey) return;
-      if (
-        !this.streamWs &&
-        !this.streamConnecting &&
-        !this.checkStreamEgressCap() &&
-        this.streamWsState !== 'paused-cap' &&
-        this.streamWsState !== 'paused-auth' &&
-        now >= this.streamRetryAfterMs
-      ) {
-        void this.connectYehangsheStream(win.isRth, win.clock.dateStr);
-      }
-      if (
-        win.isRth &&
-        !this.flowWs &&
-        !this.flowConnecting &&
-        this.flowWsState !== 'paused-cap' &&
-        this.flowWsState !== 'paused-auth' &&
-        now >= this.flowRetryAfterMs
-      ) {
-        void this.connectYehangsheFlow(win.clock.dateStr);
-      }
-    } else if (useFutuOvernight) {
-      if (
-        !this.futuWs &&
-        !this.futuConnecting &&
-        this.futuWsState !== 'paused-cap' &&
-        this.futuWsState !== 'paused-auth' &&
-        now >= this.futuRetryAfterMs
-      ) {
-        void this.connectFutuOvernightWs();
-      }
+    if (
+      wantYhsStream &&
+      !this.streamWs &&
+      !this.streamConnecting &&
+      !this.checkStreamEgressCap() &&
+      this.streamWsState !== 'paused-cap' &&
+      this.streamWsState !== 'paused-auth' &&
+      now >= this.streamRetryAfterMs
+    ) {
+      void this.connectYehangsheStream(win);
+    }
+
+    if (
+      wantYhsFlow &&
+      !this.flowWs &&
+      !this.flowConnecting &&
+      this.flowWsState !== 'paused-cap' &&
+      this.flowWsState !== 'paused-auth' &&
+      now >= this.flowRetryAfterMs
+    ) {
+      void this.connectYehangsheFlow(win.clock.dateStr);
+    }
+
+    if (
+      wantFutuOvernight &&
+      !this.futuWs &&
+      !this.futuConnecting &&
+      this.futuWsState !== 'paused-cap' &&
+      this.futuWsState !== 'paused-auth' &&
+      now >= this.futuRetryAfterMs
+    ) {
+      void this.connectFutuOvernightWs();
     }
   }
 
@@ -1588,7 +1794,7 @@ export class MarketCollectorDO {
     return { ws, acceptedViaFetch: false };
   }
 
-  private async connectYehangsheStream(isRth: boolean, etDate: string): Promise<void> {
+  private async connectYehangsheStream(win: UsMarketWindowState): Promise<void> {
     if (!this.yehangsheApiKey || this.streamWs || this.streamConnecting || this.checkStreamEgressCap()) {
       return;
     }
@@ -1598,10 +1804,15 @@ export class MarketCollectorDO {
     this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
 
     try {
-      if (isRth && (this.latestSpot === null || this.latestSpot <= 0)) {
+      const now = Date.now();
+      const wantsSpxOptions = win.isSpxOptionQuoteWindow && Boolean(win.activeSpxOptionExpiry);
+      if (wantsSpxOptions && this.resolveSpxReferenceSpot(now, win, win.activeSpxOptionExpiry) === null) {
         const spotSnap = await this.yehangshe.fetchIndexPriceNow(this.yehangsheApiKey, 'SPX').catch(() => null);
         if (spotSnap && spotSnap.price > 0) {
           this.latestSpot = spotSnap.price;
+          this.latestSpxCashTickAtMs = spotSnap.eventTsMs;
+          this.latestSpxRefSpot = spotSnap.price;
+          this.latestSpxRefSpotAtMs = spotSnap.recvTsMs;
           this.lastEventTsMs = spotSnap.eventTsMs;
           this.lastRecvTsMs = spotSnap.recvTsMs;
         }
@@ -1610,8 +1821,10 @@ export class MarketCollectorDO {
       const { ws, acceptedViaFetch } = await this.openAuthorizedOrTokenWs(YEHANGSHE_STREAM_HTTP, 'stream');
       this.streamWs = ws;
       this.streamReadyForSub = false;
-      this.streamSubIsRth = isRth;
-      this.streamSubEtDate = etDate;
+      this.streamEquitiesSubscribed = false;
+      this.streamSubIndexTickers = [];
+      this.streamSubStockTickers = [];
+      this.streamSubEtDate = win.clock.dateStr;
       this.streamConnectAttempt = 0;
 
       const onOpen = () => {
@@ -1647,6 +1860,9 @@ export class MarketCollectorDO {
         const closeEv = ev as CloseEvent;
         this.streamWs = null;
         this.streamReadyForSub = false;
+        this.streamEquitiesSubscribed = false;
+        this.streamSubIndexTickers = [];
+        this.streamSubStockTickers = [];
         this.subscribedContracts = [];
         this.subscribedCenterStrike = null;
         const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
@@ -1683,31 +1899,98 @@ export class MarketCollectorDO {
     }
   }
 
-  private sendYehangsheInitialSubscriptions(ws: WebSocket, isRth: boolean, etDate: string): void {
-    const wantsSpx = this.spotWatchlist.some((t) => t.toUpperCase() === 'SPX');
-    if (wantsSpx) {
-      ws.send(JSON.stringify({ type: 'subscribe', id: 'do-idx', channel: 'index-price', tickers: ['SPX'] }));
-    }
-
-    const stockTickers = this.spotWatchlist
-      .map((t) => t.trim().toUpperCase())
-      .filter((t) => t && t !== 'SPX' && t !== 'NDX');
-    if (stockTickers.length > 0) {
-      ws.send(JSON.stringify({ type: 'subscribe', id: 'do-eq', channel: 'stock-trades', tickers: stockTickers }));
-    }
-
+  private sendYehangsheInitialSubscriptions(
+    _ws: WebSocket,
+    win: UsMarketWindowState,
+    nowMs = Date.now(),
+  ): void {
+    this.streamEquitiesSubscribed = false;
+    this.streamSubIndexTickers = [];
+    this.streamSubStockTickers = [];
     this.subscribedContracts = [];
     this.subscribedCenterStrike = null;
-    if (isRth) {
-      this.syncYehangsheRthOptionSubscriptions(true, etDate);
-    }
+    this.syncYehangsheStreamSubscriptions(win, nowMs);
   }
 
-  private syncYehangsheRthOptionSubscriptions(isRth: boolean, etDate: string): void {
+  private syncYehangsheStreamSubscriptions(win: UsMarketWindowState, nowMs = Date.now()): void {
     const ws = this.streamWs;
     if (!ws || !this.streamReadyForSub || this.streamWsState !== 'connected') return;
 
-    if (!isRth) {
+    // 1. Equities & Cash Index (`stock-trades` + `index-price`) strictly during 04:00-20:05 ET
+    const wantEquities = win.isYehangsheHours || nowMs < this.forceWakeUntilMs;
+    const nextIndexTickers =
+      wantEquities && this.spotWatchlist.some((t) => t.toUpperCase() === 'SPX') ? ['SPX'] : [];
+    const nextStockTickers = wantEquities
+      ? this.spotWatchlist
+          .map((t) => t.trim().toUpperCase())
+          .filter((t) => t && t !== 'SPX' && t !== 'NDX')
+      : [];
+
+    const idxChanged =
+      nextIndexTickers.length !== this.streamSubIndexTickers.length ||
+      nextIndexTickers.some((t, i) => this.streamSubIndexTickers[i] !== t);
+    const eqChanged =
+      nextStockTickers.length !== this.streamSubStockTickers.length ||
+      nextStockTickers.some((t, i) => this.streamSubStockTickers[i] !== t);
+
+    try {
+      if (idxChanged) {
+        if (this.streamSubIndexTickers.length > 0) {
+          ws.send(
+            JSON.stringify({
+              type: 'unsubscribe',
+              id: 'do-idx-unsub',
+              channel: 'index-price',
+              tickers: this.streamSubIndexTickers,
+            }),
+          );
+        }
+        if (nextIndexTickers.length > 0) {
+          ws.send(
+            JSON.stringify({
+              type: 'subscribe',
+              id: 'do-idx',
+              channel: 'index-price',
+              tickers: nextIndexTickers,
+            }),
+          );
+        }
+        this.streamSubIndexTickers = nextIndexTickers;
+      }
+
+      if (eqChanged) {
+        if (this.streamSubStockTickers.length > 0) {
+          ws.send(
+            JSON.stringify({
+              type: 'unsubscribe',
+              id: 'do-eq-unsub',
+              channel: 'stock-trades',
+              tickers: this.streamSubStockTickers,
+            }),
+          );
+        }
+        if (nextStockTickers.length > 0) {
+          ws.send(
+            JSON.stringify({
+              type: 'subscribe',
+              id: 'do-eq',
+              channel: 'stock-trades',
+              tickers: nextStockTickers,
+            }),
+          );
+        }
+        this.streamSubStockTickers = nextStockTickers;
+      }
+      this.streamEquitiesSubscribed = nextIndexTickers.length > 0 || nextStockTickers.length > 0;
+    } catch {
+      return;
+    }
+
+    // 2. SPXW Option NBBO (`option-quotes`) during Cboe GTH Morning + RTH + Cboe Curb + GTH Night
+    const wantOptions = win.isSpxOptionQuoteWindow && Boolean(win.activeSpxOptionExpiry);
+    const targetExpiry = wantOptions ? win.activeSpxOptionExpiry! : null;
+
+    if (!wantOptions || !targetExpiry) {
       if (this.subscribedContracts.length > 0) {
         try {
           ws.send(
@@ -1725,14 +2008,24 @@ export class MarketCollectorDO {
         this.subscribedCenterStrike = null;
       }
       this.nbboBook.clear();
+      this.nbboLastArchived.clear();
       return;
     }
 
-    const spot = this.latestSpot;
+    if (this.frontExpiry && this.frontExpiry !== targetExpiry) {
+      for (const [occ, q] of this.nbboBook.entries()) {
+        if (q.expiry !== targetExpiry) {
+          this.nbboBook.delete(occ);
+          this.nbboLastArchived.delete(occ);
+        }
+      }
+    }
+
+    const spot = this.resolveSpxReferenceSpot(nowMs, win, targetExpiry);
     if (!spot || !(spot > 0)) return;
     const center = Math.round(spot / 5) * 5;
     if (
-      this.frontExpiry === etDate &&
+      this.frontExpiry === targetExpiry &&
       this.subscribedCenterStrike !== null &&
       Math.abs(center - this.subscribedCenterStrike) < 10 &&
       this.subscribedContracts.length > 0
@@ -1740,7 +2033,7 @@ export class MarketCollectorDO {
       return;
     }
 
-    const nextContracts = buildSpxw0dteContracts(etDate, center, 14);
+    const nextContracts = buildSpxw0dteContracts(targetExpiry, center, 14);
     const prevSet = new Set(this.subscribedContracts);
     const nextSet = new Set(nextContracts);
     const toUnsub = this.subscribedContracts.filter((c) => !nextSet.has(c));
@@ -1771,7 +2064,7 @@ export class MarketCollectorDO {
           }),
         );
       }
-      this.frontExpiry = etDate;
+      this.frontExpiry = targetExpiry;
       this.subscribedCenterStrike = center;
       this.subscribedContracts = nextContracts;
     } catch {
@@ -1795,8 +2088,13 @@ export class MarketCollectorDO {
       this.streamWsState = 'connected';
       this.streamWsDetail = 'Connected /v1/stream';
       this.barAggregator.markConnected(recvTsMs);
-      const win = getUsMarketWindowState(recvTsMs, this.hasFutuOAuth, this.forceWakeUntilMs);
-      this.sendYehangsheInitialSubscriptions(ws, win.isRth || this.streamSubIsRth, win.clock.dateStr || this.streamSubEtDate);
+      const win = getUsMarketWindowState(
+        recvTsMs,
+        this.hasFutuOAuth,
+        this.forceWakeUntilMs,
+        Boolean(this.yehangsheApiKey),
+      );
+      this.sendYehangsheInitialSubscriptions(ws, win, recvTsMs);
       this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
       return;
     }
@@ -1849,6 +2147,11 @@ export class MarketCollectorDO {
         const eventTsMs = normalizeWsEventTimeMs(row.as_of ?? msg.ts ?? msg.timestamp, recvTsMs);
         if (ticker === 'SPX') {
           this.latestSpot = price;
+          this.latestSpxCashTickAtMs = eventTsMs;
+          if (recvTsMs - eventTsMs <= 120_000) {
+            this.latestSpxRefSpot = price;
+            this.latestSpxRefSpotAtMs = recvTsMs;
+          }
         }
         this.ingestPriceTick(
           toChartSymbolFromTicker(ticker) ?? 'US..SPX',
@@ -1884,6 +2187,10 @@ export class MarketCollectorDO {
         const bidSize = Math.max(0, Number(row.bid_size ?? 0) || 0);
         const askSize = Math.max(0, Number(row.ask_size ?? 0) || 0);
         const eventTsMs = normalizeWsEventTimeMs(row.quoted_at ?? msg.ts ?? msg.timestamp, recvTsMs);
+        const spotAtRecv =
+          (this.latestSpxRefSpot && recvTsMs - this.latestSpxRefSpotAtMs <= 180_000
+            ? this.latestSpxRefSpot
+            : this.latestSpot) ?? undefined;
 
         this.lastEventTsMs = eventTsMs;
         this.lastRecvTsMs = recvTsMs;
@@ -1899,7 +2206,7 @@ export class MarketCollectorDO {
           askSize,
           eventTsMs,
           recvTsMs,
-          spotAtRecv: this.latestSpot ?? undefined,
+          spotAtRecv,
         });
         const prevArch = this.nbboLastArchived.get(parsed.occNoPrefix);
         const priceChanged = !prevArch || prevArch.bid !== bid || prevArch.ask !== ask;
@@ -1973,6 +2280,20 @@ export class MarketCollectorDO {
     const cleanTicker = ticker.trim().toUpperCase();
     if (cleanTicker && price > 0) {
       this.lastSpotByTicker.set(cleanTicker, { price, tsMs: recvTsMs });
+      const cashStale =
+        this.latestSpxCashTickAtMs === 0 || recvTsMs - this.latestSpxCashTickAtMs > 120_000;
+      if (cashStale) {
+        if (cleanTicker === 'SPY' && this.spxLatestRatio && this.spxLatestRatio > 0) {
+          this.latestSpxRefSpot = +(price * this.spxLatestRatio).toFixed(2);
+          this.latestSpxRefSpotAtMs = recvTsMs;
+        } else if (
+          (cleanTicker === 'ESMAIN' || cleanTicker === 'ES') &&
+          this.spxLatestBasis !== null
+        ) {
+          this.latestSpxRefSpot = +(price - this.spxLatestBasis).toFixed(2);
+          this.latestSpxRefSpotAtMs = recvTsMs;
+        }
+      }
     }
 
     const lastSent = this.lastTickBroadcastAt.get(symbol) ?? 0;
@@ -2118,9 +2439,16 @@ export class MarketCollectorDO {
         : [];
 
     const activeDate = this.flowSubEtDate || formatEtDate(recvTsMs);
+    const analyticsExpiry = this.frontExpiry || activeDate;
+    const batchWin = getUsMarketWindowState(
+      recvTsMs,
+      this.hasFutuOAuth,
+      this.forceWakeUntilMs,
+      Boolean(this.yehangsheApiKey),
+    );
     for (const row of rows) {
       if (!row || typeof row !== 'object') continue;
-      const classified = classifyYehangsheFlowRow(row, activeDate, this.subscribedFlowWatchedSet);
+      const classified = classifyYehangsheFlowRow(row, analyticsExpiry, this.subscribedFlowWatchedSet);
       if (!classified.watched) continue;
 
       const prem = Number(row.premium_usd ?? 0);
@@ -2239,12 +2567,11 @@ export class MarketCollectorDO {
         }
       }
 
-      // Ingest ALL SPX/SPXW options flow (0DTE + Rest, order + package) into daily causal HIRO accumulator
-      if (classified.archiveTicker === 'SPX' && isRthEtTimestamp(eventTsMs)) {
+      // Ingest ALL SPX/SPXW options flow (0DTE + Rest, order + package) across RTH + Curb (09:30–17:00 ET)
+      if (classified.archiveTicker === 'SPX' && isSpxFlowSessionEtTimestamp(eventTsMs)) {
         const spotForHiro =
-          this.latestSpot && this.latestSpot > 0
-            ? this.latestSpot
-            : (this.lastSpotByTicker.get('SPX')?.price ?? 0);
+          this.resolveSpxReferenceSpot(recvTsMs, batchWin) ??
+          (Number(row.underlying_price_usd ?? 0) || (this.lastSpotByTicker.get('SPX')?.price ?? 0));
         if (spotForHiro > 0) {
           if (!this.hiroAccumulator || this.hiroSessionDate !== activeDate) {
             this.hiroSessionDate = activeDate;
@@ -2622,6 +2949,10 @@ export class MarketCollectorDO {
       }
       this.streamWs = null;
     }
+    this.streamReadyForSub = false;
+    this.streamEquitiesSubscribed = false;
+    this.streamSubIndexTickers = [];
+    this.streamSubStockTickers = [];
     this.subscribedContracts = [];
     this.subscribedCenterStrike = null;
     if (this.streamWsState !== 'paused-cap' && this.streamWsState !== 'paused-auth') {
@@ -2663,7 +2994,8 @@ export class MarketCollectorDO {
 
   private async onFast5sTick(): Promise<void> {
     const now = Date.now();
-    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
+    const hasYhsKey = Boolean(this.yehangsheApiKey);
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs, hasYhsKey);
     if (!win.shouldBeAwake || this.checkDoWideSafetyCaps()) {
       await this.ensureScheduleState(true);
       return;
@@ -2687,65 +3019,67 @@ export class MarketCollectorDO {
       void this.syncFutuRestIfDue(now, win, false);
     }
 
-    if (
-      win.isYehangsheHours &&
-      win.isRth &&
-      !streamCapReason &&
-      this.streamWsState === 'connected'
-    ) {
-      this.syncYehangsheRthOptionSubscriptions(true, win.clock.dateStr);
+    if (!streamCapReason && this.streamWsState === 'connected') {
+      this.syncYehangsheStreamSubscriptions(win, now);
     }
 
-    if (!win.isRth || !(this.latestSpot && this.latestSpot > 0)) {
+    const spxRefSpot = this.resolveSpxReferenceSpot(now, win);
+    if (!spxRefSpot || !(spxRefSpot > 0)) {
       return;
     }
 
-    await this.ensureHiroHydrated(win.clock.dateStr);
-    if (this.hiroAccumulator && (this.hiroAccumulator.hasEvents() || this.latestHiroPoint)) {
-      const hiroPoint = this.hiroAccumulator.snapshot(now, {
-        spot: this.latestSpot,
-        impliedForward: this.latestSkewbotFrame?.latestPoint?.impliedForward ?? null,
-        atmIv: this.latestSkewbotFrame?.latestPoint?.atmStraddleIv ?? null,
-        netGexUsd: this.latestSpxNetGexUsd !== 0 ? this.latestSpxNetGexUsd : null,
-        eventTimeMs: this.lastEventTsMs ?? now,
-      });
-      this.latestHiroPoint = hiroPoint;
-      this.lastHiroAtMs = now;
-      this.pendingD1Hiro.push({
-        ticker: 'SPX',
-        sessionDate: win.clock.dateStr,
-        timeSec: Math.floor(hiroPoint.timeMs / 1000),
-        spot: hiroPoint.spot,
-        hiroAll: hiroPoint.hiroAll,
-        hiro0dte: hiroPoint.hiro0dte,
-        payloadJson: JSON.stringify(hiroPoint),
-        source: 'do-flow',
-        eventTsMs: hiroPoint.eventTimeMs,
-        recvTsMs: now,
-      });
-      this.broadcast('hiro', {
-        type: 'hiro',
-        ticker: 'SPX',
-        sessionDate: win.clock.dateStr,
-        point: hiroPoint,
-        eventTsMs: hiroPoint.eventTimeMs,
-        recvTsMs: now,
-      });
+    // 1. Causal SPX HIRO across RTH (09:30–16:00 ET) + Cboe Curb (16:00–17:00 ET)
+    if (win.isRth || win.isSpxCurbWindow) {
+      await this.ensureHiroHydrated(win.clock.dateStr);
+      if (this.hiroAccumulator && (this.hiroAccumulator.hasEvents() || this.latestHiroPoint)) {
+        const hiroPoint = this.hiroAccumulator.snapshot(now, {
+          spot: spxRefSpot,
+          impliedForward: this.latestSkewbotFrame?.latestPoint?.impliedForward ?? null,
+          atmIv: this.latestSkewbotFrame?.latestPoint?.atmStraddleIv ?? null,
+          netGexUsd: this.latestSpxNetGexUsd !== 0 ? this.latestSpxNetGexUsd : null,
+          eventTimeMs: this.lastEventTsMs ?? now,
+        });
+        this.latestHiroPoint = hiroPoint;
+        this.lastHiroAtMs = now;
+        this.pendingD1Hiro.push({
+          ticker: 'SPX',
+          sessionDate: win.clock.dateStr,
+          timeSec: Math.floor(hiroPoint.timeMs / 1000),
+          spot: hiroPoint.spot,
+          hiroAll: hiroPoint.hiroAll,
+          hiro0dte: hiroPoint.hiro0dte,
+          payloadJson: JSON.stringify(hiroPoint),
+          source: 'do-flow',
+          eventTsMs: hiroPoint.eventTimeMs,
+          recvTsMs: now,
+        });
+        this.broadcast('hiro', {
+          type: 'hiro',
+          ticker: 'SPX',
+          sessionDate: win.clock.dateStr,
+          point: hiroPoint,
+          eventTsMs: hiroPoint.eventTimeMs,
+          recvTsMs: now,
+        });
+      }
     }
 
-    if (this.nbboBook.size < 6) {
+    // 2. Live 5s Skewbot across GTH Morning + RTH + Cboe Curb + GTH Night
+    const expiry = win.activeSpxOptionExpiry;
+    if (!win.isSpxOptionQuoteWindow || !expiry || this.nbboBook.size < 6) {
       return;
     }
 
-    await this.ensurePrevCloseAndSkewbotHydrated(win.clock.dateStr);
-    const session = this.skewbotSession ?? createEmptySessionState(win.clock.dateStr, win.clock.dateStr);
+    await this.ensurePrevCloseAndSkewbotHydrated(expiry);
+    const session = this.skewbotSession ?? createEmptySessionState(expiry, expiry);
     this.skewbotSession = session;
 
-    const spot = this.latestSpot;
-    const expiry = win.clock.dateStr;
+    const spot = this.resolveSpxReferenceSpot(now, win, expiry) ?? spxRefSpot;
     const contracts: SkewbotOptionContract[] = [];
     let latestNbboEventMs = now;
-    let latestNbboRecvMs = now;
+    let latestNbboRecvMs = 0;
+    const maxQuoteAgeMs = win.isRth ? 45_000 : 180_000;
+    const spotDriftAgeMs = win.isRth ? 8_000 : 20_000;
 
     const activeSubSet =
       this.subscribedContracts.length > 0 ? new Set(this.subscribedContracts) : null;
@@ -2754,10 +3088,10 @@ export class MarketCollectorDO {
       if (q.expiry !== expiry) continue;
       if (activeSubSet && !activeSubSet.has(q.occNoPrefix)) continue;
       const quoteAgeMs = now - q.recvTsMs;
-      if (quoteAgeMs > 45_000) continue;
+      if (quoteAgeMs > maxQuoteAgeMs) continue;
       if (
         q.spotAtRecv !== undefined &&
-        quoteAgeMs > 8_000 &&
+        quoteAgeMs > spotDriftAgeMs &&
         Math.abs(spot - q.spotAtRecv) > 4
       ) {
         continue;
@@ -2789,6 +3123,16 @@ export class MarketCollectorDO {
     }
 
     if (contracts.length < 6) return;
+    if (latestNbboRecvMs === 0) latestNbboRecvMs = now;
+    if (
+      !win.isRth &&
+      latestNbboRecvMs <= this.lastSkewbotNbboRecvMs &&
+      this.lastSkewbotAtMs !== null &&
+      now - this.lastSkewbotAtMs < 30_000
+    ) {
+      return;
+    }
+    this.lastSkewbotNbboRecvMs = latestNbboRecvMs;
 
     // Aggregate 60s FlowWindow for Taker / Txn Flex
     const flowCutoff = now - 60_000;
@@ -2894,7 +3238,7 @@ export class MarketCollectorDO {
     const pt = frame.latestPoint;
     const payloadJson = JSON.stringify(pt);
     const stored: StoredSkewbotPoint = {
-      sessionDate: win.clock.dateStr,
+      sessionDate: expiry,
       frontExpiry: expiry,
       timeSec: Math.floor(pt.timeMs / 1000),
       spot: pt.spot,
@@ -2918,15 +3262,15 @@ export class MarketCollectorDO {
 
     this.broadcast('skewbot', {
       type: 'skewbot',
-      sessionDate: win.clock.dateStr,
+      sessionDate: expiry,
       frontExpiry: expiry,
       frame,
       eventTsMs: stored.eventTsMs,
       recvTsMs: now,
     });
 
-    // Update Flow Pulse generations when flow events accumulated
-    if (this.flowEventsSinceLastGen > 0 || this.flowPulseGenerations.length > 0) {
+    // Update Flow Pulse generations during RTH when 0DTE flow events accumulated
+    if (win.isRth && (this.flowEventsSinceLastGen > 0 || this.flowPulseGenerations.length > 0)) {
       this.flowEventsSinceLastGen = 0;
       const strikes: FlowStrikeRecord[] = Array.from(this.cumFlowByContract.values()).map((s) => ({
         strike: s.strike,
@@ -3010,7 +3354,12 @@ export class MarketCollectorDO {
 
   private async flushD1Batches(): Promise<void> {
     const now = Date.now();
-    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
+    const win = getUsMarketWindowState(
+      now,
+      this.hasFutuOAuth,
+      this.forceWakeUntilMs,
+      Boolean(this.yehangsheApiKey),
+    );
     const barPrefix = win.isFutuOvernight && !win.isYehangsheHours ? 'futu-ws-1m' : 'yehangshe-ws-1m';
 
     const closed = this.barAggregator.flushExpired(now);
@@ -3243,7 +3592,13 @@ export class MarketCollectorDO {
       if (forceDisconnect) {
         const remaining = this.barAggregator.flushAllOnDisconnect(Date.now());
         if (remaining.length > 0) {
-          const win = getUsMarketWindowState(Date.now(), this.hasFutuOAuth, this.forceWakeUntilMs);
+          const nowFlush = Date.now();
+          const win = getUsMarketWindowState(
+            nowFlush,
+            this.hasFutuOAuth,
+            this.forceWakeUntilMs,
+            Boolean(this.yehangsheApiKey),
+          );
           const barPrefix =
             win.isFutuOvernight && !win.isYehangsheHours ? 'futu-ws-1m' : 'yehangshe-ws-1m';
           await this.persistAggregatedBars(remaining, barPrefix);
@@ -3331,6 +3686,18 @@ export class MarketCollectorDO {
         if (res.rateLimited) rateLimited = true;
         if (res.authError) authError = res.authError;
         errors.push(...res.errors);
+
+        if (res.syncedSymbols.includes('US.ESmain')) {
+          const esEntry = this.lastSpotByTicker.get('ESmain');
+          if (!esEntry || Date.now() - esEntry.tsMs > 180_000) {
+            const esBars = await this.store.getLatestBars('US.ESmain', 1, 1).catch(() => []);
+            const latestEs = esBars[esBars.length - 1];
+            const barTsMs = latestEs ? latestEs.time * 1000 : 0;
+            if (latestEs && latestEs.close > 0 && Date.now() - barTsMs <= 15 * 60_000) {
+              this.lastSpotByTicker.set('ESmain', { price: latestEs.close, tsMs: barTsMs });
+            }
+          }
+        }
       }
 
       if (includeOvernightStocks && !rateLimited && !authError) {
@@ -3377,6 +3744,10 @@ export class MarketCollectorDO {
         if (eodRes.authError) authError = eodRes.authError;
         errors.push(...eodRes.errors);
         eodRanOk = !eodRes.rateLimited && !eodRes.authError && eodRes.errors.length === 0;
+        if (eodRanOk) {
+          this.prevCloseLoadedDate = '';
+          await this.ensurePrevCloseAndMappingsLoaded(win.clock.dateStr);
+        }
       }
 
       if (errors.length > 0) {
@@ -3425,11 +3796,12 @@ export class MarketCollectorDO {
 
   private async onSlow60sTick(forceFutuSync = false): Promise<void> {
     const now = Date.now();
-    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs);
-    this.resetDailyStatsIfNeeded(win.clock.dateStr);
+    const hasYhsKey = Boolean(this.yehangsheApiKey);
+    const win = getUsMarketWindowState(now, this.hasFutuOAuth, this.forceWakeUntilMs, hasYhsKey);
+    this.resetDailyStatsIfNeeded(win.clock.dateStr, win.activeSpxOptionExpiry);
 
-    if (win.isRth) {
-      await this.recordAtmStraddleMinute(now, win.clock.dateStr);
+    if (win.isSpxOptionQuoteWindow || win.isYehangsheFlowWindow) {
+      await this.recordAtmStraddleMinute(now, win.clock.dateStr, win);
     }
     const hasHeatmapOrMarketKey = Boolean(this.yehangsheHeatmapKey || this.yehangsheApiKey);
     if (win.isHeatmapWindow && hasHeatmapOrMarketKey) {
@@ -3458,15 +3830,17 @@ export class MarketCollectorDO {
 
   private computePrimarySpxNbboStraddle(
     nowMs: number,
-    etDate: string,
+    expiryDate: string,
     minSec: number,
+    refSpot: number | null,
+    maxQuoteAgeMs = 120_000,
   ): AtmStraddlePoint | null {
-    const spot = this.latestSpot;
+    const spot = refSpot ?? this.latestSpot;
     if (!spot || !(spot > 0) || this.nbboBook.size < 2) return null;
 
     const byStrike = new Map<number, { call?: NbboQuote; put?: NbboQuote }>();
     for (const q of this.nbboBook.values()) {
-      if (q.expiry !== etDate || nowMs - q.recvTsMs > 120_000) continue;
+      if (q.expiry !== expiryDate || nowMs - q.recvTsMs > maxQuoteAgeMs) continue;
       if (!(q.bid > 0 && q.ask > 0 && q.mid > 0)) continue;
       const entry = byStrike.get(q.strike) ?? {};
       if (q.right === 'CALL') entry.call = q;
@@ -3490,13 +3864,13 @@ export class MarketCollectorDO {
     }
     if (!bestCall || !bestPut || bestDist > 25) return null;
 
-    const tYears = expiryToYears(etDate, nowMs, 0);
+    const tYears = expiryToYears(expiryDate, nowMs, 0);
     const callIv = solveImpliedVol(bestCall.mid, spot, bestStrike, tYears, 'CALL');
     const putIv = solveImpliedVol(bestPut.mid, spot, bestStrike, tYears, 'PUT');
     return {
       ticker: 'SPX',
       timeSec: minSec,
-      sessionDate: etDate,
+      sessionDate: expiryDate,
       strike: bestStrike,
       spot,
       callPrice: bestCall.mid,
@@ -3510,7 +3884,11 @@ export class MarketCollectorDO {
     };
   }
 
-  private async recordAtmStraddleMinute(nowMs: number, etDate: string): Promise<void> {
+  private async recordAtmStraddleMinute(
+    nowMs: number,
+    etDate: string,
+    win?: UsMarketWindowState,
+  ): Promise<void> {
     const minSec = Math.floor(nowMs / 60_000) * 60;
 
     // Prune stale flowNbboBook entries (>240s) so DO memory stays strictly bounded
@@ -3537,18 +3915,38 @@ export class MarketCollectorDO {
     }
 
     const pointsToWrite: AtmStraddlePoint[] = [];
+    const recordSpx = win
+      ? win.isSpxOptionQuoteWindow && Boolean(win.activeSpxOptionExpiry)
+      : true;
+    const spxTargetExpiry = win?.activeSpxOptionExpiry ?? etDate;
+    const recordFlowTickers = win ? win.isYehangsheFlowWindow : true;
 
-    if ((this.lastStraddleMinuteByTicker.get('SPX') ?? 0) < minSec && this.lastStraddleMinuteSec < minSec) {
+    if (
+      recordSpx &&
+      (this.lastStraddleMinuteByTicker.get('SPX') ?? 0) < minSec &&
+      this.lastStraddleMinuteSec < minSec
+    ) {
+      const resolvedSpxSpot = win
+        ? this.resolveSpxReferenceSpot(nowMs, win, spxTargetExpiry)
+        : this.latestSpot;
       const spxSpotEntry = this.lastSpotByTicker.get('SPX');
       const freshSpxSpot =
-        spxSpotEntry && spxSpotEntry.price > 0 && nowMs - spxSpotEntry.tsMs <= 180_000
-          ? spxSpotEntry.price
-          : null;
+        resolvedSpxSpot && resolvedSpxSpot > 0
+          ? resolvedSpxSpot
+          : spxSpotEntry && spxSpotEntry.price > 0 && nowMs - spxSpotEntry.tsMs <= 180_000
+            ? spxSpotEntry.price
+            : null;
       const spxPoint =
-        this.computePrimarySpxNbboStraddle(nowMs, etDate, minSec) ??
+        this.computePrimarySpxNbboStraddle(
+          nowMs,
+          spxTargetExpiry,
+          minSec,
+          freshSpxSpot,
+          win?.isRth ?? true ? 120_000 : 180_000,
+        ) ??
         computeAtmStraddleFromFlowQuotes({
           ticker: 'SPX',
-          etDate,
+          etDate: spxTargetExpiry,
           nowMs,
           minSec,
           quotes: this.flowNbboBook.get('SPX')?.values() ?? [],
@@ -3565,32 +3963,34 @@ export class MarketCollectorDO {
       }
     }
 
-    for (const tk of targets) {
-      if (tk === 'SPX') continue;
-      if ((this.lastStraddleMinuteByTicker.get(tk) ?? 0) >= minSec) continue;
-      const tBook = this.flowNbboBook.get(tk);
-      if (!tBook || tBook.size < 2) continue;
-      const spotEntry = this.lastSpotByTicker.get(tk);
-      const freshSpot =
-        spotEntry && spotEntry.price > 0 && nowMs - spotEntry.tsMs <= 180_000
-          ? spotEntry.price
-          : null;
-      const point = computeAtmStraddleFromFlowQuotes({
-        ticker: tk,
-        etDate,
-        nowMs,
-        minSec,
-        quotes: tBook.values(),
-        latestSpot: freshSpot,
-        requireExact0dte: false,
-        maxQuoteAgeMs: 180_000,
-        maxPairTimeGapMs: 180_000,
-        maxSpotDriftPct: 0.0035,
-        maxAtmDistPct: 0.03,
-      });
-      if (point) {
-        this.lastStraddleMinuteByTicker.set(tk, minSec);
-        pointsToWrite.push(point);
+    if (recordFlowTickers) {
+      for (const tk of targets) {
+        if (tk === 'SPX') continue;
+        if ((this.lastStraddleMinuteByTicker.get(tk) ?? 0) >= minSec) continue;
+        const tBook = this.flowNbboBook.get(tk);
+        if (!tBook || tBook.size < 2) continue;
+        const spotEntry = this.lastSpotByTicker.get(tk);
+        const freshSpot =
+          spotEntry && spotEntry.price > 0 && nowMs - spotEntry.tsMs <= 180_000
+            ? spotEntry.price
+            : null;
+        const point = computeAtmStraddleFromFlowQuotes({
+          ticker: tk,
+          etDate,
+          nowMs,
+          minSec,
+          quotes: tBook.values(),
+          latestSpot: freshSpot,
+          requireExact0dte: false,
+          maxQuoteAgeMs: 180_000,
+          maxPairTimeGapMs: 180_000,
+          maxSpotDriftPct: 0.0035,
+          maxAtmDistPct: 0.03,
+        });
+        if (point) {
+          this.lastStraddleMinuteByTicker.set(tk, minSec);
+          pointsToWrite.push(point);
+        }
       }
     }
 
@@ -3928,9 +4328,9 @@ export class MarketCollectorDO {
       return Response.json({
         ok: true,
         frame: this.latestSkewbotFrame,
-        sessionDate: this.skewbotSession?.sessionDate ?? formatEtDate(Date.now()),
+        sessionDate: this.skewbotSession?.sessionDate ?? this.frontExpiry ?? formatEtDate(Date.now()),
         frontExpiry: this.frontExpiry ?? formatEtDate(Date.now()),
-        latestSpot: this.latestSpot,
+        latestSpot: this.latestSpot ?? this.latestSpxRefSpot,
         nbboCount: this.nbboBook.size,
         updatedAtMs: this.lastSkewbotAtMs,
         status: this.buildStatusResponse(),
@@ -3943,7 +4343,7 @@ export class MarketCollectorDO {
         ticker: 'SPX',
         sessionDate: this.hiroSessionDate || formatEtDate(Date.now()),
         point: this.latestHiroPoint,
-        latestSpot: this.latestSpot,
+        latestSpot: this.latestSpot ?? this.latestSpxRefSpot,
         updatedAtMs: this.lastHiroAtMs,
         status: this.buildStatusResponse(),
       });

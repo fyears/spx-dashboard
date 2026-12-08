@@ -2,6 +2,28 @@ import { isUsTradingDayStr } from '../shared/usHolidays.ts';
 
 export type UsMarketWindowKind = 'RTH' | 'EXTENDED' | 'OVERNIGHT' | 'CLOSED';
 
+// Code-embedded single source of truth for Cloudflare Cron & Durable Object activation cadence.
+// Keep aligned with `wrangler.example.toml` / local `wrangler.toml` (`crons = ["*/15 * * * *"]`)
+// and `docs/03-data-pipeline-storage-cost.md`.
+export const COLLECTOR_SCHEDULE_SPEC = {
+  cloudflareCron: '*/15 * * * *',
+  doWatchdogIntervalMs: 60_000,
+  doWakeEtTimes: ['04:00', '07:28', '19:58', '20:06', '20:13'] as const,
+  r2D1ExportCronUtcMinute: 15,
+  r2D1EodFinalizeEtTime: '20:30',
+  windowsEt: {
+    yhsEquities: 'Mon-Fri 04:00-20:05 ET (stock-trades, index-price)',
+    rth: 'Mon-Fri 09:28-16:02 ET (cash index + 0DTE SPXW + Flow Pulse)',
+    spxGthMorning: 'Mon-Fri 00:00-09:16 ET (SPXW Cboe GTH NBBO + Skewbot + Straddle)',
+    spxGthNight: 'Sun-Thu 20:13-23:59 ET pre-trading eve (SPXW Cboe GTH next-day expiry)',
+    spxCurb: 'Mon-Fri 16:03-17:02 ET (Cboe Curb rolled next-day SPXW + SPX Flow HIRO)',
+    yhsFlow: 'Mon-Fri 07:28-17:02 ET (/v1/flow/stream: 07:30 ETF pre, RTH, 16:00-17:00 Curb)',
+    heatmap: 'Mon-Fri 09:31-16:15 ET (RTH-only 5m Heatmap & Open/Close GEX)',
+    futuOvernight: 'Sun-Thu 19:58-04:02 ET (!isYehangsheHours, runs concurrently with SPXW GTH)',
+    cmeFutures: 'Sun 18:00-Fri 17:24 ET (daily 17:25-17:59 ET maintenance halt)',
+  },
+} as const;
+
 export interface EtClockSnapshot {
   dateStr: string;
   prevDateStr: string;
@@ -23,6 +45,20 @@ export interface UsMarketWindowState {
   isYehangsheHours: boolean;
   /** US regular cash & SPXW 0DTE option session: Mon-Fri 09:28..16:02 ET */
   isRth: boolean;
+  /** Cboe GTH morning session: Mon-Fri 00:00..09:16 ET (trading days) */
+  isSpxGthMorning: boolean;
+  /** Cboe GTH night session: Sun-Thu 20:13..23:59 ET when next calendar day is a trading day */
+  isSpxGthNight: boolean;
+  /** True during Cboe GTH morning or night sessions */
+  isSpxGthWindow: boolean;
+  /** Cboe Curb post-close session: Mon-Fri 16:03..17:02 ET (uses next trading day expiry) */
+  isSpxCurbWindow: boolean;
+  /** True whenever SPXW option-quotes stream is active (GTH Morning + RTH + Curb + GTH Night) */
+  isSpxOptionQuoteWindow: boolean;
+  /** Active SPXW front expiry ISO date for option-quotes / Skewbot / SPX straddle, or null when closed */
+  activeSpxOptionExpiry: string | null;
+  /** Yehangshe /v1/flow/stream window: Mon-Fri 07:28..17:02 ET (ETF pre-market 07:30 + RTH + 17:00 Curb) */
+  isYehangsheFlowWindow: boolean;
   /** Yehangshe 5m Heatmap & Opening/Closing Dealer GEX window: Mon-Fri 09:31..16:15 ET */
   isHeatmapWindow: boolean;
   /** Blue Ocean / Futu overnight session: Sun 19:58..Mon 04:02 .. Fri 04:02 ET (skip holidays) */
@@ -47,6 +83,17 @@ function addCalendarDays(dateStr: string, delta: number): string {
   const dt = new Date(Date.UTC(y!, m! - 1, d!));
   dt.setUTCDate(dt.getUTCDate() + delta);
   return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Returns the next US equity/option trading day strictly after `dateStr` (skipping weekends and US holidays).
+ */
+export function getNextUsTradingDayStr(dateStr: string): string {
+  for (let offset = 1; offset <= 10; offset++) {
+    const candidate = addCalendarDays(dateStr, offset);
+    if (isUsTradingDayStr(candidate)) return candidate;
+  }
+  return addCalendarDays(dateStr, 1);
 }
 
 export function getEtClockSnapshot(nowMs = Date.now()): EtClockSnapshot {
@@ -102,30 +149,57 @@ export function getUsMarketWindowState(
   nowMs = Date.now(),
   hasFutuOAuth = false,
   forceWakeUntilMs = 0,
+  hasYehangsheKey = true,
 ): UsMarketWindowState {
   const clock = getEtClockSnapshot(nowMs);
-  const { mins, isTradingDay, isNextTradingDay } = clock;
+  const { dateStr, nextDateStr, mins, isTradingDay, isNextTradingDay } = clock;
 
   const isYehangsheHours = isTradingDay && mins >= 4 * 60 && mins <= 20 * 60 + 5;
   const isRth = isTradingDay && mins >= 9 * 60 + 28 && mins <= 16 * 60 + 2;
+  const isSpxGthMorning = isTradingDay && mins < 9 * 60 + 17;
+  const isSpxGthNight = isNextTradingDay && mins >= 20 * 60 + 13;
+  const isSpxGthWindow = isSpxGthMorning || isSpxGthNight;
+  const isSpxCurbWindow = isTradingDay && mins >= 16 * 60 + 3 && mins <= 17 * 60 + 2;
+  const isSpxOptionQuoteWindow = (isTradingDay && mins <= 17 * 60 + 2) || isSpxGthNight;
+  const isYehangsheFlowWindow = isTradingDay && mins >= 7 * 60 + 28 && mins <= 17 * 60 + 2;
   const isHeatmapWindow = isTradingDay && mins >= 9 * 60 + 31 && mins <= 16 * 60 + 15;
   const isOvernightMorning = isTradingDay && mins < 4 * 60 + 2;
   const isOvernightNight = isNextTradingDay && mins >= 19 * 60 + 58;
   const isFutuOvernight = !isYehangsheHours && (isOvernightMorning || isOvernightNight);
 
+  let activeSpxOptionExpiry: string | null = null;
+  if (isTradingDay && mins <= 16 * 60 + 2) {
+    activeSpxOptionExpiry = dateStr;
+  } else if (isSpxCurbWindow) {
+    activeSpxOptionExpiry = getNextUsTradingDayStr(dateStr);
+  } else if (isSpxGthNight) {
+    activeSpxOptionExpiry = nextDateStr;
+  }
+
   let window: UsMarketWindowKind = 'CLOSED';
   if (isRth) window = 'RTH';
   else if (isYehangsheHours) window = 'EXTENDED';
-  else if (isFutuOvernight) window = 'OVERNIGHT';
+  else if (isFutuOvernight || isSpxGthWindow) window = 'OVERNIGHT';
 
   const shouldBeAwake =
-    isYehangsheHours || (isFutuOvernight && hasFutuOAuth) || nowMs < forceWakeUntilMs;
+    isYehangsheHours ||
+    (isSpxOptionQuoteWindow && hasYehangsheKey) ||
+    (isYehangsheFlowWindow && hasYehangsheKey) ||
+    (isFutuOvernight && hasFutuOAuth) ||
+    nowMs < forceWakeUntilMs;
 
   return {
     clock,
     window,
     isYehangsheHours,
     isRth,
+    isSpxGthMorning,
+    isSpxGthNight,
+    isSpxGthWindow,
+    isSpxCurbWindow,
+    isSpxOptionQuoteWindow,
+    activeSpxOptionExpiry,
+    isYehangsheFlowWindow,
     isHeatmapWindow,
     isFutuOvernight,
     shouldBeAwake,
@@ -172,22 +246,40 @@ export function isFutuOvernightStocksSyncWindow(clock: EtClockSnapshot): boolean
 
 /**
  * Computes the next scheduled wake time (epoch ms) when the DO enters hibernation:
- * - If Futu OAuth is present, wakes before next 19:58 ET overnight open or 03:58 ET pre-market open
- * - Otherwise wakes at 03:58 ET before the next Yehangshe trading day open
+ * - Every trading day: wakes at `04:00 ET` (SIP premarket open) and `07:28 ET` (when Yehangshe Key is present)
+ * - Every pre-trading evening (`Sun–Thu`, excluding holidays):
+ *   - `19:58 ET` / `20:06 ET` if Futu OAuth is present (Blue Ocean overnight open / post-SIP handover)
+ *   - `20:13 ET` if Yehangshe Key is present (Cboe GTH Night open for next trading day's SPXW)
  */
-export function computeNextCollectorWakeMs(nowMs: number, hasFutuOAuth: boolean): number {
+export function computeNextCollectorWakeMs(
+  nowMs: number,
+  hasFutuOAuth: boolean,
+  hasYehangsheKey = true,
+): number {
   const clock = getEtClockSnapshot(nowMs);
   const candidates: number[] = [];
 
   for (let offsetDays = 0; offsetDays <= 7; offsetDays++) {
     const d = addCalendarDays(clock.dateStr, offsetDays);
     if (isUsTradingDayStr(d)) {
-      const preMs = etWallTimeToEpochMs(d, 3, 58);
+      const preMs = etWallTimeToEpochMs(d, 4, 0);
       if (preMs > nowMs + 10_000) candidates.push(preMs);
+      if (hasYehangsheKey) {
+        const flowPreMs = etWallTimeToEpochMs(d, 7, 28);
+        if (flowPreMs > nowMs + 10_000) candidates.push(flowPreMs);
+      }
     }
-    if (hasFutuOAuth && isUsTradingDayStr(addCalendarDays(d, 1))) {
-      const nightMs = etWallTimeToEpochMs(d, 19, 58);
-      if (nightMs > nowMs + 10_000) candidates.push(nightMs);
+    if (isUsTradingDayStr(addCalendarDays(d, 1))) {
+      if (hasFutuOAuth) {
+        const nightMs = etWallTimeToEpochMs(d, 19, 58);
+        if (nightMs > nowMs + 10_000) candidates.push(nightMs);
+        const handoverMs = etWallTimeToEpochMs(d, 20, 6);
+        if (handoverMs > nowMs + 10_000) candidates.push(handoverMs);
+      }
+      if (hasYehangsheKey) {
+        const gthNightMs = etWallTimeToEpochMs(d, 20, 13);
+        if (gthNightMs > nowMs + 10_000) candidates.push(gthNightMs);
+      }
     }
   }
 
