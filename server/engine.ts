@@ -60,6 +60,7 @@ import {
 } from '../shared/keyLevelsParser.ts';
 import {
   WsBarAggregator,
+  findRecentExtended1Gap,
   isUsRegularTradingHour,
 } from '../shared/wsBarAggregator.ts';
 import type { WsAggregatedBar } from '../shared/wsBarAggregator.ts';
@@ -313,6 +314,10 @@ export class MarketEngine {
   private heatmapBackfillRunning = false;
   private heatmapBackfillProgress: string | null = null;
   private readonly yehangsheCatchupAt = new Map<string, number>();
+  private readonly yehangsheGapBackfillState = new Map<
+    string,
+    { key: string; atMs: number; cooldownMs: number }
+  >();
   private lastVolumeRepairAt = 0;
   private volumeRepairInFlight = false;
   private readonly futuWsAggregator = new WsBarAggregator({ graceMs: 3000 });
@@ -906,13 +911,23 @@ export class MarketEngine {
         (isLiveSession && nowMs / 1000 - latest1mSec > 180) ||
         latestIsStalePartial;
       const needs1d = latest1dSec === 0 || latest1dDate < expectedDate;
+      const recentGap =
+        t === 'US.SPY' || t === 'US.QQQ' ? findRecentExtended1Gap(track.bars1m, nowMs) : null;
+      const prevGapState = this.yehangsheGapBackfillState.get(t);
+      const gapCooldownMs =
+        prevGapState && prevGapState.key === recentGap?.key
+          ? prevGapState.cooldownMs
+          : 10 * 60_000;
+      const needsGapOhlc =
+        recentGap !== null && (!prevGapState || nowMs - prevGapState.atMs >= gapCooldownMs);
 
-      if (!needs1m && !needs1d) continue;
+      if (!needs1m && !needs1d && !needsGapOhlc) continue;
 
       const cacheKey = `${t}|${expectedDate}`;
       const lastTried = this.yehangsheCatchupAt.get(cacheKey) ?? 0;
       const cooldownMs = isLiveSession ? 30_000 : 60_000;
-      if (nowMs - lastTried < cooldownMs) continue;
+      const runCatchup = (needs1m || needs1d) && nowMs - lastTried >= cooldownMs;
+      if (!runCatchup && !needsGapOhlc) continue;
 
       const nextCalendarDate = (dateStr: string): string => {
         const [yy, mm, dd] = dateStr.split('-').map(Number);
@@ -923,7 +938,7 @@ export class MarketEngine {
 
       let hadTransientError = false;
 
-      if (needs1m) {
+      if (runCatchup && needs1m) {
         // Advance past latest1mDate only when its tail bar is NOT partial so incomplete prior bars get repaired
         const candidateFrom =
           latest1mDate && latest1mDate < expectedDate && !latestMeta?.isPartial
@@ -955,23 +970,42 @@ export class MarketEngine {
           hadTransientError = true;
           console.warn(`[yehangshe:auto-catchup:1m:${t}]`, err instanceof Error ? err.message : err);
         }
+      }
 
-        // For SPY / QQQ, also grab latest 1m pre/regular/postmarket candles via stocks.ohlc (1 unit total!)
-        if (t === 'US.SPY' || t === 'US.QQQ') {
-          try {
-            const ohlcBars = await this.yehangshe.fetchLatestOhlc1m(yehangsheApiKey, t, 0);
-            if (ohlcBars.length > 0) {
-              await this.upsert1mBarsRespectingOpenMinute(t, ohlcBars, 'yehangshe-1m', false);
-              totalNew1m += ohlcBars.length;
-              fetchedAny = true;
-            }
-          } catch (err) {
-            console.warn(`[yehangshe:auto-catchup:ohlc:${t}]`, err instanceof Error ? err.message : err);
+      // For SPY / QQQ, grab latest 1m pre/regular/postmarket candles via stocks.ohlc (1 unit total!)
+      if ((t === 'US.SPY' || t === 'US.QQQ') && ((runCatchup && needs1m) || needsGapOhlc)) {
+        try {
+          const ohlcBars = await this.yehangshe.fetchLatestOhlc1m(
+            yehangsheApiKey,
+            t,
+            needsGapOhlc ? 2 : 0,
+          );
+          if (recentGap) {
+            const ohlcMaxSec = ohlcBars.length > 0 ? ohlcBars[ohlcBars.length - 1]!.time : 0;
+            this.yehangsheGapBackfillState.set(t, {
+              key: recentGap.key,
+              atMs: nowMs,
+              cooldownMs: ohlcMaxSec < recentGap.nextTimeSec ? 15_000 : 30 * 60_000,
+            });
           }
+          if (ohlcBars.length > 0) {
+            await this.upsert1mBarsRespectingOpenMinute(t, ohlcBars, 'yehangshe-1m', false);
+            totalNew1m += ohlcBars.length;
+            fetchedAny = true;
+          }
+        } catch (err) {
+          if (recentGap) {
+            this.yehangsheGapBackfillState.set(t, {
+              key: recentGap.key,
+              atMs: nowMs,
+              cooldownMs: 15_000,
+            });
+          }
+          console.warn(`[yehangshe:auto-catchup:ohlc:${t}]`, err instanceof Error ? err.message : err);
         }
       }
 
-      if (needs1d) {
+      if (runCatchup && needs1d) {
         const candidate1d =
           latest1dDate && latest1dDate < expectedDate ? nextCalendarDate(latest1dDate) : latest1dDate;
         const from1d =
@@ -1002,7 +1036,7 @@ export class MarketEngine {
       }
 
       // Only cache cooldown if there was no transient 202/network error
-      if (!hadTransientError) {
+      if (runCatchup && !hadTransientError) {
         this.yehangsheCatchupAt.set(cacheKey, nowMs);
       }
     }

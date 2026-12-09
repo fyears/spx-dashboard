@@ -2198,4 +2198,628 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('recovers stock-trades on subscription error, unacked retry, and silent-channel watchdog without dropping option-quotes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-do-stock-watchdog-'));
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    const doInstances: Array<{ stopInMemoryIntervals: () => void }> = [];
+    try {
+      let fakeNowMs = etWallTimeToEpochMs('2026-12-09', 5, 18);
+      Date.now = () => fakeNowMs;
+
+      const masterSecret = 'stock-watchdog-secret-1234';
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      await marketStore.init();
+      await marketStore.upsertAccount({
+        username: 'watchdog-user',
+        passwordHash: await hashPassword('pw-watchdog-99', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-key-watchdog-01', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'GOOGL', 'NVDA', 'AAPL'],
+          heatmapWatchlist: ['SPX'],
+        }),
+        updatedAt: fakeNowMs,
+      });
+      await marketStore.upsertBars(
+        'US..SPX',
+        2,
+        [{ time: Math.floor(Date.UTC(2026, 11, 8, 5, 0, 0) / 1000), open: 6050, high: 6060, low: 6040, close: 6055, volume: 0 }],
+        'futu-1d',
+      );
+
+      const storageMap = new Map<string, unknown>();
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-stock-watchdog-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets() {
+          return [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+
+      interface MockStreamSocket {
+        id: number;
+        sent: Array<Record<string, unknown>>;
+        closed: boolean;
+        listeners: Map<string, Array<(ev: unknown) => void>>;
+      }
+      const sockets: MockStreamSocket[] = [];
+      let streamConnectCount = 0;
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://stream.yehangshe.com/v1/stream') {
+          streamConnectCount += 1;
+          const sock: MockStreamSocket = {
+            id: streamConnectCount,
+            sent: [],
+            closed: false,
+            listeners: new Map(),
+          };
+          sockets.push(sock);
+          const ws = {
+            accept() {},
+            send(raw: string) {
+              sock.sent.push(JSON.parse(raw) as Record<string, unknown>);
+            },
+            close() {
+              sock.closed = true;
+            },
+            addEventListener(type: string, fn: (ev: unknown) => void) {
+              const arr = sock.listeners.get(type) ?? [];
+              arr.push(fn);
+              sock.listeners.set(type, arr);
+            },
+          };
+          return { status: 101, webSocket: ws, text: async () => '' } as unknown as Response;
+        }
+        if (url.startsWith('https://api.yehangshe.com/v1/stocks/index-price')) {
+          return Response.json({ data: { price: 6055, as_of: new Date(fakeNowMs).toISOString() } });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const doInst = new MarketCollectorDO(ctx, {
+        DB: marketStore.getD1Adapter(),
+        ACCOUNT_SECRET: masterSecret,
+      } as CollectorDoEnv);
+      doInstances.push(doInst as unknown as { stopInMemoryIntervals: () => void });
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        ensureScheduleState: (allowSleep: boolean) => Promise<void>;
+        onFast5sTick: () => Promise<void>;
+        streamSubStockTickers: string[];
+        streamEquitiesSubAcked: boolean;
+        stockTradeSilentStage: 0 | 1;
+        stockTradeConsecutiveReconnects: number;
+        stockWatchlist?: string[];
+        spotWatchlist: string[];
+        forceReconnectStreamWs: (reason: string, nowMs: number) => void;
+      };
+
+      const waitFor = async (pred: () => boolean, label: string) => {
+        for (let i = 0; i < 40; i++) {
+          if (pred()) return;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+      const dispatchOn = (sock: MockStreamSocket, msg: unknown) => {
+        const data = JSON.stringify(msg);
+        for (const fn of sock.listeners.get('message') ?? []) {
+          fn({ data });
+        }
+      };
+
+      // A. Initial connect + stock-trades error backoff + unacked retry + ACK
+      await internal.ensureScheduleState(false);
+      await waitFor(() => sockets.length === 1 && (sockets[0]!.listeners.get('message')?.length ?? 0) > 0, 'WS #1');
+      const ws1 = sockets[0]!;
+      dispatchOn(ws1, { type: 'hello' });
+      assert.deepEqual(internal.streamSubStockTickers, ['GOOGL', 'NVDA', 'AAPL']);
+      assert.equal(ws1.sent.filter((m) => m.id === 'do-eq' && m.type === 'subscribe').length, 1);
+
+      // Simulate server rejecting stock-trades subscription -> clears streamSubStockTickers and backs off 15s
+      dispatchOn(ws1, { type: 'error', id: 'do-eq', channel: 'stock-trades', code: '4000', message: 'sub rejected' });
+      assert.deepEqual(internal.streamSubStockTickers, []);
+
+      fakeNowMs += 5_000;
+      await internal.onFast5sTick();
+      assert.equal(ws1.sent.filter((m) => m.id === 'do-eq' && m.type === 'subscribe').length, 1, 'must respect 15s error backoff');
+
+      fakeNowMs += 11_000; // +16s
+      await internal.onFast5sTick();
+      assert.equal(ws1.sent.filter((m) => m.id === 'do-eq' && m.type === 'subscribe').length, 2, 'must re-subscribe after 15s backoff');
+      assert.equal(internal.streamEquitiesSubAcked, false);
+
+      // Unacked retry at +15s and +30s (capped at 2 retries)
+      fakeNowMs += 15_000;
+      await internal.onFast5sTick();
+      assert.equal(ws1.sent.filter((m) => m.id === 'do-eq' && m.type === 'subscribe').length, 3);
+      fakeNowMs += 15_000;
+      await internal.onFast5sTick();
+      assert.equal(ws1.sent.filter((m) => m.id === 'do-eq' && m.type === 'subscribe').length, 4);
+      fakeNowMs += 15_000;
+      await internal.onFast5sTick();
+      assert.equal(ws1.sent.filter((m) => m.id === 'do-eq' && m.type === 'subscribe').length, 4, 'unacked retries capped at 2');
+
+      dispatchOn(ws1, { type: 'subscribed', id: 'do-eq', channel: 'stock-trades' });
+      assert.equal(internal.streamEquitiesSubAcked, true);
+
+      // B. Silent channel watchdog during extended hours (180s threshold -> hot-resubscribe -> +60s reconnect),
+      //    even while option-quotes is actively receiving NBBO frames!
+      dispatchOn(ws1, {
+        channel: 'option-quotes',
+        rows: [{ contract_symbol: 'SPXW261209C06055000', bid_usd: 15, ask_usd: 15.5, quoted_at: fakeNowMs }],
+      });
+      fakeNowMs += 165_000; // total 180s since last streamEquitiesSubSentAtMs (which was at second unacked retry)
+      await internal.onFast5sTick();
+      assert.equal(internal.stockTradeSilentStage, 1, 'stage 0 hot-resubscribe must fire at 180s extended silence');
+      assert.equal(ws1.closed, false, 'stage 0 must NOT close WS');
+      assert.equal(ws1.sent.some((m) => m.type === 'unsubscribe' && m.id === 'do-eq-unsub'), true);
+      assert.equal(ws1.sent.filter((m) => m.id === 'do-eq' && m.type === 'subscribe').length, 5);
+
+      fakeNowMs += 60_000;
+      await internal.onFast5sTick();
+      assert.equal(ws1.closed, true, 'stage 1 must force reconnect after +60s silent grace');
+      assert.equal(internal.stockTradeConsecutiveReconnects, 1);
+
+      fakeNowMs += 3_000;
+      await internal.onFast5sTick();
+      await waitFor(() => sockets.length === 2 && (sockets[1]!.listeners.get('message')?.length ?? 0) > 0, 'WS #2');
+      const ws2 = sockets[1]!;
+      dispatchOn(ws2, { type: 'hello' });
+
+      // Receiving a real stock-trades frame resets stage & consecutive reconnect count
+      dispatchOn(ws2, {
+        channel: 'stock-trades',
+        rows: [{ ticker: 'GOOGL', price_usd: 282.5, size: 10, condition: 1, reported_at: fakeNowMs }],
+      });
+      assert.equal(internal.stockTradeConsecutiveReconnects, 0);
+      assert.equal(internal.stockTradeSilentStage, 0);
+
+      // C. RTH 90s threshold + 5m escalated cooldown after 2 consecutive silent reconnects
+      fakeNowMs = etWallTimeToEpochMs('2026-12-09', 10, 0);
+      await internal.ensureScheduleState(false);
+      dispatchOn(ws2, {
+        channel: 'stock-trades',
+        rows: [{ ticker: 'GOOGL', price_usd: 284.0, size: 50, condition: 1, reported_at: fakeNowMs }],
+      });
+
+      // Silent 90s in RTH -> stage 0 hot-resubscribe, +60s -> reconnect #1 (ws2 closed)
+      fakeNowMs += 90_000;
+      await internal.onFast5sTick();
+      assert.equal(internal.stockTradeSilentStage, 1);
+      fakeNowMs += 60_000;
+      await internal.onFast5sTick();
+      assert.equal(ws2.closed, true);
+      assert.equal(internal.stockTradeConsecutiveReconnects, 1);
+
+      fakeNowMs += 3_000;
+      await internal.onFast5sTick();
+      await waitFor(() => sockets.length === 3 && (sockets[2]!.listeners.get('message')?.length ?? 0) > 0, 'WS #3');
+      const ws3 = sockets[2]!;
+      dispatchOn(ws3, { type: 'hello' });
+      dispatchOn(ws3, { type: 'subscribed', id: 'do-eq', channel: 'stock-trades' });
+
+      // Silent 90s + 60s -> reconnect #2 (ws3 closed), sets 5m escalated cooldown
+      fakeNowMs += 90_000;
+      await internal.onFast5sTick();
+      fakeNowMs += 60_000;
+      await internal.onFast5sTick();
+      assert.equal(ws3.closed, true);
+      assert.equal(internal.stockTradeConsecutiveReconnects, 2);
+
+      fakeNowMs += 3_000;
+      await internal.onFast5sTick();
+      await waitFor(() => sockets.length === 4 && (sockets[3]!.listeners.get('message')?.length ?? 0) > 0, 'WS #4');
+      const ws4 = sockets[3]!;
+      dispatchOn(ws4, { type: 'hello' });
+      dispatchOn(ws4, { type: 'subscribed', id: 'do-eq', channel: 'stock-trades' });
+
+      // Stage 0 runs at +90s, but Stage 1 reconnect must wait for the 5m escalated cooldown!
+      fakeNowMs += 90_000;
+      await internal.onFast5sTick();
+      assert.equal(internal.stockTradeSilentStage, 1);
+      fakeNowMs += 60_000;
+      await internal.onFast5sTick();
+      assert.equal(ws4.closed, false, 'must NOT reconnect again before 5m escalated cooldown');
+
+      fakeNowMs += 200_000;
+      await internal.onFast5sTick();
+      assert.equal(ws4.closed, true, 'must reconnect once 5m escalated cooldown elapses');
+
+      // D. Post-close 20:01 ET & illiquid single-ticker guards must NOT trigger silent watchdog
+      fakeNowMs += 3_000;
+      await internal.onFast5sTick();
+      await waitFor(() => sockets.length === 5 && (sockets[4]!.listeners.get('message')?.length ?? 0) > 0, 'WS #5');
+      const ws5 = sockets[4]!;
+      dispatchOn(ws5, { type: 'hello' });
+      dispatchOn(ws5, { type: 'subscribed', id: 'do-eq', channel: 'stock-trades' });
+
+      fakeNowMs = etWallTimeToEpochMs('2026-12-09', 20, 1);
+      await internal.onFast5sTick();
+      fakeNowMs += 200_000; // 20:04:20 ET (still inside 20:05 ET isYehangsheHours, >= 20:00 ET)
+      await internal.onFast5sTick();
+      assert.equal(internal.stockTradeSilentStage, 0, 'watchdog must not trigger at >= 20:00 ET post-close');
+
+      // Single illiquid stock during 10:00 ET
+      fakeNowMs = etWallTimeToEpochMs('2026-12-09', 10, 10);
+      await marketStore.upsertAccount({
+        username: 'watchdog-user',
+        passwordHash: await hashPassword('pw-watchdog-99', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-key-watchdog-01', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'ILLQ'],
+          heatmapWatchlist: ['SPX'],
+        }),
+        updatedAt: fakeNowMs,
+      });
+      await internal.ensureScheduleState(false);
+      assert.deepEqual(internal.streamSubStockTickers, ['ILLQ']);
+      dispatchOn(ws5, { type: 'subscribed', id: 'do-eq', channel: 'stock-trades' });
+      fakeNowMs += 200_000;
+      await internal.onFast5sTick();
+      assert.equal(internal.stockTradeSilentStage, 0, 'watchdog must not trigger on a single illiquid stock');
+    } finally {
+      for (const inst of doInstances) {
+        inst.stopInMemoryIntervals();
+      }
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('connects Futu RTH index WS concurrently with Yehangshe, broadcasts immediate SPX volume deltas, and persists without disturbing Yehangshe aggregator', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-rth-futu-vol-'));
+    const origDateNow = Date.now;
+    const origFetch = globalThis.fetch;
+    const doInstances: Array<{ stopInMemoryIntervals: () => void }> = [];
+
+    try {
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      await marketStore.init();
+      const d1 = marketStore.getD1Adapter();
+      const masterSecret = 'rth-futu-ws-secret-0123456789abcdef';
+
+      // Tue 2026-12-08 10:00:05 ET (RTH)
+      let fakeNowMs = etWallTimeToEpochMs('2026-12-08', 10, 0) + 5_000;
+      Date.now = () => fakeNowMs;
+
+      await marketStore.upsertAccount({
+        username: 'rth-futu-user',
+        passwordHash: await hashPassword('pw-rth-futu-99', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-key-rth-01', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: await encryptSecret(
+          JSON.stringify({
+            accessToken: 'futu-rth-token-ok',
+            refreshToken: 'futu-rth-refresh-ok',
+            expiresAtMs: fakeNowMs + 3_600_000,
+            updatedAtMs: fakeNowMs,
+          }),
+          masterSecret,
+        ),
+        settingsJson: JSON.stringify({ spotWatchlist: ['SPX', 'SPY'], heatmapWatchlist: ['SPX'] }),
+        updatedAt: fakeNowMs,
+      });
+
+      const broadcastTicks: Array<Record<string, unknown>> = [];
+      const mockBrowserTickWs = {
+        send(raw: string) {
+          broadcastTicks.push(JSON.parse(raw) as Record<string, unknown>);
+        },
+      } as unknown as WebSocket;
+
+      const storageMap = new Map<string, unknown>();
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-rth-futu-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets(tag?: string) {
+          return tag === 'ticks' ? [mockBrowserTickWs] : [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+
+      const streamSent: Array<Record<string, unknown>> = [];
+      const streamListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockStreamWs = {
+        accept() {},
+        send(raw: string) {
+          streamSent.push(JSON.parse(raw) as Record<string, unknown>);
+        },
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = streamListeners.get(type) ?? [];
+          arr.push(fn);
+          streamListeners.set(type, arr);
+        },
+      };
+
+      const flowListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockFlowWs = {
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = flowListeners.get(type) ?? [];
+          arr.push(fn);
+          flowListeners.set(type, arr);
+        },
+      };
+
+      const futuSockets: Array<{
+        sent: Array<Record<string, unknown>>;
+        listeners: Map<string, Array<(ev: unknown) => void>>;
+        closed: boolean;
+      }> = [];
+      const createMockFutuWs = () => {
+        const entry = {
+          sent: [] as Array<Record<string, unknown>>,
+          listeners: new Map<string, Array<(ev: unknown) => void>>(),
+          closed: false,
+        };
+        futuSockets.push(entry);
+        return {
+          accept() {},
+          send(raw: string) {
+            entry.sent.push(JSON.parse(raw) as Record<string, unknown>);
+          },
+          close() {
+            entry.closed = true;
+          },
+          addEventListener(type: string, fn: (ev: unknown) => void) {
+            const arr = entry.listeners.get(type) ?? [];
+            arr.push(fn);
+            entry.listeners.set(type, arr);
+          },
+        };
+      };
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://stream.yehangshe.com/v1/stream') {
+          return { status: 101, webSocket: mockStreamWs, text: async () => '' } as unknown as Response;
+        }
+        if (url === 'https://stream.yehangshe.com/v1/flow/stream') {
+          return { status: 101, webSocket: mockFlowWs, text: async () => '' } as unknown as Response;
+        }
+        if (url === 'https://webapi-quote.futunn.com/ws') {
+          return { status: 101, webSocket: createMockFutuWs(), text: async () => '' } as unknown as Response;
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const doInst = new MarketCollectorDO(ctx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doInst as unknown as { stopInMemoryIntervals: () => void });
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        ensureScheduleState: (allowSleep: boolean) => Promise<void>;
+        flushD1Batches: () => Promise<void>;
+        barAggregator: { checkpointDirtyOpenBars: (nowMs?: number) => Array<{ symbol: string }> };
+      };
+
+      const waitFor = async (pred: () => boolean, label: string) => {
+        for (let i = 0; i < 40; i++) {
+          if (pred()) return;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+
+      await internal.ensureScheduleState(false);
+      await waitFor(
+        () =>
+          (streamListeners.get('message')?.length ?? 0) > 0 &&
+          futuSockets.length >= 1 &&
+          futuSockets[0]!.sent.some((m) => m.action === 'auth'),
+        'RTH concurrent YHS & Futu WS auth',
+      );
+      const futuWs1 = futuSockets[0]!;
+      for (const fn of streamListeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'hello' }) });
+      }
+      for (const fn of futuWs1.listeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ event: 'auth', data: { ret_code: 0 } }) });
+      }
+
+      const stRth = (await (
+        await doInst.fetch(new Request('https://collector/internal/status'))
+      ).json()) as CollectorStatusResponse;
+      assert.equal(stRth.streamWsState, 'connected');
+      assert.equal(stRth.futuWsState, 'connected');
+      assert.match(stRth.futuWsDetail, /RTH index volume connected/);
+
+      const quoteSub = futuWs1.sent.find((m) => m.action === 'subscribe' && Array.isArray(m.quote));
+      const tickerSub = futuWs1.sent.find((m) => m.action === 'subscribe' && Array.isArray(m.ticker));
+      assert.deepEqual(quoteSub?.quote, ['US..SPX', 'US..NDX']);
+      assert.equal(tickerSub, undefined, 'RTH index mode must subscribe quote only (no ticker)');
+
+      // Emit a pre-RTH (09:29:30 ET) quote first -> must be ignored without polluting baseline
+      const preRthMs = etWallTimeToEpochMs('2026-12-08', 9, 29) + 30_000;
+      for (const fn of futuWs1.listeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            type: 'QUOTE',
+            symbol: 'US..SPX',
+            data: { symbol: 'US..SPX', last_price: 6048, volume: 999999, data_time_ms: preRthMs },
+          }),
+        });
+      }
+      assert.equal(broadcastTicks.length, 0);
+
+      // Emit Yehangshe US..SPX tick at t=10:00:05.000 -> broadcasts with source='yehangshe', does NOT throttle Futu tick 50ms later
+      for (const fn of streamListeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            channel: 'index-price',
+            rows: [{ ticker: 'SPX', index_points: 6050.25, as_of: new Date(fakeNowMs).toISOString() }],
+          }),
+        });
+      }
+      assert.equal(broadcastTicks.length, 1);
+      assert.equal(broadcastTicks[0]!.source, 'yehangshe');
+
+      // 50ms later: Futu QUOTE #1 (baseline volume = 0) -> delta = 0, does not get throttled or emit spurious jump
+      fakeNowMs += 50;
+      for (const fn of futuWs1.listeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            type: 'QUOTE',
+            symbol: 'US..SPX',
+            data: { symbol: 'US..SPX', last_price: 6050.25, volume: 0, data_time_ms: fakeNowMs },
+          }),
+        });
+      }
+
+      // 60ms later: Futu QUOTE #2 (volume = 1200) -> delta = 1200, MUST broadcast immediately despite <250ms!
+      fakeNowMs += 60;
+      for (const fn of futuWs1.listeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            type: 'QUOTE',
+            symbol: 'US..SPX',
+            data: { symbol: 'US..SPX', last_price: 6050.5, volume: 1200, data_time_ms: fakeNowMs },
+          }),
+        });
+      }
+
+      // 40ms later: out-of-order lower volume 900 -> delta = 0 (must NOT corrupt baseline)
+      fakeNowMs += 40;
+      for (const fn of futuWs1.listeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            type: 'QUOTE',
+            symbol: 'US..SPX',
+            data: { symbol: 'US..SPX', last_price: 6050.4, volume: 900, data_time_ms: fakeNowMs },
+          }),
+        });
+      }
+
+      // 40ms later: Futu QUOTE #3 (volume = 1550) -> delta = 350 from 1200 (NOT 650 from 900!), immediate broadcast
+      fakeNowMs += 40;
+      for (const fn of futuWs1.listeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            type: 'QUOTE',
+            symbol: 'US..SPX',
+            data: { symbol: 'US..SPX', last_price: 6050.75, volume: 1550, data_time_ms: fakeNowMs },
+          }),
+        });
+      }
+
+      const futuVolTicks = broadcastTicks.filter((t) => t.source === 'futu' && Number(t.size) > 0);
+      assert.equal(futuVolTicks.length, 2);
+      assert.equal(futuVolTicks[0]!.ticker, 'SPX');
+      assert.equal(futuVolTicks[0]!.size, 1200);
+      assert.equal(futuVolTicks[1]!.ticker, 'SPX');
+      assert.equal(futuVolTicks[1]!.size, 350);
+
+      // Flush D1 batches: verify SPX bar has volume=1550 in DB while Yehangshe aggregator remains open/independent
+      await internal.flushD1Batches();
+      const spxBarSec = Math.floor(etWallTimeToEpochMs('2026-12-08', 10, 0) / 1000);
+      const storedBars = await marketStore.getBarsRange('US..SPX', 1, { startSec: spxBarSec, endSec: spxBarSec });
+      assert.equal(storedBars.length, 1);
+      assert.equal(storedBars[0]!.volume, 1550);
+
+      // Emit one fresh Yehangshe tick so barAggregator has a dirty open US..SPX bar before Futu WS closes
+      fakeNowMs += 500;
+      for (const fn of streamListeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            channel: 'index-price',
+            rows: [{ ticker: 'SPX', index_points: 6050.8, as_of: new Date(fakeNowMs).toISOString() }],
+          }),
+        });
+      }
+
+      // Simulate Futu WS disconnect -> must NOT touch Yehangshe barAggregator dirty state
+      for (const fn of futuWs1.listeners.get('close') ?? []) {
+        fn({ code: 1006, reason: 'reset' });
+      }
+      assert.equal(
+        internal.barAggregator.checkpointDirtyOpenBars(fakeNowMs + 500).some((b) => b.symbol === 'US..SPX'),
+        true,
+        'Futu WS close must not flush Yehangshe barAggregator',
+      );
+
+      // Advance past 5s reconnect backoff, reconnect Futu WS, and verify auth -> connected
+      fakeNowMs += 6_000;
+      await internal.ensureScheduleState(false);
+      await waitFor(
+        () =>
+          futuSockets.length >= 2 &&
+          futuSockets[1]!.sent.some((m) => m.action === 'auth'),
+        'RTH Futu WS reconnect auth',
+      );
+      const futuWs2 = futuSockets[1]!;
+      for (const fn of futuWs2.listeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ event: 'auth', data: { ret_code: 0 } }) });
+      }
+      const stReconn = (await (
+        await doInst.fetch(new Request('https://collector/internal/status'))
+      ).json()) as CollectorStatusResponse;
+      assert.equal(stReconn.futuWsState, 'connected');
+
+      // Transition to 16:03 ET Curb -> Futu WS closes and sleeps cleanly
+      fakeNowMs = etWallTimeToEpochMs('2026-12-08', 16, 3);
+      await internal.ensureScheduleState(false);
+      const stCurb = (await (
+        await doInst.fetch(new Request('https://collector/internal/status'))
+      ).json()) as CollectorStatusResponse;
+      assert.equal(stCurb.futuWsState, 'sleeping');
+      assert.equal(futuWs2.closed, true);
+    } finally {
+      for (const inst of doInstances) {
+        inst.stopInMemoryIntervals();
+      }
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

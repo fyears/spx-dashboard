@@ -8,6 +8,13 @@ const etWeekdayHmFmt = new Intl.DateTimeFormat('en-US', {
   hour12: false,
 });
 
+const etDateFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 function getEtWeekdayAndMinutes(timeSec: number): { weekday: string; mins: number } | null {
   if (!Number.isFinite(timeSec) || timeSec <= 0) return null;
   const parts = etWeekdayHmFmt.formatToParts(new Date(timeSec * 1000));
@@ -40,6 +47,49 @@ export function isUsExtended1Session(timeSec: number): boolean {
   const info = getEtWeekdayAndMinutes(timeSec);
   if (!info || info.weekday === 'Sat' || info.weekday === 'Sun') return false;
   return info.mins >= 4 * 60 && info.mins < 20 * 60;
+}
+
+export interface Extended1BarGap {
+  key: string;
+  prevTimeSec: number;
+  nextTimeSec: number;
+  gapSec: number;
+  etDate: string;
+}
+
+/**
+ * Finds the most recent large same-day interior gap inside US Extended Session 1
+ * (`04:00–19:59 ET`) within `lookbackSec` of `nowMs` (assuming `bars` is ascending by `time`).
+ */
+export function findRecentExtended1Gap(
+  bars: readonly CandleBar[],
+  nowMs = Date.now(),
+  opts?: { minGapSec?: number; lookbackSec?: number },
+): Extended1BarGap | null {
+  const minGapSec = opts?.minGapSec ?? 15 * 60;
+  const lookbackSec = opts?.lookbackSec ?? 18 * 3600;
+  const cutoffSec = Math.floor(nowMs / 1000) - lookbackSec;
+
+  for (let i = bars.length - 1; i >= 1; i--) {
+    const curr = bars[i]!;
+    if (curr.time < cutoffSec) break;
+    const prev = bars[i - 1]!;
+    const gapSec = curr.time - prev.time;
+    if (gapSec < minGapSec) continue;
+    if (!isUsExtended1Session(prev.time) || !isUsExtended1Session(curr.time)) continue;
+    const prevEtDate = etDateFmt.format(new Date(prev.time * 1000));
+    const currEtDate = etDateFmt.format(new Date(curr.time * 1000));
+    if (prevEtDate === currEtDate) {
+      return {
+        key: `${prev.time}-${curr.time}`,
+        prevTimeSec: prev.time,
+        nextTimeSec: curr.time,
+        gapSec,
+        etDate: currEtDate,
+      };
+    }
+  }
+  return null;
 }
 
 export interface WsAggregatedBar {

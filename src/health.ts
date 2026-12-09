@@ -451,6 +451,7 @@ function renderPipelineStrip(data: HealthOverviewResponse): void {
       title: '3. Futu WS + 5m REST',
       badge: c ? wsStateBadge(c.futuWsState) : wsStateBadge('disconnected'),
       rows: [
+        ['Futu WS 状态', c?.futuWsDetail || '--'],
         ['REST 同步', c ? `${c.futuRestSyncState} (${c.futuRestSyncDetail})` : '--'],
         ['上次 5m 同步', formatEpoch(c?.lastFutuRestSyncAtMs, tzMode)],
         ['EOD 日线完成', c?.futuEodSyncedDate || '--'],

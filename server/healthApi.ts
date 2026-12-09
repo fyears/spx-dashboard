@@ -17,7 +17,7 @@ import {
 } from '../shared/types.ts';
 import { COLLECTOR_DAILY_STATS_HISTORY_KV_KEY } from './collectorDo.ts';
 import { D1_ARCHIVE_STATE_KV_KEY, loadD1ArchiveState } from './d1ArchiveExporter.ts';
-import { getEtClockSnapshot, getUsMarketWindowState } from './marketSchedule.ts';
+import { getEtClockSnapshot, getUsMarketWindowState, resolveCollectorFutuWsMode } from './marketSchedule.ts';
 import {
   D1_ARCHIVE_STREAMS,
   buildD1ArchiveKey,
@@ -1404,7 +1404,7 @@ export async function buildHealthOverview(
   } else {
     const wantYhs = marketWin.isYehangsheHours || marketWin.isSpxOptionQuoteWindow;
     const wantFlow = marketWin.isYehangsheFlowWindow;
-    const wantFutu = marketWin.isFutuOvernight && collector.hasFutuOAuth;
+    const wantFutu = resolveCollectorFutuWsMode(marketWin, collector.hasFutuOAuth) !== null;
     const problems: string[] = [];
     if (wantYhs && collector.streamWsState !== 'connected') {
       problems.push(`/v1/stream=${collector.streamWsState}`);

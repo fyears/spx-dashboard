@@ -403,19 +403,22 @@ class BaseD1MarketStore implements MarketStore {
                   ELSE excluded.close
                 END,
                 volume = CASE
-                  WHEN (${incRank}) < (${curRank}) THEN bars.volume
+                  WHEN (${incRank}) < (${curRank}) THEN
+                    CASE WHEN bars.volume = 0 AND excluded.volume > 0 THEN excluded.volume ELSE bars.volume END
                   WHEN (${incRank}) = 1 AND (${curRank}) = 1 THEN MAX(bars.volume, excluded.volume)
                   WHEN excluded.volume > 0 THEN excluded.volume
                   ELSE bars.volume
                 END,
                 source = CASE
                   WHEN (${incRank}) < (${curRank}) THEN bars.source
-                  WHEN (${incRank}) = 1 AND (${curRank}) = 1 THEN excluded.source
-                  WHEN excluded.volume = 0 AND bars.volume > 0 AND (${curRank}) = 3 AND (${incRank}) = 3 THEN bars.source
+                  WHEN (${incRank}) = 1 AND (${curRank}) = 1 THEN
+                    CASE WHEN excluded.volume = 0 AND bars.volume > 0 THEN bars.source ELSE excluded.source END
+                  WHEN excluded.volume = 0 AND bars.volume > 0 AND (${curRank}) = (${incRank}) THEN bars.source
                   ELSE excluded.source
                 END,
                 updated_at = CASE
-                  WHEN (${incRank}) < (${curRank}) THEN bars.updated_at
+                  WHEN (${incRank}) < (${curRank}) THEN
+                    CASE WHEN bars.volume = 0 AND excluded.volume > 0 THEN excluded.updated_at ELSE bars.updated_at END
                   ELSE excluded.updated_at
                 END,
                 recv_ts_ms = CASE

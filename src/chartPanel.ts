@@ -1162,7 +1162,7 @@ export class UnifiedSpxChartPanel {
     const isIdx = this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US..NDX';
     if (!isIdx) return 'self';
     if (this.dataProvider === 'yehangshe') {
-      return this.volumeSource === 'etf' ? 'etf' : 'none';
+      return this.volumeSource === 'etf' || this.volumeSource === 'none' ? this.volumeSource : 'self';
     }
     return this.volumeSource === 'future' || this.volumeSource === 'etf' ? this.volumeSource : 'self';
   }
@@ -1172,6 +1172,9 @@ export class UnifiedSpxChartPanel {
     const { labels } = getAxisRotation(this.activeSymbol, this.dataProvider);
     if (mode === 'future') return `Vol(${labels.future})`;
     if (mode === 'etf') return `Vol(${labels.etf})`;
+    if (this.dataProvider === 'yehangshe' && this.activeSymbol === 'US..SPX') {
+      return 'Vol(Futu)';
+    }
     return 'Vol';
   }
 
@@ -1179,6 +1182,9 @@ export class UnifiedSpxChartPanel {
     const { labels } = getAxisRotation(this.activeSymbol, this.dataProvider);
     if (mode === 'future') return `VWAP(${labels.future})`;
     if (mode === 'etf') return `VWAP(${labels.etf})`;
+    if (this.dataProvider === 'yehangshe' && this.activeSymbol === 'US..SPX') {
+      return 'VWAP(Futu)';
+    }
     return 'VWAP';
   }
 
@@ -2392,8 +2398,27 @@ export class UnifiedSpxChartPanel {
       const incomingFirstTime = snap.bars[0]!.time;
       const incomingLast = snap.bars[snap.bars.length - 1]!;
       const existingLast = this.bars1mCache[this.bars1mCache.length - 1] ?? null;
+      const existingVolByTime = new Map<number, number>();
+      if (this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US..NDX') {
+        for (const b of this.bars1mCache) {
+          if (!b.synthetic && (b.volume ?? 0) > 0) {
+            existingVolByTime.set(b.time, b.volume);
+          }
+        }
+      }
       const preservedOlder = this.bars1mCache.filter((b) => b.time < incomingFirstTime);
-      const nextBars = [...preservedOlder, ...snap.bars];
+      const nextBars = [
+        ...preservedOlder,
+        ...snap.bars.map((b) => {
+          if (!b.synthetic && (b.volume ?? 0) === 0) {
+            const cachedVol = existingVolByTime.get(b.time);
+            if (cachedVol && cachedVol > 0) {
+              return { ...b, volume: cachedVol };
+            }
+          }
+          return b;
+        }),
+      ];
       if (existingLast) {
         const currentMinuteSec = Math.floor(Date.now() / 60_000) * 60;
         const hasFreshLiveTick = Date.now() - this.lastExternalTickAtMs < 10_000;
@@ -2500,7 +2525,7 @@ export class UnifiedSpxChartPanel {
   }
 
   /**
-   * Applies a direct live trade/index tick from Yehangshe browser WebSocket
+   * Applies a direct live trade/index tick from Yehangshe/Futu WebSocket
    * into the active chart's 1m cache, Legend, and dual price axes with zero server round-trips.
    */
   applyLiveExternalTick(tick: {
@@ -2508,6 +2533,7 @@ export class UnifiedSpxChartPanel {
     price: number;
     size: number;
     timeMs: number;
+    volumeOnly?: boolean;
   }): void {
     const activeIsStock = isStockSymbol(this.activeSymbol);
     if (activeIsStock) {
@@ -2515,11 +2541,45 @@ export class UnifiedSpxChartPanel {
     } else if (isStockSymbol(tick.symbol)) {
       return;
     }
+    const minuteSec = Math.floor(tick.timeMs / 60_000) * 60;
+    const isRth = isRegularTradingHourBar(minuteSec);
+
+    if (tick.volumeOnly) {
+      if (tick.symbol !== this.activeSymbol) return;
+      const isIndex = this.activeSymbol === 'US..SPX' || this.activeSymbol === 'US..NDX';
+      if (isIndex && !isRth) return;
+      const nativeSize = Number.isFinite(tick.size) && tick.size > 0 ? tick.size : 0;
+      if (nativeSize <= 0) return;
+      const last = this.bars1mCache[this.bars1mCache.length - 1];
+      let nextLiveBar: CandleBar | null = null;
+      if (last && last.time === minuteSec) {
+        nextLiveBar = {
+          ...last,
+          volume: (last.volume ?? 0) + nativeSize,
+        };
+      } else if ((!last || minuteSec > last.time) && Number.isFinite(tick.price) && tick.price > 0) {
+        nextLiveBar = {
+          time: minuteSec,
+          open: tick.price,
+          high: tick.price,
+          low: tick.price,
+          close: tick.price,
+          volume: nativeSize,
+          volFuture: 0,
+          volEtf: 0,
+          source: 'spx',
+          synthetic: false,
+        };
+      }
+      if (nextLiveBar) {
+        this.scheduleLiveTickFlush(nextLiveBar);
+      }
+      return;
+    }
+
     if (!Number.isFinite(tick.price) || tick.price <= 0) return;
     this.lastExternalTickAtMs = Date.now();
 
-    const minuteSec = Math.floor(tick.timeMs / 60_000) * 60;
-    const isRth = isRegularTradingHourBar(minuteSec);
     const mapping = this.resolveMappingForDate(getTradingDayKey(minuteSec));
 
     if (this.latestLive) {
@@ -2611,7 +2671,7 @@ export class UnifiedSpxChartPanel {
         return;
       }
       const targetPrice = tick.price;
-      const nativeSize = isIndex ? 0 : Math.max(0, tick.size);
+      const nativeSize = Number.isFinite(tick.size) && tick.size > 0 ? tick.size : 0;
       if (last && last.time === minuteSec) {
         nextLiveBar = {
           time: minuteSec,

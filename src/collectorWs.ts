@@ -9,6 +9,7 @@ export interface CollectorTickMsg {
   type: 'tick';
   symbol: ChartSymbol;
   ticker: string;
+  source?: 'yehangshe' | 'futu';
   price: number;
   size: number;
   timeMs: number;

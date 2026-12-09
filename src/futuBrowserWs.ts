@@ -17,6 +17,8 @@ const VALID_WS_SYMBOLS = new Set<TrackedSymbol>([
   'US.QQQ',
 ]);
 
+export type FutuBrowserWsMode = 'full' | 'spx-volume-only';
+
 export interface FutuBrowserTick {
   symbol: ChartSymbol;
   price: number;
@@ -50,11 +52,27 @@ function normalizeTimeMs(raw: unknown): number | null {
 
 const etClockFmt = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
   weekday: 'short',
   hour: '2-digit',
   minute: '2-digit',
   hour12: false,
 });
+
+function formatEtDate(nowMs: number): string {
+  const parts = etClockFmt.formatToParts(new Date(nowMs));
+  let year = '';
+  let month = '';
+  let day = '';
+  for (const p of parts) {
+    if (p.type === 'year') year = p.value;
+    if (p.type === 'month') month = p.value;
+    if (p.type === 'day') day = p.value;
+  }
+  return `${year}-${month}-${day}`;
+}
 
 function inferMarketPhaseFromClock(nowMs: number): MarketPhase {
   const parts = etClockFmt.formatToParts(new Date(nowMs));
@@ -80,18 +98,18 @@ function inferMarketPhaseFromClock(nowMs: number): MarketPhase {
 function readSessionCandidate(
   raw: unknown,
   pushTimeMs: number,
-): { price: number; explicitTimeMs: number | null; timeMs: number; cumVol: number } | null {
+): { price: number; explicitTimeMs: number | null; timeMs: number; cumVol: number | null } | null {
   if (!raw || typeof raw !== 'object') return null;
   const rec = raw as Record<string, unknown>;
   const price = Number(rec.price);
   if (!Number.isFinite(price) || price <= 0) return null;
   const explicitTimeMs = normalizeTimeMs(rec.data_time_ms ?? rec.data_time);
-  const rawVol = Number(rec.volume);
+  const rawVol = rec.volume !== undefined && rec.volume !== null && rec.volume !== '' ? Number(rec.volume) : NaN;
   return {
     price,
     explicitTimeMs,
     timeMs: explicitTimeMs ?? pushTimeMs,
-    cumVol: Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 0,
+    cumVol: Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : null,
   };
 }
 
@@ -99,7 +117,7 @@ function pickBestLivePrice(
   payload: Record<string, unknown>,
   phase: MarketPhase,
   pushTimeMs: number,
-): { price: number; timeMs: number; cumVol: number; sessionKey: string } | null {
+): { price: number; timeMs: number; cumVol: number | null; sessionKey: string } | null {
   const pre = readSessionCandidate(payload.pre_market, pushTimeMs);
   const after = readSessionCandidate(payload.after_market, pushTimeMs);
   const overnight = readSessionCandidate(payload.overnight, pushTimeMs);
@@ -117,10 +135,13 @@ function pickBestLivePrice(
   const regPrice = Number(payload.last_price ?? payload.price);
   const regExplicitTime = normalizeTimeMs(payload.data_time_ms ?? payload.data_time);
   const regTimeMs = regExplicitTime ?? pushTimeMs;
-  const regRawVol = Number(payload.volume);
-  const regVol = Number.isFinite(regRawVol) && regRawVol >= 0 ? regRawVol : 0;
+  const regRawVol =
+    payload.volume !== undefined && payload.volume !== null && payload.volume !== ''
+      ? Number(payload.volume)
+      : NaN;
+  const regVol = Number.isFinite(regRawVol) && regRawVol >= 0 ? regRawVol : null;
 
-  let best: { price: number; timeMs: number; cumVol: number; sessionKey: string } | null =
+  let best: { price: number; timeMs: number; cumVol: number | null; sessionKey: string } | null =
     Number.isFinite(regPrice) && regPrice > 0
       ? { price: regPrice, timeMs: regTimeMs, cumVol: regVol, sessionKey: 'CASH' }
       : null;
@@ -164,12 +185,26 @@ export class FutuBrowserWsClient {
   private tickerActive = false;
   private marketPhase: MarketPhase = 'CLOSED';
   private extraSymbol: ChartSymbol | null = null;
+  private mode: FutuBrowserWsMode = 'full';
 
   constructor(callbacks: FutuBrowserWsCallbacks) {
     this.callbacks = callbacks;
   }
 
+  setMode(next: FutuBrowserWsMode): void {
+    if (this.mode === next) return;
+    const wasActive = this.active;
+    this.mode = next;
+    if (wasActive) {
+      this.stop('切换富途 WS 订阅模式');
+      this.start();
+    }
+  }
+
   private isAcceptedSymbol(sym: string): sym is ChartSymbol {
+    if (this.mode === 'spx-volume-only') {
+      return sym === 'US..SPX';
+    }
     return VALID_WS_SYMBOLS.has(sym as TrackedSymbol) || (this.extraSymbol !== null && sym === this.extraSymbol);
   }
 
@@ -178,7 +213,7 @@ export class FutuBrowserWsClient {
     if (next === this.extraSymbol) return;
     const prev = this.extraSymbol;
     this.extraSymbol = next;
-    if (this.state === 'connected' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.mode === 'full' && this.state === 'connected' && this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         if (prev) {
           this.ws.send(
@@ -416,28 +451,38 @@ export class FutuBrowserWsClient {
       this.attempt = 0;
       this.tickerActive = false;
       this.tickCount = 0;
-      this.setState('connected', '富途云端 WS 实时');
+      this.setState('connected', this.mode === 'spx-volume-only' ? '富途云端 WS (SPX 成交量)' : '富途云端 WS 实时');
       try {
-        const quoteSyms: ChartSymbol[] = this.extraSymbol
-          ? [...FUTU_WS_SYMBOLS, this.extraSymbol]
-          : FUTU_WS_SYMBOLS;
-        const tickerSyms: ChartSymbol[] = this.extraSymbol
-          ? [...FUTU_TICKER_SYMBOLS, this.extraSymbol]
-          : FUTU_TICKER_SYMBOLS;
-        ws.send(
-          JSON.stringify({
-            id: `sub-quote-${Date.now()}`,
-            action: 'subscribe',
-            quote: quoteSyms,
-          }),
-        );
-        ws.send(
-          JSON.stringify({
-            id: `sub-ticker-${Date.now()}`,
-            action: 'subscribe',
-            ticker: tickerSyms,
-          }),
-        );
+        if (this.mode === 'spx-volume-only') {
+          ws.send(
+            JSON.stringify({
+              id: `sub-quote-${Date.now()}`,
+              action: 'subscribe',
+              quote: ['US..SPX'],
+            }),
+          );
+        } else {
+          const quoteSyms: ChartSymbol[] = this.extraSymbol
+            ? [...FUTU_WS_SYMBOLS, this.extraSymbol]
+            : FUTU_WS_SYMBOLS;
+          const tickerSyms: ChartSymbol[] = this.extraSymbol
+            ? [...FUTU_TICKER_SYMBOLS, this.extraSymbol]
+            : FUTU_TICKER_SYMBOLS;
+          ws.send(
+            JSON.stringify({
+              id: `sub-quote-${Date.now()}`,
+              action: 'subscribe',
+              quote: quoteSyms,
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              id: `sub-ticker-${Date.now()}`,
+              action: 'subscribe',
+              ticker: tickerSyms,
+            }),
+          );
+        }
       } catch {
         // ignore
       }
@@ -537,20 +582,28 @@ export class FutuBrowserWsClient {
       const hasFreshTicker = typeof lastTickerAt === 'number' && Date.now() - lastTickerAt <= 10_000;
 
       let deltaVol = 0;
-      if (best.cumVol > 0) {
-        const volKey = `${sym}|${best.sessionKey}`;
+      if (best.cumVol !== null) {
+        const volKey = `${sym}|${best.sessionKey}|${formatEtDate(best.timeMs)}`;
         const prevVol = this.lastCumulativeVolume.get(volKey);
-        if (!hasFreshTicker && prevVol !== undefined && best.cumVol >= prevVol) {
-          deltaVol = best.cumVol - prevVol;
+        if (prevVol === undefined) {
+          this.lastCumulativeVolume.set(volKey, best.cumVol);
+        } else if (best.cumVol > prevVol) {
+          if (!hasFreshTicker) {
+            deltaVol = best.cumVol - prevVol;
+          }
+          this.lastCumulativeVolume.set(volKey, best.cumVol);
         }
-        this.lastCumulativeVolume.set(volKey, best.cumVol);
       }
 
       this.tickCount += 1;
       if (this.tickCount === 1) {
         this.setState(
           'connected',
-          this.tickerActive ? '富途云端 WS 实时 (逐笔)' : '富途云端 WS 实时 (已收流)',
+          this.mode === 'spx-volume-only'
+            ? '富途云端 WS (SPX 成交量)'
+            : this.tickerActive
+              ? '富途云端 WS 实时 (逐笔)'
+              : '富途云端 WS 实时 (已收流)',
         );
       }
       this.callbacks.onTick({

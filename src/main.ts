@@ -91,7 +91,8 @@ const STORAGE_KEY_TZ = 'spx-dashboard.tz.v3';
 const STORAGE_KEY_SESSION_FILTER = 'spx-dashboard.sessionFilter.v3';
 const STORAGE_KEY_DATA_FILTER = 'spx-dashboard.dataFilter.v3';
 const STORAGE_KEY_VOL_FUTU = 'spx-dashboard.volSourceFutu.v1';
-const STORAGE_KEY_VOL_YHS = 'spx-dashboard.volSourceYhs.v1';
+const LEGACY_STORAGE_KEY_VOL_YHS = 'spx-dashboard.volSourceYhs.v1';
+const STORAGE_KEY_VOL_YHS = 'spx-dashboard.volSourceYhs.v2';
 const YHS_QUOTA_POLL_MS = 60 * 60 * 1000; // 1 hour (GET /v1/discover is 0 credits)
 
 const mainContainer = document.getElementById('panel-main')!;
@@ -378,7 +379,7 @@ let chartMode: ChartMode = 'candlestick';
 let sessionFilter: SessionFilterMode = 'eth';
 let dataFilter: DataFilterMode = 'with-synth';
 let volSourceFutu: VolumeSourceMode = 'self';
-let volSourceYhs: VolumeSourceMode = 'none';
+let volSourceYhs: VolumeSourceMode = 'self';
 let currentTz: TimezoneId = 'America/New_York';
 
 const panel = new UnifiedSpxChartPanel(mainContainer);
@@ -705,10 +706,43 @@ const futuBrowserWsClient = new FutuBrowserWsClient({
     }
   },
   onTick: (tick) => {
-    if (activeProvider !== 'futu') return;
-    panel.applyLiveExternalTick(tick);
+    if (activeProvider === 'futu') {
+      panel.applyLiveExternalTick(tick);
+      return;
+    }
+    if (
+      activeProvider === 'yehangshe' &&
+      activeSymbol === 'US..SPX' &&
+      tick.symbol === 'US..SPX' &&
+      volSourceYhs === 'self' &&
+      !(isDoCollectorRuntime && collectorStatus?.futuWsState === 'connected')
+    ) {
+      panel.applyLiveExternalTick({ ...tick, volumeOnly: true });
+    }
   },
 });
+
+function shouldUseBrowserFutuSpxVolFallback(): boolean {
+  if (activeProvider !== 'yehangshe') return false;
+  if (!isWorkerRuntime || activeSymbol !== 'US..SPX' || volSourceYhs !== 'self') return false;
+  if (!hasEffectiveFutuOAuth()) return false;
+  if (isDoCollectorRuntime && collectorStatus?.futuWsState === 'connected') return false;
+  if (collectorStatus && collectorStatus.marketWindow !== 'RTH') return false;
+  return true;
+}
+
+function syncAuxiliaryFutuSpxWs(): void {
+  if (activeProvider === 'futu') {
+    futuBrowserWsClient.setMode('full');
+    return;
+  }
+  if (shouldUseBrowserFutuSpxVolFallback()) {
+    futuBrowserWsClient.setMode('spx-volume-only');
+    futuBrowserWsClient.start();
+  } else if (futuBrowserWsClient.getState() !== 'disconnected') {
+    futuBrowserWsClient.stop('DO 已接管或无需 SPX 成交量流');
+  }
+}
 
 function formatCompactNum(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -880,10 +914,11 @@ function renderCollectorStatusSummary(st: CollectorStatusResponse | null): void 
   const spotTxt = st.latestSpot ? ` · SPX ${st.latestSpot.toFixed(2)}` : '';
   const r2Mb = (st.dailyStats.r2BytesWritten / (1024 * 1024)).toFixed(2);
   const futuSyncTxt = formatCollectorFutuSyncText(st);
-  doStatusSummary.textContent = `${st.runtime === 'worker-do' ? 'CF DO' : 'Node'} [${st.mode}/${st.marketWindow}] ${st.etTimeHms} ET · Stream:${st.streamWsState} · Flow:${st.flowWsState} (${st.subscribedContractsCount}合约${spotTxt}${lagTxt}) · D1:${st.dailyStats.d1RowsWritten} R2:${st.dailyStats.r2Puts}次(${r2Mb}MB) · ${futuSyncTxt}`;
+  doStatusSummary.textContent = `${st.runtime === 'worker-do' ? 'CF DO' : 'Node'} [${st.mode}/${st.marketWindow}] ${st.etTimeHms} ET · Stream:${st.streamWsState} · Flow:${st.flowWsState} · FutuWS:${st.futuWsState} (${st.subscribedContractsCount}合约${spotTxt}${lagTxt}) · D1:${st.dailyStats.d1RowsWritten} R2:${st.dailyStats.r2Puts}次(${r2Mb}MB) · ${futuSyncTxt}`;
   if (activeProvider === 'yehangshe') {
     renderYehangsheConnectionStatus();
   }
+  syncAuxiliaryFutuSpxWs();
   syncTopCreditBtn();
 }
 
@@ -896,7 +931,7 @@ function renderYehangsheConnectionStatus(): void {
 
   if (isDoCollectorRuntime && collectorStatus) {
     const st = collectorStatus;
-    yhsStatusLine.textContent = `状态：DO 云端直采 [${st.marketWindow}] · Stream=${st.streamWsState} · Flow=${st.flowWsState} · FutuSync=${st.futuRestSyncState} · ${keyDesc}`;
+    yhsStatusLine.textContent = `状态：DO 云端直采 [${st.marketWindow}] · Stream=${st.streamWsState} · Flow=${st.flowWsState} · FutuWS=${st.futuWsState} · FutuSync=${st.futuRestSyncState} · ${keyDesc}`;
     if (!hasEffectiveYhsKey('market')) {
       connDot.className = 'dot';
       oauthFastBtn.classList.remove('active');
@@ -1052,6 +1087,7 @@ async function runMinuteCloseBackfill(
       futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
       renderTransportStatus(snap.transport, snap.live.liveTradingDate);
     } else {
+      futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
       liveTradingDate = snap.live.liveTradingDate;
       if (snap.yehangsheQuota) renderYehangsheQuota(snap.yehangsheQuota);
     }
@@ -1142,6 +1178,7 @@ async function loadYehangsheSnapshot(): Promise<void> {
     if (!res.ok) return;
     const snap = (await res.json()) as DashboardSnapshot;
     if (activeProvider !== 'yehangshe' || activeSymbol !== snapSymbol) return;
+    futuBrowserWsClient.setMarketPhase(snap.live.marketPhase);
     liveTradingDate = snap.live.liveTradingDate;
     if (snap.yehangsheQuota) {
       renderYehangsheQuota(snap.yehangsheQuota);
@@ -1321,13 +1358,16 @@ function initToolbarControls(): void {
       volSourceFutu = savedVolFutu;
     }
     const savedVolYhs = localStorage.getItem(STORAGE_KEY_VOL_YHS) as VolumeSourceMode | null;
-    if (savedVolYhs === 'none' || savedVolYhs === 'etf') {
+    if (savedVolYhs === 'self' || savedVolYhs === 'etf' || savedVolYhs === 'none') {
       volSourceYhs = savedVolYhs;
+    } else {
+      const legacyVolYhs = localStorage.getItem(LEGACY_STORAGE_KEY_VOL_YHS) as VolumeSourceMode | null;
+      volSourceYhs = legacyVolYhs === 'etf' ? 'etf' : 'self';
     }
   } catch {
     activeSymbol = 'US..SPX';
     volSourceFutu = 'self';
-    volSourceYhs = 'none';
+    volSourceYhs = 'self';
   }
 
   const providerButtons = Array.from(
@@ -1347,13 +1387,16 @@ function initToolbarControls(): void {
     mobVolSourceSection.classList.remove('hidden');
     if (activeProvider === 'yehangshe') {
       volSourceSelect.innerHTML =
-        '<option value="none">量:无</option><option value="etf">量:SPY</option>';
+        '<option value="self">量:SPX(Futu)</option>' +
+        '<option value="etf">量:SPY</option>' +
+        '<option value="none">量:无</option>';
       volSourceSelect.value = volSourceYhs;
       volSourceSelect.classList.toggle('muted', volSourceYhs === 'none');
       volSourceSelect.classList.toggle('alt', volSourceYhs === 'etf');
       mobVolSourceGroup.innerHTML =
-        `<button type="button" class="tv-sheet-seg-btn${volSourceYhs === 'none' ? ' active' : ''}" data-vol="none">无成交量</button>` +
-        `<button type="button" class="tv-sheet-seg-btn${volSourceYhs === 'etf' ? ' active' : ''}" data-vol="etf">SPY 代理</button>`;
+        `<button type="button" class="tv-sheet-seg-btn${volSourceYhs === 'self' ? ' active' : ''}" data-vol="self">SPX(Futu)</button>` +
+        `<button type="button" class="tv-sheet-seg-btn${volSourceYhs === 'etf' ? ' active' : ''}" data-vol="etf">SPY 代理</button>` +
+        `<button type="button" class="tv-sheet-seg-btn${volSourceYhs === 'none' ? ' active' : ''}" data-vol="none">无成交量</button>`;
       panel.setVolumeSource(volSourceYhs);
     } else {
       const idx = activeSymbol === 'US..NDX' ? 'NDX' : 'SPX';
@@ -1376,13 +1419,14 @@ function initToolbarControls(): void {
 
   const applyVolSourceValue = (val: VolumeSourceMode) => {
     if (activeProvider === 'yehangshe') {
-      volSourceYhs = val === 'etf' ? 'etf' : 'none';
+      volSourceYhs = val === 'etf' || val === 'none' ? val : 'self';
       try {
         localStorage.setItem(STORAGE_KEY_VOL_YHS, volSourceYhs);
       } catch {
         // ignore
       }
       syncVolSourceControl();
+      syncAuxiliaryFutuSpxWs();
       if (volSourceYhs === 'etf') {
         void loadYehangsheSnapshot();
       }
@@ -1640,6 +1684,7 @@ function initToolbarControls(): void {
     futuBrowserWsClient.setExtraSymbol(isStockSymbol(target) ? target : null);
     hmPoller.configure({ activeSymbol: target });
     syncVolSourceControl();
+    syncAuxiliaryFutuSpxWs();
     try {
       localStorage.setItem(STORAGE_KEY_SYMBOL, target);
     } catch {
@@ -1701,9 +1746,11 @@ function initToolbarControls(): void {
         yehangshePopover.classList.remove('hidden');
         yehangsheKeyInput.focus();
       }
+      syncAuxiliaryFutuSpxWs();
     } else {
       const switchedFromYhs = previousProvider === 'yehangshe';
       stopYehangsheQuotaHourlyPolling();
+      futuBrowserWsClient.setMode('full');
       if (latestTransport) {
         renderTransportStatus(latestTransport, liveTradingDate);
       }
@@ -2820,6 +2867,7 @@ oauthFastBtn.addEventListener('click', async () => {
       wsState: 'disconnected',
     };
     renderTransportStatus(nextTransport, liveTradingDate);
+    syncAuxiliaryFutuSpxWs();
     return;
   }
   oauthFastBtn.disabled = true;
@@ -2852,7 +2900,10 @@ async function completeFutuOAuthSync(): Promise<void> {
     await refreshAccountProfileFromServer();
     if (!hasEffectiveFutuOAuth()) return;
     if (isWorkerRuntime && activeProvider === 'futu') {
+      futuBrowserWsClient.setMode('full');
       futuBrowserWsClient.start();
+    } else {
+      syncAuxiliaryFutuSpxWs();
     }
     const refreshRes = await fetch(
       `/api/refresh?symbol=${encodeURIComponent(activeSymbol)}&provider=futu&auto=1`,
@@ -3716,6 +3767,10 @@ function initMobileLifecycleRecovery(): void {
       if (isDoCollectorRuntime) {
         collectorWsClient?.start();
       }
+      syncAuxiliaryFutuSpxWs();
+      if (shouldUseBrowserFutuSpxVolFallback()) {
+        futuBrowserWsClient.reconnectIfNeeded();
+      }
       void loadYehangsheSnapshot();
     }
   };
@@ -3727,7 +3782,26 @@ function initMobileLifecycleRecovery(): void {
 async function hydrateAccountAndCollector(): Promise<void> {
   collectorWsClient = new CollectorWsClient(['ticks', 'heatmap', 'flow', 'status'], {
     onTick: (msg) => {
-      if (activeProvider === 'yehangshe' || futuBrowserWsState !== 'connected') {
+      if (activeProvider === 'yehangshe') {
+        if (msg.source === 'futu' && (msg.symbol === 'US..SPX' || msg.symbol === 'US..NDX')) {
+          const volumeOnly = collectorStatus?.streamWsState === 'connected';
+          if (volumeOnly && msg.size <= 0) return;
+          panel.applyLiveExternalTick({
+            symbol: msg.symbol,
+            price: msg.price,
+            size: msg.size,
+            timeMs: msg.timeMs,
+            volumeOnly,
+          });
+          return;
+        }
+        panel.applyLiveExternalTick({
+          symbol: msg.symbol,
+          price: msg.price,
+          size: msg.size,
+          timeMs: msg.timeMs,
+        });
+      } else if (futuBrowserWsState !== 'connected') {
         panel.applyLiveExternalTick({
           symbol: msg.symbol,
           price: msg.price,
@@ -3802,6 +3876,7 @@ async function hydrateAccountAndCollector(): Promise<void> {
   }
   enforceStockExtrasPolicy();
   renderYehangsheConnectionStatus();
+  syncAuxiliaryFutuSpxWs();
   syncTopCreditBtn();
   if (hasEffectiveYhsKey('market')) {
     void fetchYehangsheQuota(true);

@@ -69,7 +69,7 @@ flowchart TB
   Worker --> D1Vis
   Worker --> R2
   DO -->|"WS /v1/stream + /v1/flow/stream + REST"| YHS
-  DO -->|"Overnight WS + 5m REST + EOD + Token Broker"| Futu
+  DO -->|"Overnight + RTH Index WS + 5m REST + EOD + Token Broker"| Futu
   Worker -->|"REST / WS Proxy"| Futu
   Worker -->|"REST (key 仅服务端解密透传)"| YHS
 
@@ -86,7 +86,7 @@ flowchart TB
 ### 2.1 Cloudflare 生产云端模式（主生产形态）
 * **入口**：[`server/worker.ts`](../server/worker.ts)（部署配置模版见 [`wrangler.example.toml`](../wrangler.example.toml)）。
 * **静态资源**：`[assets]` 绑定 `ASSETS`（`./dist`），`run_worker_first = true`，所有请求先经过 Worker 的 HTTPS 强制检查与 [`server/siteAuth.ts`](../server/siteAuth.ts) 全站鉴权门控。
-* **24×5 后台采集器与实时枢纽**：[`server/collectorDo.ts`](../server/collectorDo.ts) 中的 Durable Object 类 `MarketCollectorDO`（全局单例名 `global-collector-v1`，启用 SQLite-backed DO 存储 `new_sqlite_classes = ["MarketCollectorDO"]`），按并发解耦生命周期长连上游 WS（YHS 股市 `04:00–20:05`、Cboe GTH/RTH/Curb `SPXW` NBBO/Skewbot/Straddle、Flow `07:28–17:02`、Futu 夜盘 `19:58–04:02`，并在夜盘并发运行 YHS `option-quotes` 与 Futu WS），配合精准 ET Alarm（`04:00` / `07:28` / `19:58` / `20:06` / `20:13 ET` + 60s watchdog）按需唤醒与退订，5s 计算 Skewbot / HIRO / Flow Pulse、1m 全时段录制 ATM Straddle、轮询 Heatmap / GEX、同步 Futu 日内与 EOD K 线、写 D1 与缓冲写 R2，并通过 Hibernation WebSocket（`/api/ws/live`）向浏览器多频道广播。
+* **24×5 后台采集器与实时枢纽**：[`server/collectorDo.ts`](../server/collectorDo.ts) 中的 Durable Object 类 `MarketCollectorDO`（全局单例名 `global-collector-v1`，启用 SQLite-backed DO 存储 `new_sqlite_classes = ["MarketCollectorDO"]`），按并发解耦生命周期长连上游 WS（YHS 股市 `04:00–20:05`、Cboe GTH/RTH/Curb `SPXW` NBBO/Skewbot/Straddle、Flow `07:28–17:02`、Futu 双模 WS：`19:58–04:02` 夜盘与 `09:28–16:02` RTH 指数实时成分股成交量 `US..SPX`/`US..NDX`，并在夜盘与 RTH 均与 YHS 并发运行），配合精准 ET Alarm（`04:00` / `07:28` / `19:58` / `20:06` / `20:13 ET` + 60s watchdog）按需唤醒与退订，5s 计算 Skewbot / HIRO / Flow Pulse、1m 全时段录制 ATM Straddle、轮询 Heatmap / GEX、同步 Futu 日内与 EOD K 线、写 D1 与缓冲写 R2，并通过 Hibernation WebSocket（`/api/ws/live`）向浏览器多频道广播。
 * **三库分离的 D1 + R2 永久冷存**：
   * `DB`（示例名 `spx-dashboard-db`）：行情主表、日映射、点位、Straddle、Skewbot 点、HIRO 点、KV 状态、账号与加密凭证。
   * `HEATMAP_DB`（示例名 `spx-heatmap-db`，未配置时回退 `DB`）：压缩后的 1m/5m Dealer Heatmap 分桶与开收盘 Dealer GEX。

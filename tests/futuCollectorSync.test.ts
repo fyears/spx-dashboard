@@ -24,13 +24,14 @@ import {
   isFutuEodSyncWindow,
   isFutuIndexSyncWindow,
   isFutuOvernightStocksSyncWindow,
+  resolveCollectorFutuWsMode,
 } from '../server/marketSchedule.ts';
 import {
   FutuOAuthManager,
   type OAuthTokenPersistence,
   type StoredOAuthData,
 } from '../server/oauth.ts';
-import type { D1DatabaseLike, D1PreparedStatementLike } from '../server/store/d1Store.ts';
+import { createD1BindingStore, type D1DatabaseLike, type D1PreparedStatementLike } from '../server/store/d1Store.ts';
 import { SqliteMarketStore } from '../server/store/sqliteStore.ts';
 import { formatEtDate } from '../server/yehangsheRest.ts';
 import type { CollectorStatusResponse } from '../shared/types.ts';
@@ -386,6 +387,96 @@ describe('WS bar source rank vs Futu official REST calibration', () => {
       assert.equal(bars[0]!.close, 6001.9);
       assert.equal(bars[0]!.volume, 12345);
       assert.equal((await store.getLatestBarMeta('US..SPX', 1))?.source, 'futu-cur-1m');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enriches zero-volume higher-rank index bars with Futu WS volume across SQLite and D1 without overwriting OHLC', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-zero-vol-enrich-'));
+    try {
+      const sqliteStore = new SqliteMarketStore(join(dir, 'sqlite.db'));
+      const d1Adapter = new SqliteD1Adapter(join(dir, 'd1.db'));
+      const d1Store = createD1BindingStore(d1Adapter, 'test-d1');
+      await Promise.all([sqliteStore.init(), d1Store.init()]);
+
+      const t1 = Math.floor(etWallTimeToEpochMs('2026-12-08', 10, 0) / 1000);
+      const t2 = t1 + 60;
+      const t3 = t1 + 120;
+
+      for (const [label, store] of [
+        ['sqlite', sqliteStore],
+        ['d1', d1Store],
+      ] as const) {
+        // Case 1: yehangshe-ws-1m (rank 2, vol=0) enriched by futu-ws-1m-partial (rank 1, vol=4200) -> keeps OHLC, updates volume
+        await store.upsertBars(
+          'US..SPX',
+          1,
+          [{ time: t1, open: 6050, high: 6052, low: 6049, close: 6051, volume: 0 }],
+          'yehangshe-ws-1m',
+        );
+        await store.upsertBars(
+          'US..SPX',
+          1,
+          [{ time: t1, open: 6040, high: 6060, low: 6030, close: 6045, volume: 4200 }],
+          'futu-ws-1m-partial',
+        );
+        let meta = await store.getLatestBarMeta('US..SPX', 1);
+        let bars = await store.getBarsRange('US..SPX', 1, { startSec: t1, endSec: t1 });
+        assert.equal(bars[0]!.open, 6050, `${label}: partial must not overwrite rank-2 OHLC`);
+        assert.equal(bars[0]!.close, 6051, `${label}: partial must not overwrite rank-2 close`);
+        assert.equal(bars[0]!.volume, 4200, `${label}: partial volume must enrich zero-volume rank-2 bar`);
+        assert.equal(meta?.source, 'yehangshe-ws-1m', `${label}: rank-2 source stays preserved`);
+
+        // Case 2: rank-3 yehangshe-1m (vol=0) enriched by rank-2 futu-ws-1m (vol=6500), then calibrated by rank-3 futu-cur-1m (vol=7100)
+        await store.upsertBars(
+          'US..SPX',
+          1,
+          [{ time: t2, open: 6051, high: 6053, low: 6050, close: 6052.5, volume: 0 }],
+          'yehangshe-1m',
+        );
+        await store.upsertBars(
+          'US..SPX',
+          1,
+          [{ time: t2, open: 6041, high: 6059, low: 6039, close: 6049, volume: 6500 }],
+          'futu-ws-1m',
+        );
+        bars = await store.getBarsRange('US..SPX', 1, { startSec: t2, endSec: t2 });
+        meta = await store.getLatestBarMeta('US..SPX', 1);
+        assert.equal(bars[0]!.close, 6052.5, `${label}: rank-2 WS must not overwrite rank-3 close`);
+        assert.equal(bars[0]!.volume, 6500, `${label}: rank-2 WS volume enriches zero-volume rank-3 bar`);
+        assert.equal(meta?.source, 'yehangshe-1m', `${label}: rank-3 source stays preserved`);
+
+        await store.upsertBars(
+          'US..SPX',
+          1,
+          [{ time: t2, open: 6051.1, high: 6053.2, low: 6050.1, close: 6052.6, volume: 7100 }],
+          'futu-cur-1m',
+        );
+        bars = await store.getBarsRange('US..SPX', 1, { startSec: t2, endSec: t2 });
+        meta = await store.getLatestBarMeta('US..SPX', 1);
+        assert.equal(bars[0]!.close, 6052.6);
+        assert.equal(bars[0]!.volume, 7100);
+        assert.equal(meta?.source, 'futu-cur-1m');
+
+        // Case 3: both rank-1 partials -> preserves positive volume and source when another rank-1 has vol=0
+        await store.upsertBars(
+          'US..SPX',
+          1,
+          [{ time: t3, open: 6053, high: 6054, low: 6052, close: 6053.5, volume: 3300 }],
+          'futu-ws-1m-partial',
+        );
+        await store.upsertBars(
+          'US..SPX',
+          1,
+          [{ time: t3, open: 6053, high: 6055, low: 6052, close: 6054, volume: 0 }],
+          'yehangshe-ws-1m-partial',
+        );
+        bars = await store.getBarsRange('US..SPX', 1, { startSec: t3, endSec: t3 });
+        meta = await store.getLatestBarMeta('US..SPX', 1);
+        assert.equal(bars[0]!.volume, 3300);
+        assert.equal(meta?.source, 'futu-ws-1m-partial');
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1263,5 +1354,35 @@ describe('MarketCollectorDO OAuth token broker, reload, and status hydration', (
       const wakeWin = getUsMarketWindowState(wakeMs, tc.hasFutuOAuth, 0, tc.hasYhsKey);
       assert.equal(wakeWin.shouldBeAwake, true, `${tc.label}: must be awake at wake time`);
     }
+
+    // 4. resolveCollectorFutuWsMode across Overnight, Premarket, RTH, Curb, Closed, and Unauthorized
+    assert.equal(
+      resolveCollectorFutuWsMode(getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 2, 30), true, 0, true), true),
+      'overnight',
+    );
+    assert.equal(
+      resolveCollectorFutuWsMode(getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 8, 15), true, 0, true), true),
+      null,
+    );
+    assert.equal(
+      resolveCollectorFutuWsMode(getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 10, 30), true, 0, true), true),
+      'rth-index',
+    );
+    assert.equal(
+      resolveCollectorFutuWsMode(getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 16, 15), true, 0, true), true),
+      null,
+    );
+    assert.equal(
+      resolveCollectorFutuWsMode(getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 20, 15), true, 0, true), true),
+      'overnight',
+    );
+    assert.equal(
+      resolveCollectorFutuWsMode(getUsMarketWindowState(etWallTimeToEpochMs('2026-12-12', 14, 0), true, 0, true), true),
+      null,
+    );
+    assert.equal(
+      resolveCollectorFutuWsMode(getUsMarketWindowState(etWallTimeToEpochMs('2026-12-08', 10, 30), false, 0, true), false),
+      null,
+    );
   });
 });

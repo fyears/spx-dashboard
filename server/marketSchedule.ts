@@ -1,6 +1,7 @@
 import { isUsTradingDayStr } from '../shared/usHolidays.ts';
 
 export type UsMarketWindowKind = 'RTH' | 'EXTENDED' | 'OVERNIGHT' | 'CLOSED';
+export type CollectorFutuWsMode = 'overnight' | 'rth-index';
 
 // Code-embedded single source of truth for Cloudflare Cron & Durable Object activation cadence.
 // Keep aligned with `wrangler.example.toml` / local `wrangler.toml` (`crons = ["*/15 * * * *"]`)
@@ -20,6 +21,7 @@ export const COLLECTOR_SCHEDULE_SPEC = {
     yhsFlow: 'Mon-Fri 07:28-17:02 ET (/v1/flow/stream: 07:30 ETF pre, RTH, 16:00-17:00 Curb)',
     heatmap: 'Mon-Fri 09:31-16:15 ET (RTH-only 5m Heatmap & Open/Close GEX)',
     futuOvernight: 'Sun-Thu 19:58-04:02 ET (!isYehangsheHours, runs concurrently with SPXW GTH)',
+    futuRthIndex: 'Mon-Fri 09:28-16:02 ET (US..SPX / US..NDX live WS constituent volume alongside YHS)',
     cmeFutures: 'Sun 18:00-Fri 17:24 ET (daily 17:25-17:59 ET maintenance halt)',
   },
 } as const;
@@ -204,6 +206,22 @@ export function getUsMarketWindowState(
     isFutuOvernight,
     shouldBeAwake,
   };
+}
+
+/**
+ * Resolves which Futu WebSocket subscription mode the Durable Object collector should maintain:
+ * - `'overnight'`: Blue Ocean overnight stocks/ETFs + CME futures (19:58-04:02 ET)
+ * - `'rth-index'`: Cash index live constituent volume (`US..SPX`, `US..NDX`) during RTH (09:28-16:02 ET)
+ * - `null`: Futu OAuth unavailable or outside active Futu WS windows
+ */
+export function resolveCollectorFutuWsMode(
+  win: Pick<UsMarketWindowState, 'isFutuOvernight' | 'isRth'>,
+  hasFutuOAuth: boolean,
+): CollectorFutuWsMode | null {
+  if (!hasFutuOAuth) return null;
+  if (win.isFutuOvernight) return 'overnight';
+  if (win.isRth) return 'rth-index';
+  return null;
 }
 
 /**

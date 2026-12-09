@@ -793,6 +793,46 @@ describe('/health subpage auth gate & healthApi backend', () => {
       );
       assert.equal(preFlowOk.checks.find((c) => c.id === 'ws_streams')?.status, 'ok');
 
+      // 2b. RTH (10:30 ET) with Futu OAuth authorized: requires FutuWS connected too
+      const rthMissingFutu = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+          collectorStatus: makeCollectorStatus({
+            marketWindow: 'RTH',
+            etTime: '10:30:00',
+            flowWsState: 'connected',
+            futuWsState: 'disconnected',
+          }),
+        },
+        { nowMs: Date.UTC(2026, 11, 8, 15, 30, 0) }, // 10:30 EST
+      );
+      assert.equal(rthMissingFutu.viewMode, 'live');
+      const rthFutuErr = rthMissingFutu.checks.find((c) => c.id === 'ws_streams');
+      assert.equal(rthFutuErr?.status, 'error');
+      assert.match(rthFutuErr?.summary ?? '', /FutuWS=disconnected/);
+
+      const rthAllOk = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+          collectorStatus: makeCollectorStatus({
+            marketWindow: 'RTH',
+            etTime: '10:30:00',
+            flowWsState: 'connected',
+            futuWsState: 'connected',
+          }),
+        },
+        { nowMs: Date.UTC(2026, 11, 8, 15, 30, 0) }, // 10:30 EST
+      );
+      assert.equal(rthAllOk.checks.find((c) => c.id === 'ws_streams')?.status, 'ok');
+
       // 3. Cboe Curb (16:20 ET): auto-jumps to after-hours-latest; ws_streams becomes idle
       const curbOverview = await buildHealthOverview(
         {

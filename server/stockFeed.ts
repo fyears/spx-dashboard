@@ -13,7 +13,7 @@ import type {
   TransportStatus,
 } from '../shared/types.ts';
 import { stockSymbolToTicker } from '../shared/types.ts';
-import { isUsExtended1Session } from '../shared/wsBarAggregator.ts';
+import { findRecentExtended1Gap, isUsExtended1Session } from '../shared/wsBarAggregator.ts';
 import { FutuCloudRestClient } from './futuRest.ts';
 import type { MarketStore } from './store/types.ts';
 import {
@@ -34,6 +34,9 @@ const QUOTE_TTL_MS = 3_000;
 const BARS_TTL_MS = 5_000;
 const DAILY_TTL_MS = 10 * 60_000;
 const YHS_CATCHUP_COOLDOWN_MS = 30_000;
+const YHS_GAP_BACKFILL_COOLDOWN_MS = 10 * 60_000;
+const YHS_SAME_GAP_COOLDOWN_MS = 30 * 60_000;
+const YHS_STALE_MATERIALIZE_RETRY_MS = 15_000;
 const FUTU_OVERNIGHT_COOLDOWN_MS = 15_000;
 const MAX_CACHED_TICKERS = 24;
 /** Futu `extended_time`: 1 = pre + regular + after-hours, 2 = overnight + regular. Union is the full 24h session. */
@@ -51,6 +54,9 @@ interface StockCache {
   bars?: StockBarsCacheEntry;
   daily?: { at: number; bars: CandleBar[] };
   yhsCatchupAt?: number;
+  yhsGapBackfillKey?: string;
+  yhsGapBackfillAt?: number;
+  yhsGapBackfillCooldownMs?: number;
   yhsDailyAt?: number;
   futuOvernightAt?: number;
   touchedAt: number;
@@ -240,19 +246,38 @@ export class StockFeed {
     const latestSec = bars1m.length > 0 ? bars1m[bars1m.length - 1]!.time : 0;
     const staleSec = nowMs / 1000 - latestSec;
     const skipRedundantOvernightYhs = phase === 'OVERNIGHT' && !force && bars1m.length >= 30 && staleSec < 12 * 3600;
+    const recentGap = !skipRedundantOvernightYhs ? findRecentExtended1Gap(bars1m, nowMs) : null;
+    const gapCooldownMs =
+      c.yhsGapBackfillKey === recentGap?.key
+        ? (c.yhsGapBackfillCooldownMs ?? YHS_SAME_GAP_COOLDOWN_MS)
+        : YHS_GAP_BACKFILL_COOLDOWN_MS;
+    const shouldGapBackfill =
+      Boolean(yehangsheApiKey) &&
+      recentGap !== null &&
+      (!c.yhsGapBackfillAt || nowMs - c.yhsGapBackfillAt >= gapCooldownMs);
     const shouldCatchup =
       Boolean(yehangsheApiKey) &&
       !skipRedundantOvernightYhs &&
       (force ||
         bars1m.length < 30 ||
+        shouldGapBackfill ||
         (staleSec > 120 && (!c.yhsCatchupAt || nowMs - c.yhsCatchupAt >= YHS_CATCHUP_COOLDOWN_MS)));
 
     if (shouldCatchup && yehangsheApiKey) {
       c.yhsCatchupAt = nowMs;
       try {
         await this.ensureInstrumentRegistered(code);
-        const retryBudget = bars1m.length > 0 ? 0 : 1;
+        const retryBudget = force || shouldGapBackfill || bars1m.length === 0 ? 2 : 0;
         const ohlc = await this.yehangshe.fetchLatestOhlc1m(yehangsheApiKey, code, retryBudget);
+        if (recentGap) {
+          c.yhsGapBackfillKey = recentGap.key;
+          c.yhsGapBackfillAt = nowMs;
+          const ohlcMaxSec = ohlc.length > 0 ? ohlc[ohlc.length - 1]!.time : 0;
+          c.yhsGapBackfillCooldownMs =
+            ohlcMaxSec < recentGap.nextTimeSec
+              ? YHS_STALE_MATERIALIZE_RETRY_MS
+              : YHS_SAME_GAP_COOLDOWN_MS;
+        }
         if (ohlc.length > 0) {
           await this.store.upsertBars(code, 1, ohlc, 'yehangshe-1m');
           bars1m = mergeBarLists(bars1m, ohlc);
@@ -273,6 +298,11 @@ export class StockFeed {
           }
         }
       } catch (err) {
+        if (recentGap) {
+          c.yhsGapBackfillKey = recentGap.key;
+          c.yhsGapBackfillAt = nowMs;
+          c.yhsGapBackfillCooldownMs = YHS_STALE_MATERIALIZE_RETRY_MS;
+        }
         if (bars1m.length === 0) {
           console.warn(`[stockFeed:1m:${code}]`, err instanceof Error ? err.message : err);
         }

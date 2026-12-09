@@ -40,7 +40,7 @@ import {
   type StoredHiroPoint,
   type StoredSkewbotPoint,
 } from '../shared/types.ts';
-import { WsBarAggregator } from '../shared/wsBarAggregator.ts';
+import { WsBarAggregator, isUsRegularTradingHour } from '../shared/wsBarAggregator.ts';
 import { decryptSecret, encryptSecret } from './accountCrypto.ts';
 import { normalizeWatchlist } from './apiCore.ts';
 import {
@@ -53,6 +53,8 @@ import {
   isFutuIndexSyncWindow,
   isFutuOvernightStocksSyncWindow,
   parseOccContract,
+  resolveCollectorFutuWsMode,
+  type CollectorFutuWsMode,
   type EtClockSnapshot,
   type UsMarketWindowState,
 } from './marketSchedule.ts';
@@ -205,6 +207,7 @@ const DAILY_LIMITS = {
 const VALID_CHANNELS = new Set(['ticks', 'skewbot', 'flow', 'hiro', 'heatmap', 'status']);
 const FUTU_WS_HTTP = 'https://webapi-quote.futunn.com/ws';
 const FUTU_WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
+const FUTU_RTH_INDEX_SYMBOLS: readonly ChartSymbol[] = ['US..SPX', 'US..NDX'];
 const YEHANGSHE_STREAM_HTTP = 'https://stream.yehangshe.com/v1/stream';
 const YEHANGSHE_FLOW_HTTP = 'https://stream.yehangshe.com/v1/flow/stream';
 const R2_FLUSH_INTERVAL_MS = 5 * 60_000;
@@ -219,6 +222,24 @@ const R2_EARLY_FLUSH_TICKER_BYTES = 3 * 1024 * 1024;
 const R2_EARLY_FLUSH_TARGET_STREAM_BYTES = 6 * 1024 * 1024;
 const SPX0DTE_FLOW_DEDUPE_TTL_MS = 5 * 60_000;
 const SPX0DTE_FLOW_DEDUPE_MAX_ENTRIES = 15_000;
+const STOCK_TRADES_UNACKED_RETRY_MS = 15_000;
+const STOCK_TRADES_MAX_UNACKED_RETRIES = 2;
+const STREAM_SUB_ERROR_BACKOFF_MS = 15_000;
+const STOCK_TRADES_SILENT_RTH_MS = 90_000;
+const STOCK_TRADES_SILENT_EXT_MS = 180_000;
+const STOCK_TRADES_RESUB_GRACE_MS = 60_000;
+const STOCK_TRADES_ESCALATED_COOLDOWN_MS = 5 * 60_000;
+const LIQUID_STOCK_WATCHDOG_TICKERS = new Set([
+  'SPY',
+  'QQQ',
+  'NVDA',
+  'TSLA',
+  'AAPL',
+  'MSFT',
+  'GOOGL',
+  'AMZN',
+  'META',
+]);
 const NON_OHLC_SIP_CONDITIONS = new Set([
   'W',
   'P',
@@ -409,6 +430,12 @@ function toChartSymbolFromTicker(ticker: string): ChartSymbol | null {
   const stock = normalizeStockTicker(clean);
   if (stock) return `US.${stock}`;
   return null;
+}
+
+function toTickerFromChartSymbol(sym: string): string {
+  if (sym.startsWith('US..')) return sym.slice(4);
+  if (sym.startsWith('US.')) return sym.slice(3);
+  return sym;
 }
 
 function addCalendarDaysIso(dateStr: string, deltaDays: number): string {
@@ -728,6 +755,7 @@ export class MarketCollectorDO {
   private flowConnecting = false;
 
   private futuWs: WebSocket | null = null;
+  private futuWsMode: CollectorFutuWsMode | null = null;
   private futuWsState: CollectorWsStatus = 'sleeping';
   private futuWsDetail = 'Idle';
   private futuAuthed = false;
@@ -740,9 +768,22 @@ export class MarketCollectorDO {
   private streamSubStockTickers: string[] = [];
   private streamSubEtDate = '';
   private flowSubEtDate = '';
+  private streamConnectedAtMs = 0;
+  private streamEquitiesSubSentAtMs = 0;
+  private streamEquitiesSubAcked = false;
+  private streamEquitiesSubUnackedRetries = 0;
+  private streamEquitiesSubRetryAfterMs = 0;
+  private streamIndexSubRetryAfterMs = 0;
+  private streamOptionsSubRetryAfterMs = 0;
+  private lastStockTradeRecvAtMs = 0;
+  private stockTradeSilentStage: 0 | 1 = 0;
+  private stockTradeConsecutiveReconnects = 0;
+  private stockTradeReconnectCooldownUntilMs = 0;
 
   // Market data & Skewbot accumulators
   private readonly barAggregator = new WsBarAggregator({ graceMs: 3000, lateTickWindowMs: 10_000 });
+  private readonly futuBarAggregator = new WsBarAggregator({ graceMs: 3000, lateTickWindowMs: 10_000 });
+  private readonly futuWsCumVol = new Map<string, { sessionKey: string; volume: number }>();
   private readonly nbboBook = new Map<string, NbboQuote>();
   private readonly nbboLastArchived = new Map<string, { bid: number; ask: number; atMs: number }>();
   private latestSpxNetGexUsd = 0;
@@ -762,6 +803,7 @@ export class MarketCollectorDO {
   private lastEventTsMs: number | null = null;
   private lastRecvTsMs: number | null = null;
   private lastTickBroadcastAt = new Map<string, number>();
+  private pendingBroadcastVol = new Map<string, { minuteSec: number; vol: number }>();
 
   private skewbotSession: SkewbotSessionState | null = null;
   private latestSkewbotFrame: SkewbotComputedFrame | null = null;
@@ -969,6 +1011,8 @@ export class MarketCollectorDO {
     }
     this.flowEgressBytes = 0;
     this.streamEgressBytes = 0;
+    this.stockTradeConsecutiveReconnects = 0;
+    this.stockTradeReconnectCooldownUntilMs = 0;
     this.prevCloseLoadedDate = '';
     this.hiroAccumulator = null;
     this.hiroSessionDate = '';
@@ -1111,9 +1155,14 @@ export class MarketCollectorDO {
       this.futuRestSyncDetail = 'Futu OAuth 未授权';
     } else if (force || (curData && curData.updatedAtMs > prevUpdatedAt)) {
       this.futuRestCooldownUntilMs = 0;
+      this.futuRetryAfterMs = 0;
       if (this.futuRestSyncState === 'paused-auth') {
         this.futuRestSyncState = 'idle';
         this.futuRestSyncDetail = 'Ready';
+      }
+      if (this.futuWsState === 'paused-auth') {
+        this.futuWsState = 'sleeping';
+        this.futuWsDetail = 'Futu OAuth updated';
       }
     }
 
@@ -1577,11 +1626,11 @@ export class MarketCollectorDO {
     const wantYhsOptions = win.isSpxOptionQuoteWindow && Boolean(win.activeSpxOptionExpiry);
     const wantYhsStream = (wantYhsEquities || wantYhsOptions) && hasYhsKey;
     const wantYhsFlow = (win.isYehangsheFlowWindow || now < this.forceWakeUntilMs) && hasYhsKey;
-    const wantFutuOvernight = win.isFutuOvernight && this.hasFutuOAuth;
+    const desiredFutuMode = resolveCollectorFutuWsMode(win, this.hasFutuOAuth);
 
     if (
       !win.shouldBeAwake ||
-      (!wantYhsStream && !wantYhsFlow && !wantFutuOvernight && !win.isYehangsheHours)
+      (!wantYhsStream && !wantYhsFlow && desiredFutuMode === null && !win.isYehangsheHours)
     ) {
       if (allowSleepTransition) {
         await this.enterSleepMode(now, win.clock.dateStr);
@@ -1604,12 +1653,20 @@ export class MarketCollectorDO {
     this.nextAlarmMs = nextWatchdog;
     await this.ctx.storage.setAlarm(nextWatchdog);
 
-    if (wantFutuOvernight) {
-      if (!this.futuWs && now >= this.futuRetryAfterMs) {
-        void this.connectFutuOvernightWs();
+    if (desiredFutuMode) {
+      if (this.futuWs && this.futuWsMode !== desiredFutuMode) {
+        this.closeFutuWs(`Switching Futu WS mode -> ${desiredFutuMode}`);
+      }
+      if (
+        !this.futuWs &&
+        !this.futuConnecting &&
+        now >= this.futuRetryAfterMs &&
+        this.futuWsState !== 'paused-cap'
+      ) {
+        void this.connectFutuWs(desiredFutuMode);
       }
     } else {
-      this.closeFutuWs('Outside overnight window');
+      this.closeFutuWs('Outside Futu WS window (overnight / RTH)');
     }
 
     if (!hasYhsKey) {
@@ -1715,7 +1772,7 @@ export class MarketCollectorDO {
     const wantYhsStream = (wantYhsEquities || wantYhsOptions) && Boolean(this.yehangsheApiKey);
     const wantYhsFlow =
       (win.isYehangsheFlowWindow || now < this.forceWakeUntilMs) && Boolean(this.yehangsheApiKey);
-    const wantFutuOvernight = win.isFutuOvernight && this.hasFutuOAuth;
+    const desiredFutuMode = resolveCollectorFutuWsMode(win, this.hasFutuOAuth);
 
     if (
       wantYhsStream &&
@@ -1740,15 +1797,21 @@ export class MarketCollectorDO {
       void this.connectYehangsheFlow(win.clock.dateStr);
     }
 
-    if (
-      wantFutuOvernight &&
-      !this.futuWs &&
-      !this.futuConnecting &&
-      this.futuWsState !== 'paused-cap' &&
-      this.futuWsState !== 'paused-auth' &&
-      now >= this.futuRetryAfterMs
-    ) {
-      void this.connectFutuOvernightWs();
+    if (desiredFutuMode) {
+      if (this.futuWs && this.futuWsMode !== desiredFutuMode) {
+        this.closeFutuWs(`Switching Futu WS mode -> ${desiredFutuMode}`);
+      }
+      if (
+        !this.futuWs &&
+        !this.futuConnecting &&
+        this.futuWsState !== 'paused-cap' &&
+        this.futuWsState !== 'paused-auth' &&
+        now >= this.futuRetryAfterMs
+      ) {
+        void this.connectFutuWs(desiredFutuMode);
+      }
+    } else if (this.futuWs) {
+      this.closeFutuWs('Outside Futu WS window (overnight / RTH)');
     }
   }
 
@@ -1829,6 +1892,7 @@ export class MarketCollectorDO {
       this.streamEquitiesSubscribed = false;
       this.streamSubIndexTickers = [];
       this.streamSubStockTickers = [];
+      this.resetPerConnectionStreamSubTracking();
       this.streamSubEtDate = win.clock.dateStr;
       this.streamConnectAttempt = 0;
 
@@ -1870,6 +1934,7 @@ export class MarketCollectorDO {
         this.streamSubStockTickers = [];
         this.subscribedContracts = [];
         this.subscribedCenterStrike = null;
+        this.resetPerConnectionStreamSubTracking();
         const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
         if (flushed.length > 0) {
           void this.persistAggregatedBars(flushed, 'yehangshe-ws-1m');
@@ -1904,6 +1969,17 @@ export class MarketCollectorDO {
     }
   }
 
+  private resetPerConnectionStreamSubTracking(): void {
+    this.streamConnectedAtMs = 0;
+    this.streamEquitiesSubSentAtMs = 0;
+    this.streamEquitiesSubAcked = false;
+    this.streamEquitiesSubUnackedRetries = 0;
+    this.streamEquitiesSubRetryAfterMs = 0;
+    this.streamIndexSubRetryAfterMs = 0;
+    this.streamOptionsSubRetryAfterMs = 0;
+    this.stockTradeSilentStage = 0;
+  }
+
   private sendYehangsheInitialSubscriptions(
     _ws: WebSocket,
     win: UsMarketWindowState,
@@ -1914,6 +1990,13 @@ export class MarketCollectorDO {
     this.streamSubStockTickers = [];
     this.subscribedContracts = [];
     this.subscribedCenterStrike = null;
+    this.streamEquitiesSubSentAtMs = 0;
+    this.streamEquitiesSubAcked = false;
+    this.streamEquitiesSubUnackedRetries = 0;
+    this.streamEquitiesSubRetryAfterMs = 0;
+    this.streamIndexSubRetryAfterMs = 0;
+    this.streamOptionsSubRetryAfterMs = 0;
+    this.stockTradeSilentStage = 0;
     this.syncYehangsheStreamSubscriptions(win, nowMs);
   }
 
@@ -1940,7 +2023,7 @@ export class MarketCollectorDO {
 
     try {
       if (idxChanged) {
-        if (this.streamSubIndexTickers.length > 0) {
+        if (this.streamSubIndexTickers.length > 0 && nextIndexTickers.length === 0) {
           ws.send(
             JSON.stringify({
               type: 'unsubscribe',
@@ -1949,22 +2032,34 @@ export class MarketCollectorDO {
               tickers: this.streamSubIndexTickers,
             }),
           );
+          this.streamSubIndexTickers = [];
+        } else if (nowMs >= this.streamIndexSubRetryAfterMs) {
+          if (this.streamSubIndexTickers.length > 0) {
+            ws.send(
+              JSON.stringify({
+                type: 'unsubscribe',
+                id: 'do-idx-unsub',
+                channel: 'index-price',
+                tickers: this.streamSubIndexTickers,
+              }),
+            );
+          }
+          if (nextIndexTickers.length > 0) {
+            ws.send(
+              JSON.stringify({
+                type: 'subscribe',
+                id: 'do-idx',
+                channel: 'index-price',
+                tickers: nextIndexTickers,
+              }),
+            );
+          }
+          this.streamSubIndexTickers = nextIndexTickers;
         }
-        if (nextIndexTickers.length > 0) {
-          ws.send(
-            JSON.stringify({
-              type: 'subscribe',
-              id: 'do-idx',
-              channel: 'index-price',
-              tickers: nextIndexTickers,
-            }),
-          );
-        }
-        this.streamSubIndexTickers = nextIndexTickers;
       }
 
       if (eqChanged) {
-        if (this.streamSubStockTickers.length > 0) {
+        if (this.streamSubStockTickers.length > 0 && nextStockTickers.length === 0) {
           ws.send(
             JSON.stringify({
               type: 'unsubscribe',
@@ -1973,20 +2068,46 @@ export class MarketCollectorDO {
               tickers: this.streamSubStockTickers,
             }),
           );
+          this.streamSubStockTickers = [];
+          this.streamEquitiesSubSentAtMs = 0;
+          this.streamEquitiesSubAcked = false;
+          this.streamEquitiesSubUnackedRetries = 0;
+          this.stockTradeSilentStage = 0;
+        } else if (nowMs >= this.streamEquitiesSubRetryAfterMs) {
+          if (this.streamSubStockTickers.length > 0) {
+            ws.send(
+              JSON.stringify({
+                type: 'unsubscribe',
+                id: 'do-eq-unsub',
+                channel: 'stock-trades',
+                tickers: this.streamSubStockTickers,
+              }),
+            );
+          }
+          if (nextStockTickers.length > 0) {
+            ws.send(
+              JSON.stringify({
+                type: 'subscribe',
+                id: 'do-eq',
+                channel: 'stock-trades',
+                tickers: nextStockTickers,
+              }),
+            );
+            this.streamEquitiesSubSentAtMs = nowMs;
+            this.streamEquitiesSubAcked = false;
+            this.streamEquitiesSubUnackedRetries = 0;
+            this.stockTradeSilentStage = 0;
+          } else {
+            this.streamEquitiesSubSentAtMs = 0;
+            this.streamEquitiesSubAcked = false;
+            this.streamEquitiesSubUnackedRetries = 0;
+            this.stockTradeSilentStage = 0;
+          }
+          this.streamSubStockTickers = nextStockTickers;
         }
-        if (nextStockTickers.length > 0) {
-          ws.send(
-            JSON.stringify({
-              type: 'subscribe',
-              id: 'do-eq',
-              channel: 'stock-trades',
-              tickers: nextStockTickers,
-            }),
-          );
-        }
-        this.streamSubStockTickers = nextStockTickers;
       }
-      this.streamEquitiesSubscribed = nextIndexTickers.length > 0 || nextStockTickers.length > 0;
+      this.streamEquitiesSubscribed =
+        this.streamSubIndexTickers.length > 0 || this.streamSubStockTickers.length > 0;
     } catch {
       return;
     }
@@ -2043,6 +2164,9 @@ export class MarketCollectorDO {
     const nextSet = new Set(nextContracts);
     const toUnsub = this.subscribedContracts.filter((c) => !nextSet.has(c));
     const toSub = nextContracts.filter((c) => !prevSet.has(c));
+    if (toSub.length > 0 && nowMs < this.streamOptionsSubRetryAfterMs) {
+      return;
+    }
 
     try {
       if (toUnsub.length > 0) {
@@ -2092,6 +2216,8 @@ export class MarketCollectorDO {
       this.streamReadyForSub = true;
       this.streamWsState = 'connected';
       this.streamWsDetail = 'Connected /v1/stream';
+      this.streamConnectedAtMs = recvTsMs;
+      this.stockTradeSilentStage = 0;
       this.barAggregator.markConnected(recvTsMs);
       const win = getUsMarketWindowState(
         recvTsMs,
@@ -2103,7 +2229,21 @@ export class MarketCollectorDO {
       this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
       return;
     }
-    if (typeStr === 'subscribed' || typeStr === 'unsubscribed' || typeStr === 'pong') {
+    if (typeStr === 'subscribed') {
+      const ackId = String(msg.id ?? '');
+      const ackCh = String(msg.channel ?? '');
+      const ackChannels = Array.isArray(msg.channels) ? msg.channels.map((c) => String(c)) : [];
+      if (
+        ackId === 'do-eq' ||
+        ackCh === 'stock-trades' ||
+        ackChannels.includes('stock-trades')
+      ) {
+        this.streamEquitiesSubAcked = true;
+        this.streamEquitiesSubUnackedRetries = 0;
+      }
+      return;
+    }
+    if (typeStr === 'unsubscribed' || typeStr === 'pong') {
       return;
     }
     if (typeStr === 'ping') {
@@ -2124,6 +2264,29 @@ export class MarketCollectorDO {
         this.applyStreamCapPause(`Upstream Yehangshe 4009 cap: ${text}`);
         void this.ctx.storage.put('dailyStats', this.dailyStats);
         this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+      } else {
+        const errId = String(msg.id ?? '');
+        const errCh = String(msg.channel ?? '');
+        if (
+          errId === 'do-eq' ||
+          errCh === 'stock-trades' ||
+          (!errId && !errCh && this.streamSubStockTickers.length > 0 && !this.streamEquitiesSubAcked)
+        ) {
+          this.streamSubStockTickers = [];
+          this.streamEquitiesSubAcked = false;
+          this.streamEquitiesSubSentAtMs = 0;
+          this.streamEquitiesSubUnackedRetries = 0;
+          this.streamEquitiesSubRetryAfterMs = recvTsMs + STREAM_SUB_ERROR_BACKOFF_MS;
+        }
+        if (errId === 'do-idx' || errCh === 'index-price') {
+          this.streamSubIndexTickers = [];
+          this.streamIndexSubRetryAfterMs = recvTsMs + STREAM_SUB_ERROR_BACKOFF_MS;
+        }
+        if (errId === 'do-opt-sub' || errCh === 'option-quotes') {
+          this.subscribedContracts = [];
+          this.subscribedCenterStrike = null;
+          this.streamOptionsSubRetryAfterMs = recvTsMs + STREAM_SUB_ERROR_BACKOFF_MS;
+        }
       }
       return;
     }
@@ -2142,6 +2305,15 @@ export class MarketCollectorDO {
       : rowsRaw && typeof rowsRaw === 'object'
         ? [rowsRaw as Record<string, unknown>]
         : [];
+
+    if (channel === 'stock-trades' && rows.length > 0) {
+      this.lastStockTradeRecvAtMs = recvTsMs;
+      this.streamEquitiesSubAcked = true;
+      this.streamEquitiesSubUnackedRetries = 0;
+      this.stockTradeSilentStage = 0;
+      this.stockTradeConsecutiveReconnects = 0;
+      this.stockTradeReconnectCooldownUntilMs = 0;
+    }
 
     for (const row of rows) {
       if (!row || typeof row !== 'object') continue;
@@ -2252,7 +2424,10 @@ export class MarketCollectorDO {
     this.lastEventTsMs = eventTsMs;
     this.lastRecvTsMs = recvTsMs;
 
-    const { closed, accepted } = this.barAggregator.ingestTickWithStatus({
+    const tickSource: 'yehangshe' | 'futu' = sourcePrefix === 'futu-ws-1m' ? 'futu' : 'yehangshe';
+    const agg = tickSource === 'futu' ? this.futuBarAggregator : this.barAggregator;
+
+    const { closed, accepted } = agg.ingestTickWithStatus({
       symbol,
       price,
       volumeDelta,
@@ -2270,6 +2445,7 @@ export class MarketCollectorDO {
       {
         ticker,
         symbol,
+        source: tickSource,
         price,
         size: volumeDelta,
         ...(accepted ? {} : { outlier_filtered: true }),
@@ -2301,17 +2477,32 @@ export class MarketCollectorDO {
       }
     }
 
-    const lastSent = this.lastTickBroadcastAt.get(symbol) ?? 0;
-    if (recvTsMs - lastSent >= 250) {
-      this.lastTickBroadcastAt.set(symbol, recvTsMs);
+    const bcastKey = `${symbol}|${tickSource}`;
+    const lastSent = this.lastTickBroadcastAt.get(bcastKey) ?? 0;
+    const minuteSec = Math.floor(eventTsMs / 60_000) * 60;
+    const isIdxFutuVol =
+      (symbol === 'US..SPX' || symbol === 'US..NDX') && tickSource === 'futu' && volumeDelta > 0;
+    const pending = this.pendingBroadcastVol.get(bcastKey);
+    const minuteChanged = Boolean(pending && pending.minuteSec !== minuteSec && pending.vol > 0);
+
+    if (isIdxFutuVol || minuteChanged || recvTsMs - lastSent >= 250) {
+      const carryVol = pending && pending.minuteSec === minuteSec ? pending.vol : 0;
+      this.pendingBroadcastVol.delete(bcastKey);
+      this.lastTickBroadcastAt.set(bcastKey, recvTsMs);
       this.broadcast('ticks', {
         type: 'tick',
         symbol,
         ticker,
+        source: tickSource,
         price,
-        size: volumeDelta,
+        size: carryVol + volumeDelta,
         timeMs: eventTsMs,
         recvTimeMs: recvTsMs,
+      });
+    } else if (volumeDelta > 0) {
+      this.pendingBroadcastVol.set(bcastKey, {
+        minuteSec,
+        vol: (pending && pending.minuteSec === minuteSec ? pending.vol : 0) + volumeDelta,
       });
     }
   }
@@ -2736,7 +2927,7 @@ export class MarketCollectorDO {
     }
   }
 
-  // ==================== FUTU OVERNIGHT WS ====================
+  // ==================== FUTU OUTBOUND WS (OVERNIGHT + RTH INDEX VOLUME) ====================
 
   private getOvernightStockSymbols(): string[] {
     const syms: string[] = ['US.SPY', 'US.QQQ'];
@@ -2749,7 +2940,7 @@ export class MarketCollectorDO {
     return syms;
   }
 
-  private async connectFutuOvernightWs(): Promise<void> {
+  private async connectFutuWs(mode: CollectorFutuWsMode): Promise<void> {
     if (!this.hasFutuOAuth || this.futuWs || this.futuConnecting) return;
     this.futuConnecting = true;
     try {
@@ -2758,6 +2949,7 @@ export class MarketCollectorDO {
         const status = this.futuOAuth.getLastRefreshStatus();
         const errMsg = this.futuOAuth.getLastRefreshError() || 'Futu OAuth unavailable';
         const isPermanent = status === 400 || status === 401 || !this.futuOAuth.getState().authorized;
+        this.futuWsMode = null;
         this.futuWsState = 'paused-auth';
         this.futuWsDetail = errMsg;
         this.futuRetryAfterMs = Date.now() + (isPermanent ? 15 * 60_000 : 60_000);
@@ -2767,15 +2959,18 @@ export class MarketCollectorDO {
         return;
       }
 
+      this.futuWsMode = mode;
       this.futuWsState = 'connecting';
-      this.futuWsDetail = 'Connecting Futu overnight WS...';
+      this.futuWsDetail =
+        mode === 'rth-index'
+          ? 'Connecting Futu RTH index WS...'
+          : 'Connecting Futu overnight WS...';
       this.futuAuthed = false;
 
-      const overnightSyms: string[] = [
-        ...this.getOvernightStockSymbols(),
-        'US.ESmain',
-        'US.NQmain',
-      ];
+      const subSymbols: string[] =
+        mode === 'rth-index'
+          ? [...FUTU_RTH_INDEX_SYMBOLS]
+          : [...this.getOvernightStockSymbols(), 'US.ESmain', 'US.NQmain'];
 
       try {
         let ws: WebSocket | null = null;
@@ -2814,7 +3009,7 @@ export class MarketCollectorDO {
           const recvTsMs = Date.now();
           const raw = (ev as MessageEvent).data;
           if (typeof raw !== 'string') return;
-          this.handleFutuMessage(ws, raw, recvTsMs, overnightSyms);
+          this.handleFutuMessage(ws, raw, recvTsMs, mode, subSymbols);
         });
 
         ws.addEventListener('error', () => {
@@ -2826,14 +3021,17 @@ export class MarketCollectorDO {
         ws.addEventListener('close', () => {
           if (this.futuWs !== ws) return;
           this.futuWs = null;
+          this.futuWsMode = null;
           this.futuAuthed = false;
-          const flushed = this.barAggregator.flushAllOnDisconnect(Date.now());
+          this.futuWsCumVol.clear();
+          const flushed = this.futuBarAggregator.flushAllOnDisconnect(Date.now());
           if (flushed.length > 0) {
             void this.persistAggregatedBars(flushed, 'futu-ws-1m');
           }
           if (this.futuWsState !== 'sleeping') {
             this.futuWsState = 'disconnected';
             this.futuRetryAfterMs = Date.now() + 5000;
+            this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
           }
         });
 
@@ -2844,6 +3042,7 @@ export class MarketCollectorDO {
         }
       } catch (err) {
         this.futuWs = null;
+        this.futuWsMode = null;
         this.futuWsState = 'error';
         this.futuWsDetail = err instanceof Error ? err.message : String(err);
         this.futuRetryAfterMs = Date.now() + 10_000;
@@ -2857,7 +3056,8 @@ export class MarketCollectorDO {
     ws: WebSocket,
     raw: string,
     recvTsMs: number,
-    overnightSyms: string[],
+    mode: CollectorFutuWsMode,
+    subSymbols: string[],
   ): void {
     let msg: Record<string, unknown>;
     try {
@@ -2881,10 +3081,17 @@ export class MarketCollectorDO {
       }
       this.futuAuthed = true;
       this.futuWsState = 'connected';
-      this.futuWsDetail = `Overnight connected (${overnightSyms.length} syms)`;
-      this.barAggregator.markConnected(recvTsMs);
-      ws.send(JSON.stringify({ id: `sub-q-${recvTsMs}`, action: 'subscribe', quote: overnightSyms }));
-      ws.send(JSON.stringify({ id: `sub-t-${recvTsMs}`, action: 'subscribe', ticker: overnightSyms }));
+      this.futuWsDetail =
+        mode === 'rth-index'
+          ? `RTH index volume connected (${subSymbols.join(', ')})`
+          : `Overnight connected (${subSymbols.length} syms)`;
+      this.futuBarAggregator.markConnected(recvTsMs);
+      this.futuWsCumVol.clear();
+      ws.send(JSON.stringify({ id: `sub-q-${recvTsMs}`, action: 'subscribe', quote: subSymbols }));
+      if (mode === 'overnight') {
+        ws.send(JSON.stringify({ id: `sub-t-${recvTsMs}`, action: 'subscribe', ticker: subSymbols }));
+      }
+      this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
       return;
     }
 
@@ -2912,7 +3119,7 @@ export class MarketCollectorDO {
         );
         this.ingestPriceTick(
           sym as ChartSymbol,
-          sym.slice(3),
+          toTickerFromChartSymbol(sym),
           price,
           size,
           eventTsMs,
@@ -2924,6 +3131,60 @@ export class MarketCollectorDO {
       const payload = (msg.data && typeof msg.data === 'object' ? msg.data : msg) as Record<string, unknown>;
       const sym = String(msg.symbol ?? payload.symbol ?? payload.code ?? '');
       if (!sym.startsWith('US.')) return;
+      const isIdx = sym === 'US..SPX' || sym === 'US..NDX';
+
+      if (isIdx) {
+        const price = Number(payload.last_price ?? payload.price);
+        if (!Number.isFinite(price) || price <= 0) return;
+        const eventTsMs = normalizeWsEventTimeMs(
+          payload.data_time_ms ?? payload.data_time,
+          pushTsMs,
+        );
+        if (!isUsRegularTradingHour(Math.floor(eventTsMs / 1000))) return;
+
+        let deltaVol = 0;
+        if (payload.volume !== undefined && payload.volume !== null && payload.volume !== '') {
+          const rawCumVol = Number(payload.volume);
+          if (Number.isFinite(rawCumVol) && rawCumVol >= 0) {
+            const sessionKey = `CASH:${formatEtDate(eventTsMs)}`;
+            const prev = this.futuWsCumVol.get(sym);
+            if (prev && prev.sessionKey === sessionKey) {
+              if (rawCumVol > prev.volume) {
+                deltaVol = rawCumVol - prev.volume;
+                this.futuWsCumVol.set(sym, { sessionKey, volume: rawCumVol });
+              }
+            } else {
+              this.futuWsCumVol.set(sym, { sessionKey, volume: rawCumVol });
+            }
+          }
+        }
+
+        if (
+          sym === 'US..SPX' &&
+          (!this.yehangsheApiKey ||
+            this.streamWsState !== 'connected' ||
+            recvTsMs - this.latestSpxCashTickAtMs > 15_000)
+        ) {
+          this.latestSpot = price;
+          this.latestSpxCashTickAtMs = eventTsMs;
+          if (recvTsMs - eventTsMs <= 120_000) {
+            this.latestSpxRefSpot = price;
+            this.latestSpxRefSpotAtMs = recvTsMs;
+          }
+        }
+
+        this.ingestPriceTick(
+          sym as ChartSymbol,
+          toTickerFromChartSymbol(sym),
+          price,
+          deltaVol,
+          eventTsMs,
+          recvTsMs,
+          'futu-ws-1m',
+        );
+        return;
+      }
+
       const ov = payload.overnight && typeof payload.overnight === 'object'
         ? (payload.overnight as Record<string, unknown>)
         : null;
@@ -2935,7 +3196,7 @@ export class MarketCollectorDO {
       );
       this.ingestPriceTick(
         sym as ChartSymbol,
-        sym.slice(3),
+        toTickerFromChartSymbol(sym),
         price,
         0,
         eventTsMs,
@@ -2960,9 +3221,137 @@ export class MarketCollectorDO {
     this.streamSubStockTickers = [];
     this.subscribedContracts = [];
     this.subscribedCenterStrike = null;
+    this.resetPerConnectionStreamSubTracking();
     if (this.streamWsState !== 'paused-cap' && this.streamWsState !== 'paused-auth') {
       this.streamWsState = 'sleeping';
       this.streamWsDetail = reason;
+    }
+  }
+
+  private forceReconnectStreamWs(reason: string, nowMs: number): void {
+    const oldWs = this.streamWs;
+    this.streamWs = null;
+    if (oldWs) {
+      try {
+        oldWs.close(1000, reason);
+      } catch {
+        // ignore
+      }
+    }
+    const flushed = this.barAggregator.flushAllOnDisconnect(nowMs);
+    if (flushed.length > 0) {
+      void this.persistAggregatedBars(flushed, 'yehangshe-ws-1m');
+    }
+    this.streamReadyForSub = false;
+    this.streamEquitiesSubscribed = false;
+    this.streamSubIndexTickers = [];
+    this.streamSubStockTickers = [];
+    this.subscribedContracts = [];
+    this.subscribedCenterStrike = null;
+    this.resetPerConnectionStreamSubTracking();
+    this.streamWsState = 'disconnected';
+    this.streamWsDetail = reason.slice(0, 140);
+    this.streamRetryAfterMs = nowMs + 2_000;
+    this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+  }
+
+  private checkStockTradesChannelHealth(win: UsMarketWindowState, nowMs: number): void {
+    const ws = this.streamWs;
+    if (
+      !ws ||
+      !this.streamReadyForSub ||
+      this.streamWsState !== 'connected' ||
+      this.streamSubStockTickers.length === 0 ||
+      !win.clock.isTradingDay ||
+      win.clock.mins < 4 * 60 ||
+      win.clock.mins >= 20 * 60
+    ) {
+      return;
+    }
+    if (this.streamEquitiesSubSentAtMs > nowMs) {
+      return;
+    }
+
+    if (
+      this.stockTradeSilentStage === 0 &&
+      !this.streamEquitiesSubAcked &&
+      this.streamEquitiesSubSentAtMs > 0 &&
+      this.lastStockTradeRecvAtMs < this.streamEquitiesSubSentAtMs &&
+      this.streamEquitiesSubUnackedRetries < STOCK_TRADES_MAX_UNACKED_RETRIES &&
+      nowMs - this.streamEquitiesSubSentAtMs >= STOCK_TRADES_UNACKED_RETRY_MS
+    ) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe',
+            id: 'do-eq',
+            channel: 'stock-trades',
+            tickers: this.streamSubStockTickers,
+          }),
+        );
+        this.streamEquitiesSubUnackedRetries += 1;
+        this.streamEquitiesSubSentAtMs = nowMs;
+      } catch {
+        // ignore send error; close handler will clean up
+      }
+      return;
+    }
+
+    const hasLiquidWatchdogTicker =
+      this.streamSubStockTickers.length >= 3 ||
+      this.streamSubStockTickers.some((t) => LIQUID_STOCK_WATCHDOG_TICKERS.has(t));
+    if (!hasLiquidWatchdogTicker) {
+      return;
+    }
+
+    const baselineMs = Math.max(
+      this.streamConnectedAtMs,
+      this.streamEquitiesSubSentAtMs,
+      this.lastStockTradeRecvAtMs,
+    );
+    if (baselineMs <= 0 || nowMs < baselineMs) {
+      return;
+    }
+
+    const silentThresholdMs = win.isRth ? STOCK_TRADES_SILENT_RTH_MS : STOCK_TRADES_SILENT_EXT_MS;
+    if (this.stockTradeSilentStage === 0) {
+      if (nowMs - baselineMs >= silentThresholdMs) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'unsubscribe',
+              id: 'do-eq-unsub',
+              channel: 'stock-trades',
+              tickers: this.streamSubStockTickers,
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'subscribe',
+              id: 'do-eq',
+              channel: 'stock-trades',
+              tickers: this.streamSubStockTickers,
+            }),
+          );
+          this.stockTradeSilentStage = 1;
+          this.streamEquitiesSubSentAtMs = nowMs;
+          this.streamEquitiesSubAcked = false;
+          this.streamEquitiesSubUnackedRetries = 0;
+          this.streamWsDetail = 'Resubscribing silent stock-trades...';
+        } catch {
+          // ignore send error; close handler will clean up
+        }
+      }
+    } else if (
+      nowMs - this.streamEquitiesSubSentAtMs >= STOCK_TRADES_RESUB_GRACE_MS &&
+      this.lastStockTradeRecvAtMs < this.streamEquitiesSubSentAtMs &&
+      nowMs >= this.stockTradeReconnectCooldownUntilMs
+    ) {
+      this.stockTradeConsecutiveReconnects += 1;
+      if (this.stockTradeConsecutiveReconnects >= 2) {
+        this.stockTradeReconnectCooldownUntilMs = nowMs + STOCK_TRADES_ESCALATED_COOLDOWN_MS;
+      }
+      this.forceReconnectStreamWs('Reconnect /v1/stream: stock-trades silent watchdog', nowMs);
     }
   }
 
@@ -2982,17 +3371,29 @@ export class MarketCollectorDO {
   }
 
   private closeFutuWs(reason: string): void {
-    if (this.futuWs) {
+    const closingWs = this.futuWs;
+    this.futuWs = null;
+    if (closingWs) {
       try {
-        this.futuWs.close(1000, reason);
+        closingWs.close(1000, reason);
       } catch {
         // ignore
       }
-      this.futuWs = null;
+      const flushed = this.futuBarAggregator.flushAllOnDisconnect(Date.now());
+      if (flushed.length > 0) {
+        void this.persistAggregatedBars(flushed, 'futu-ws-1m');
+      }
     }
+    this.futuWsMode = null;
     this.futuAuthed = false;
-    this.futuWsState = 'sleeping';
-    this.futuWsDetail = reason;
+    this.futuWsCumVol.clear();
+    if (this.futuWsState !== 'paused-cap' && (this.futuWsState !== 'paused-auth' || this.hasFutuOAuth)) {
+      this.futuWsState = 'sleeping';
+      this.futuWsDetail = reason;
+    }
+    if (closingWs && this.loopRunning && !reason.startsWith('Switching Futu WS mode')) {
+      this.broadcast('status', { type: 'collector_status', status: this.buildStatusResponse() });
+    }
   }
 
   // ==================== TIMERS: 5s SKEWBOT / 30s D1 / 60s R2 + HEATMAP ====================
@@ -3026,6 +3427,7 @@ export class MarketCollectorDO {
 
     if (!streamCapReason && this.streamWsState === 'connected') {
       this.syncYehangsheStreamSubscriptions(win, now);
+      this.checkStockTradesChannelHealth(win, now);
     }
 
     const spxRefSpot = this.resolveSpxReferenceSpot(now, win);
@@ -3359,19 +3761,20 @@ export class MarketCollectorDO {
 
   private async flushD1Batches(): Promise<void> {
     const now = Date.now();
-    const win = getUsMarketWindowState(
-      now,
-      this.hasFutuOAuth,
-      this.forceWakeUntilMs,
-      Boolean(this.yehangsheApiKey),
-    );
-    const barPrefix = win.isFutuOvernight && !win.isYehangsheHours ? 'futu-ws-1m' : 'yehangshe-ws-1m';
+    const yhsCombined = [
+      ...this.barAggregator.flushExpired(now),
+      ...this.barAggregator.checkpointDirtyOpenBars(now),
+    ];
+    if (yhsCombined.length > 0) {
+      await this.persistAggregatedBars(yhsCombined, 'yehangshe-ws-1m');
+    }
 
-    const closed = this.barAggregator.flushExpired(now);
-    const partial = this.barAggregator.checkpointDirtyOpenBars(now);
-    const combined = [...closed, ...partial];
-    if (combined.length > 0) {
-      await this.persistAggregatedBars(combined, barPrefix);
+    const futuCombined = [
+      ...this.futuBarAggregator.flushExpired(now),
+      ...this.futuBarAggregator.checkpointDirtyOpenBars(now),
+    ];
+    if (futuCombined.length > 0) {
+      await this.persistAggregatedBars(futuCombined, 'futu-ws-1m');
     }
 
     if (this.pendingD1Skewbot.length > 0) {
@@ -3595,18 +3998,14 @@ export class MarketCollectorDO {
     }
     this.flushInFlight = (async () => {
       if (forceDisconnect) {
-        const remaining = this.barAggregator.flushAllOnDisconnect(Date.now());
-        if (remaining.length > 0) {
-          const nowFlush = Date.now();
-          const win = getUsMarketWindowState(
-            nowFlush,
-            this.hasFutuOAuth,
-            this.forceWakeUntilMs,
-            Boolean(this.yehangsheApiKey),
-          );
-          const barPrefix =
-            win.isFutuOvernight && !win.isYehangsheHours ? 'futu-ws-1m' : 'yehangshe-ws-1m';
-          await this.persistAggregatedBars(remaining, barPrefix);
+        const nowFlush = Date.now();
+        const yhsRemaining = this.barAggregator.flushAllOnDisconnect(nowFlush);
+        if (yhsRemaining.length > 0) {
+          await this.persistAggregatedBars(yhsRemaining, 'yehangshe-ws-1m');
+        }
+        const futuRemaining = this.futuBarAggregator.flushAllOnDisconnect(nowFlush);
+        if (futuRemaining.length > 0) {
+          await this.persistAggregatedBars(futuRemaining, 'futu-ws-1m');
         }
       }
       await this.flushD1Batches();

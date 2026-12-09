@@ -5,15 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { isNonOhlcStockTradeRow, MarketCollectorDO } from '../server/collectorDo.ts';
+import { MarketEngine } from '../server/engine.ts';
 import { FutuCloudRestClient } from '../server/futuRest.ts';
 import { etWallTimeToEpochMs } from '../server/marketSchedule.ts';
+import { FutuOAuthManager, type OAuthTokenPersistence, type StoredOAuthData } from '../server/oauth.ts';
 import { StockFeed } from '../server/stockFeed.ts';
 import type { D1DatabaseLike, D1PreparedStatementLike } from '../server/store/d1Store.ts';
 import { SqliteMarketStore } from '../server/store/sqliteStore.ts';
 import { YehangsheRestClient } from '../server/yehangsheRest.ts';
 import { sanitize1mBarSpikes } from '../shared/barSanitizer.ts';
 import type { CandleBar, PollingConfig, TransportStatus } from '../shared/types.ts';
-import { WsBarAggregator, isUsExtended1Session } from '../shared/wsBarAggregator.ts';
+import { WsBarAggregator, findRecentExtended1Gap, isUsExtended1Session } from '../shared/wsBarAggregator.ts';
 
 class LocalSqliteD1Adapter implements D1DatabaseLike {
   readonly db: DatabaseSync;
@@ -751,6 +753,307 @@ describe('MarketCollectorDO stock-trades condition & outlier broadcast gating', 
       assert.equal(results![0]!.volume, 15);
     } finally {
       d1.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Extended-hours interior gap detection & automatic 1-unit OHLC healing', () => {
+  it('findRecentExtended1Gap detects same-day 04:00-19:59 ET gaps >= 15m and ignores overnight, cross-day, small, or stale gaps', () => {
+    const mk = (sec: number): CandleBar => ({
+      time: sec,
+      open: 280,
+      high: 281,
+      low: 279,
+      close: 280.5,
+      volume: 100,
+    });
+    const nowMs = etWallTimeToEpochMs('2026-12-09', 9, 0);
+
+    // Same-day premarket gap 05:14 -> 08:32 ET (198 min >= 15m)
+    const t0514 = Math.floor(etWallTimeToEpochMs('2026-12-09', 5, 14) / 1000);
+    const t0832 = Math.floor(etWallTimeToEpochMs('2026-12-09', 8, 32) / 1000);
+    const gap = findRecentExtended1Gap([mk(t0514), mk(t0832), mk(t0832 + 60)], nowMs);
+    assert.ok(gap);
+    assert.equal(gap.prevTimeSec, t0514);
+    assert.equal(gap.nextTimeSec, t0832);
+    assert.equal(gap.gapSec, t0832 - t0514);
+    assert.equal(gap.etDate, '2026-12-09');
+
+    // < 15m gap -> null
+    assert.equal(findRecentExtended1Gap([mk(t0832), mk(t0832 + 14 * 60)], nowMs), null);
+
+    // Overnight gap (20:10 -> 03:50 ET) -> null
+    const tOv1 = Math.floor(etWallTimeToEpochMs('2026-12-08', 20, 10) / 1000);
+    const tOv2 = Math.floor(etWallTimeToEpochMs('2026-12-09', 3, 50) / 1000);
+    assert.equal(findRecentExtended1Gap([mk(tOv1), mk(tOv2)], nowMs), null);
+
+    // Cross-day gap (19:55 ET Dec 8 -> 04:05 ET Dec 9) -> null
+    const tPrevDayEnd = Math.floor(etWallTimeToEpochMs('2026-12-08', 19, 55) / 1000);
+    const tNextDayStart = Math.floor(etWallTimeToEpochMs('2026-12-09', 4, 5) / 1000);
+    assert.equal(findRecentExtended1Gap([mk(tPrevDayEnd), mk(tNextDayStart)], nowMs), null);
+
+    // Older than 18h lookback -> null
+    const staleNowMs = etWallTimeToEpochMs('2026-12-10', 8, 0);
+    assert.equal(findRecentExtended1Gap([mk(t0514), mk(t0832)], staleNowMs), null);
+  });
+
+  it('StockFeed heals interior extended-hours gap even when tail is fresh, retries stale cache after 15s, and suppresses same quiet gap for 30m', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-stockfeed-gap-heal-'));
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    try {
+      let fakeNowMs = etWallTimeToEpochMs('2026-12-09', 8, 35);
+      Date.now = () => fakeNowMs;
+
+      const store = new SqliteMarketStore(join(dir, 'market.db'));
+      await store.init();
+      await store.registerInstrument({
+        symbol: 'US.GOOGL',
+        name: 'GOOGL',
+        assetClass: 'stock',
+        underlying: null,
+        extendedTime: 1,
+        tickSize: 0.01,
+      });
+
+      // Seed >=30 premarket bars up to 05:14 ET, then a gap until 08:32..08:34 ET (fresh tail!)
+      const bars: CandleBar[] = [];
+      const startMorningSec = Math.floor(etWallTimeToEpochMs('2026-12-09', 4, 40) / 1000);
+      for (let i = 0; i <= 34; i++) {
+        const t = startMorningSec + i * 60;
+        bars.push({ time: t, open: 282, high: 282.3, low: 281.9, close: 282.1, volume: 100 });
+      }
+      const gapNextSec = Math.floor(etWallTimeToEpochMs('2026-12-09', 8, 32) / 1000);
+      for (let i = 0; i < 3; i++) {
+        const t = gapNextSec + i * 60;
+        bars.push({ time: t, open: 284, high: 284.2, low: 283.9, close: 284.1, volume: 200 });
+      }
+      await store.upsertBars('US.GOOGL', 1, bars, 'yehangshe-ws-1m');
+      await store.upsertBars(
+        'US.GOOGL',
+        2,
+        [{ time: Math.floor(etWallTimeToEpochMs('2026-12-08', 0, 0) / 1000), open: 280, high: 285, low: 279, close: 284, volume: 10000 }],
+        'yehangshe-1d',
+      );
+
+      const healBarSec = Math.floor(etWallTimeToEpochMs('2026-12-09', 6, 30) / 1000);
+      const yhsCalls: string[] = [];
+      let callPhase = 0;
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        yhsCalls.push(urlStr);
+        if (urlStr.includes('/v1/stocks/ohlc/GOOGL')) {
+          callPhase += 1;
+          if (callPhase === 1) {
+            // Stale yesterday cache (ohlcMaxSec < gapNextSec)
+            return Response.json({
+              data: {
+                bars: [
+                  {
+                    bar_start: new Date(etWallTimeToEpochMs('2026-12-08', 21, 0)).toISOString(),
+                    open_usd: 284,
+                    high_usd: 284.1,
+                    low_usd: 283.9,
+                    close_usd: 284.0,
+                    volume_shares: 500,
+                  },
+                ],
+              },
+            });
+          }
+          // Fresh response past gapNextSec, healing 06:30 ET (and leaving another 07:00..08:32 quiet gap)
+          return Response.json({
+            data: {
+              bars: [
+                {
+                  bar_start: new Date(healBarSec * 1000).toISOString(),
+                  open_usd: 283.0,
+                  high_usd: 283.2,
+                  low_usd: 282.9,
+                  close_usd: 283.1,
+                  volume_shares: 1200,
+                },
+                {
+                  bar_start: new Date((gapNextSec + 120) * 1000).toISOString(),
+                  open_usd: 284.0,
+                  high_usd: 284.2,
+                  low_usd: 283.9,
+                  close_usd: 284.1,
+                  volume_shares: 200,
+                },
+              ],
+            },
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${urlStr}`);
+      }) as typeof fetch;
+
+      const rest = new FutuCloudRestClient(async () => 'unused');
+      const transport: TransportStatus = {
+        mode: 'yehangshe-ws',
+        oauthAuthorized: false,
+        oauthScope: null,
+        oauthExpiresAtMs: null,
+        wsState: 'connected',
+        wsSubscribed: [],
+        wsLastPushMs: null,
+        wsError: null,
+      };
+      const polling: PollingConfig = { intervalMs: 15000, marketActive: true, reason: 'test' };
+      const feed = new StockFeed(rest, store, new YehangsheRestClient(), () => transport, () => polling);
+
+      // Call 1: fresh tail, stale upstream -> triggers fetchLatestOhlc1m, schedules 15s retry
+      const snap1 = await feed.getSnapshot('US.GOOGL', false, {
+        provider: 'yehangshe',
+        yehangsheApiKey: 'test-yhs-key',
+      });
+      assert.equal(yhsCalls.length, 1);
+      assert.equal(snap1.bars.some((b) => b.time === healBarSec), false);
+
+      // +5s: still inside 15s stale retry window -> no extra API call
+      fakeNowMs += 5_000;
+      await feed.getSnapshot('US.GOOGL', false, {
+        provider: 'yehangshe',
+        yehangsheApiKey: 'test-yhs-key',
+      });
+      assert.equal(yhsCalls.length, 1);
+
+      // +11s (16s total): retries fetchLatestOhlc1m, heals 06:30 ET bar!
+      fakeNowMs += 11_000;
+      const snap2 = await feed.getSnapshot('US.GOOGL', false, {
+        provider: 'yehangshe',
+        yehangsheApiKey: 'test-yhs-key',
+      });
+      assert.equal(yhsCalls.length, 2);
+      assert.equal(snap2.bars.some((b) => b.time === healBarSec), true, 'healed bar must appear in snapshot');
+
+      let tailSec = gapNextSec + 120;
+      const advanceAndKeepTailFresh = async (deltaMs: number): Promise<void> => {
+        fakeNowMs += deltaMs;
+        const targetTailSec = Math.floor(fakeNowMs / 60_000) * 60 - 60;
+        const wsTailBars: CandleBar[] = [];
+        while (tailSec < targetTailSec) {
+          tailSec += 60;
+          wsTailBars.push({ time: tailSec, open: 284, high: 284.2, low: 283.9, close: 284.1, volume: 150 });
+        }
+        if (wsTailBars.length > 0) {
+          await store.upsertBars('US.GOOGL', 1, wsTailBars, 'yehangshe-ws-1m');
+        }
+      };
+
+      // Advance +1m while keeping tail fresh via simulated WS bars:
+      // call 2 healed 06:30 ET so remaining gap key changed to (06:30->08:32), which waits 10m cooldown -> still 2 calls.
+      await advanceAndKeepTailFresh(60_000);
+      await feed.getSnapshot('US.GOOGL', false, {
+        provider: 'yehangshe',
+        yehangsheApiKey: 'test-yhs-key',
+      });
+      assert.equal(yhsCalls.length, 2, 'must respect gap cooldown without spinning');
+
+      // Advance +10m so 06:30->08:32 is probed once; upstream returns fresh past 08:32 without new bars -> sets 30m same-gap cooldown
+      await advanceAndKeepTailFresh(10 * 60_000);
+      await feed.getSnapshot('US.GOOGL', false, {
+        provider: 'yehangshe',
+        yehangsheApiKey: 'test-yhs-key',
+      });
+      assert.equal(yhsCalls.length, 3);
+
+      // Advance +20m (<30m) while keeping tail fresh: same quiet gap suppressed for 30m!
+      await advanceAndKeepTailFresh(20 * 60_000);
+      await feed.getSnapshot('US.GOOGL', false, {
+        provider: 'yehangshe',
+        yehangsheApiKey: 'test-yhs-key',
+      });
+      assert.equal(yhsCalls.length, 3, 'same quiet gap must be suppressed for 30m');
+    } finally {
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('MarketEngine.getSnapshotAsync heals US.QQQ interior gap via 1-unit fetchLatestOhlc1m without calling /bars', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-engine-qqq-gap-'));
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    try {
+      const fakeNowMs = etWallTimeToEpochMs('2026-12-09', 8, 35);
+      Date.now = () => fakeNowMs;
+
+      const store = new SqliteMarketStore(join(dir, 'market.db'));
+      await store.init();
+      const t0514 = Math.floor(etWallTimeToEpochMs('2026-12-09', 5, 14) / 1000);
+      const t0834 = Math.floor(etWallTimeToEpochMs('2026-12-09', 8, 34) / 1000);
+      const tHealed = Math.floor(etWallTimeToEpochMs('2026-12-09', 7, 15) / 1000);
+      await store.upsertBars(
+        'US.QQQ',
+        1,
+        [
+          { time: t0514, open: 520, high: 520.2, low: 519.9, close: 520.1, volume: 300 },
+          { time: t0834, open: 521, high: 521.2, low: 520.9, close: 521.1, volume: 400 },
+        ],
+        'yehangshe-ws-1m',
+      );
+      await store.upsertBars(
+        'US.QQQ',
+        2,
+        [{ time: Math.floor(etWallTimeToEpochMs('2026-12-09', 0, 0) / 1000), open: 519, high: 522, low: 518, close: 521, volume: 10000 }],
+        'yehangshe-1d',
+      );
+
+      const dummyPersist: OAuthTokenPersistence = {
+        async load(): Promise<StoredOAuthData | null> { return null; },
+        async save(): Promise<void> {},
+        async clear(): Promise<void> {},
+      };
+      const oauth = new FutuOAuthManager(dummyPersist);
+      const rest = new FutuCloudRestClient(async () => 'unused');
+      const engine = new MarketEngine({ store, heatmapStore: null, oauth, rest });
+      await engine.init();
+
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        urls.push(urlStr);
+        if (urlStr.includes('/v1/stocks/ohlc/QQQ')) {
+          return Response.json({
+            data: {
+              bars: [
+                {
+                  bar_start: new Date(tHealed * 1000).toISOString(),
+                  open_usd: 520.5,
+                  high_usd: 520.7,
+                  low_usd: 520.4,
+                  close_usd: 520.6,
+                  volume_shares: 900,
+                },
+                {
+                  bar_start: new Date(t0834 * 1000).toISOString(),
+                  open_usd: 521,
+                  high_usd: 521.2,
+                  low_usd: 520.9,
+                  close_usd: 521.1,
+                  volume_shares: 400,
+                },
+              ],
+            },
+          });
+        }
+        if (urlStr.includes('/v1/discover')) {
+          return Response.json({ data: { quota: { monthly_limit: 10000, monthly_remaining: 9999 } } });
+        }
+        throw new Error(`Unexpected fetch URL: ${urlStr}`);
+      }) as typeof fetch;
+
+      const snap = await engine.getSnapshotAsync('US.QQQ', 'yehangshe', 'test-yhs-key');
+      assert.equal(urls.some((u) => u.includes('/v1/stocks/ohlc/QQQ')), true, 'must call 1-unit stocks.ohlc');
+      assert.equal(urls.some((u) => u.includes('/v1/stocks/bars/')), false, 'must NOT call expensive /v1/stocks/bars');
+      assert.equal(snap.bars.some((b) => b.time === tHealed), true, 'QQQ snapshot must contain healed premarket bar');
+    } finally {
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
       rmSync(dir, { recursive: true, force: true });
     }
   });
