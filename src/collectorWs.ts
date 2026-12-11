@@ -5,6 +5,8 @@ import type {
   AtmStraddlePoint,
   ChartSymbol,
   CollectorStatusResponse,
+  HeatmapBucketRecord,
+  OpeningDealerGexRecord,
 } from '../shared/types.ts';
 
 export type CollectorChannel =
@@ -47,7 +49,14 @@ export interface CollectorHeatmapMsg {
   type: 'heatmap';
   ticker: string;
   bucketTimeSec: number;
+  buckets?: HeatmapBucketRecord[];
   eventTsMs: number;
+  recvTsMs: number;
+}
+
+export interface CollectorOpeningGexMsg {
+  type: 'opening_gex';
+  record: OpeningDealerGexRecord;
   recvTsMs: number;
 }
 
@@ -80,6 +89,7 @@ export interface CollectorWsCallbacks {
   onFlowPulse?: (msg: CollectorFlowPulseMsg) => void;
   onHiro?: (msg: CollectorHiroMsg) => void;
   onHeatmap?: (msg: CollectorHeatmapMsg) => void;
+  onOpeningGex?: (msg: CollectorOpeningGexMsg) => void;
   onStraddle?: (msg: CollectorStraddleMsg) => void;
   onStatus?: (status: CollectorStatusResponse) => void;
   onConnectionChange?: (state: CollectorWsConnectionState) => void;
@@ -97,6 +107,7 @@ export class CollectorWsClient {
   private attempt = 0;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
+  private lastRxAtMs = 0;
   private state: CollectorWsConnectionState = 'disconnected';
 
   constructor(channels: CollectorChannel[], callbacks: CollectorWsCallbacks) {
@@ -128,6 +139,30 @@ export class CollectorWsClient {
       this.ws = null;
     }
     this.setState('disconnected');
+  }
+
+  reconnectIfNeeded(): void {
+    if (this.stopped) return;
+    if (
+      !this.ws ||
+      this.ws.readyState === WebSocket.CLOSED ||
+      this.ws.readyState === WebSocket.CLOSING
+    ) {
+      this.connect();
+      return;
+    }
+    if (this.ws.readyState === WebSocket.OPEN && Date.now() - this.lastRxAtMs > 55_000) {
+      const stale = this.ws;
+      this.ws = null;
+      this.clearTimers();
+      this.setState('disconnected');
+      try {
+        stale.close(4000, 'Stale wake reconnect');
+      } catch {
+        // ignore
+      }
+      this.connect();
+    }
   }
 
   private setState(next: CollectorWsConnectionState): void {
@@ -173,9 +208,22 @@ export class CollectorWsClient {
       ws.addEventListener('open', () => {
         if (this.ws !== ws) return;
         this.attempt = 0;
+        this.lastRxAtMs = Date.now();
         this.setState('connected');
         this.pingTimer = window.setInterval(() => {
           if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+            if (Date.now() - this.lastRxAtMs > 65_000) {
+              this.ws = null;
+              this.clearTimers();
+              this.setState('disconnected');
+              try {
+                ws.close(4000, 'Heartbeat timeout');
+              } catch {
+                // ignore
+              }
+              this.scheduleReconnect();
+              return;
+            }
             try {
               ws.send('ping');
             } catch {
@@ -187,6 +235,7 @@ export class CollectorWsClient {
 
       ws.addEventListener('message', (ev) => {
         if (this.ws !== ws || typeof ev.data !== 'string') return;
+        this.lastRxAtMs = Date.now();
         if (ev.data === 'pong') return;
         let parsed: Record<string, unknown>;
         try {
@@ -205,6 +254,8 @@ export class CollectorWsClient {
           this.callbacks.onHiro?.(parsed as unknown as CollectorHiroMsg);
         } else if (type === 'heatmap') {
           this.callbacks.onHeatmap?.(parsed as unknown as CollectorHeatmapMsg);
+        } else if (type === 'opening_gex') {
+          this.callbacks.onOpeningGex?.(parsed as unknown as CollectorOpeningGexMsg);
         } else if (type === 'straddle') {
           this.callbacks.onStraddle?.(parsed as unknown as CollectorStraddleMsg);
         } else if (type === 'collector_status' && parsed.status) {

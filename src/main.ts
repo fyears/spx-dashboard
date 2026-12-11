@@ -307,6 +307,9 @@ let heatmapPollSel: HeatmapPollSelection = {
   qqq: false,
 };
 let heatmapBackfillTimer: number | null = null;
+let heatmapLiveTimer: number | null = null;
+let lastSeenCollectorHeatmapAtMs: number | null = null;
+let collectorWsHasConnectedOnce = false;
 let clientBackfillRunning = false;
 let autoHeatmapFillRunning = false;
 const attemptedAutoHeatmapKeys = new Set<string>();
@@ -2679,6 +2682,9 @@ async function fetchFutuWorkerSnapshot(
     if (seq !== streamConnectSeq || activeProvider !== 'futu') return false;
     if (res.headers.get('X-Dashboard-Runtime') === 'worker') {
       isWorkerRuntime = true;
+      if (!isDoCollectorRuntime) {
+        collectorWsClient?.start();
+      }
     }
     if (!res.ok) {
       connDot.className = 'dot offline';
@@ -3424,6 +3430,15 @@ function initHeatmapControls(): void {
       }
     })();
   });
+
+  if (heatmapLiveTimer !== null) {
+    window.clearInterval(heatmapLiveTimer);
+  }
+  heatmapLiveTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      panel.refreshHeatmapIfStale(false);
+    }
+  }, 20_000);
 }
 
 function initSmcControls(): void {
@@ -3792,6 +3807,9 @@ function initMobileLifecycleRecovery(): void {
     const now = Date.now();
     if (now - lastWakeRecoverAt < 2000) return;
     lastWakeRecoverAt = now;
+    if (isDoCollectorRuntime) {
+      collectorWsClient?.reconnectIfNeeded();
+    }
     if (activeProvider === 'futu') {
       if (isWorkerRuntime || isStockSymbol(activeSymbol)) {
         if (isWorkerRuntime && hasEffectiveFutuOAuth()) {
@@ -3803,9 +3821,6 @@ function initMobileLifecycleRecovery(): void {
         connectStream(false);
       }
     } else {
-      if (isDoCollectorRuntime) {
-        collectorWsClient?.start();
-      }
       syncAuxiliaryFutuSpxWs();
       if (shouldUseBrowserFutuSpxVolFallback()) {
         futuBrowserWsClient.reconnectIfNeeded();
@@ -3815,6 +3830,7 @@ function initMobileLifecycleRecovery(): void {
     if (panel.isStraddleVisible()) {
       panel.triggerStraddleViewportGapCheck(true, true);
     }
+    panel.refreshHeatmapIfStale(false);
   };
   document.addEventListener('visibilitychange', handleWake);
   window.addEventListener('pageshow', handleWake);
@@ -3853,8 +3869,26 @@ async function hydrateAccountAndCollector(): Promise<void> {
       }
     },
     onHeatmap: (msg) => {
-      if (heatmapOpts.enabled && symbolToHeatmapTicker(activeSymbol) === msg.ticker) {
-        panel.invalidateHeatmapCache();
+      if (Array.isArray(msg.buckets) && msg.buckets.length > 0) {
+        panel.ingestLiveHeatmapBuckets(msg.ticker as HeatmapTicker, msg.buckets);
+      } else {
+        panel.invalidateHeatmapCache(msg.ticker as HeatmapTicker);
+      }
+      if (!heatmapPopover.classList.contains('hidden')) {
+        void fetchHeatmapStatsFn?.();
+      }
+    },
+    onOpeningGex: (msg) => {
+      if (msg.record) {
+        panel.ingestOpeningDealerGex(msg.record);
+      }
+    },
+    onConnectionChange: (state) => {
+      if (state === 'connected') {
+        if (collectorWsHasConnectedOnce) {
+          panel.refreshHeatmapIfStale(true);
+        }
+        collectorWsHasConnectedOnce = true;
       }
     },
     onStraddle: (msg) => {
@@ -3885,6 +3919,15 @@ async function hydrateAccountAndCollector(): Promise<void> {
           serverManaged: true,
           hasServerKey: hasEffectiveYhsKey('heatmap'),
         });
+      }
+      if (typeof st.lastHeatmapAtMs === 'number' && st.lastHeatmapAtMs > 0) {
+        if (
+          lastSeenCollectorHeatmapAtMs !== null &&
+          st.lastHeatmapAtMs > lastSeenCollectorHeatmapAtMs
+        ) {
+          panel.refreshHeatmapIfStale(false);
+        }
+        lastSeenCollectorHeatmapAtMs = st.lastHeatmapAtMs;
       }
     },
   });

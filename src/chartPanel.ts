@@ -55,6 +55,13 @@ import {
   resampleBars,
   resampleDailyBars,
 } from '../shared/resample.ts';
+import {
+  computeEffectiveHeatmapLoadedToSec,
+  evaluateHeatmapCacheFreshness,
+  getLiveHeatmapClockState,
+  matchesHeatmapDteFilter,
+  mergeHeatmapBuckets,
+} from '../shared/heatmapRange.ts';
 import { computeEffectiveStraddleLoadedToSec } from '../shared/straddleRange.ts';
 import { isStockSymbol, stockSymbolToTicker } from '../shared/types.ts';
 import { LevelsPrimitive } from './levelsPrimitive.ts';
@@ -587,8 +594,18 @@ export class UnifiedSpxChartPanel {
   };
   private heatmapCache = new Map<
     string,
-    { fromSec: number; toSec: number; buckets: HeatmapBucketRecord[] }
+    {
+      fromSec: number;
+      toSec: number;
+      requestedToSec: number;
+      syncedSlotSec: number;
+      fetchedAtMs: number;
+      buckets: HeatmapBucketRecord[];
+    }
   >();
+  private heatmapInFlightKeys = new Set<string>();
+  private heatmapInFlightTokenSeq = 0;
+  private heatmapInFlightTokenByKey = new Map<string, number>();
   private renderedHeatmapBuckets: RenderedHeatmapBucket[] = [];
   private heatmapActiveBucketDurSec = 300;
   private heatmapFetchTimer: number | null = null;
@@ -598,6 +615,7 @@ export class UnifiedSpxChartPanel {
   private openingGexByKey = new Map<string, OpeningDealerGexRecord>();
   private openingGexLoadedTickers = new Set<HeatmapTicker>();
   private openingGexInFlight = new Set<HeatmapTicker>();
+  private lastOpeningGexCheckAtMs = new Map<HeatmapTicker, number>();
 
   private straddleVisible = false;
   private straddleCache = new Map<StraddleTicker, Map<number, AtmStraddlePoint>>();
@@ -1970,33 +1988,67 @@ export class UnifiedSpxChartPanel {
 
   ingestLiveHeatmapBuckets(ticker: HeatmapTicker, incoming: readonly HeatmapBucketRecord[]): void {
     if (incoming.length === 0) return;
+    const nowMs = Date.now();
+    const clk = getLiveHeatmapClockState(nowMs);
+    let maxIncomingSec = 0;
+    for (const b of incoming) {
+      if (b.timeSec > maxIncomingSec) maxIncomingSec = b.timeSec;
+    }
+
     // Update all cached entries for this ticker
     for (const [key, entry] of this.heatmapCache.entries()) {
       if (!key.startsWith(`${ticker}|`)) continue;
-      const dteKey = key.split('|')[2] ?? '0';
-      const byUnique = new Map<string, HeatmapBucketRecord>();
-      for (const b of entry.buckets) {
-        byUnique.set(`${b.intervalSec}|${b.timeSec}|${b.expiration}`, b);
+      const dteKey = (key.split('|')[2] ?? '0') as HeatmapDteFilter;
+      const merged = mergeHeatmapBuckets(entry.buckets, incoming, dteKey);
+      entry.buckets = merged.buckets;
+      entry.fetchedAtMs = nowMs;
+      if (clk.inLiveWindow && maxIncomingSec > 0) {
+        entry.syncedSlotSec = Math.max(entry.syncedSlotSec, maxIncomingSec);
+      }
+      if (merged.maxTimeSec !== null && merged.maxTimeSec > entry.toSec) {
+        entry.toSec = merged.maxTimeSec;
       }
       for (const b of incoming) {
-        if (dteKey === '0' && b.dteTd !== 0) continue;
-        if (dteKey === '1' && b.dteTd !== 1) continue;
-        if (dteKey === '2' && b.dteTd !== 2) continue;
-        if (dteKey === '012' && (b.dteTd < 0 || b.dteTd > 2)) continue;
-        byUnique.set(`${b.intervalSec}|${b.timeSec}|${b.expiration}`, b);
+        if (!matchesHeatmapDteFilter(b.dteTd, dteKey)) continue;
         if (b.timeSec < entry.fromSec) entry.fromSec = b.timeSec;
-        if (b.timeSec > entry.toSec) entry.toSec = b.timeSec;
       }
-      entry.buckets = Array.from(byUnique.values()).sort((a, b) => a.timeSec - b.timeSec);
     }
     if (this.heatmapOpts.enabled && symbolToHeatmapTicker(this.activeSymbol) === ticker) {
+      if (!isHigherTimeframe(this.timeframe) && this.displayBars.length > 0) {
+        const preferInterval: HeatmapIntervalSec = this.timeframe === '1m' ? 60 : 300;
+        const cacheKey = `${ticker}|${preferInterval}|${this.heatmapOpts.dte}`;
+        const cached = this.heatmapCache.get(cacheKey);
+        if (cached) {
+          this.applyHeatmapBucketsToPrimitive(ticker, cached.buckets);
+          return;
+        }
+      }
       this.renderHeatmapFromCacheOrFetch();
     }
   }
 
-  invalidateHeatmapCache(): void {
+  invalidateHeatmapCache(ticker?: HeatmapTicker): void {
+    if (ticker) {
+      const prefix = `${ticker}|`;
+      for (const key of Array.from(this.heatmapCache.keys())) {
+        if (key.startsWith(prefix)) {
+          this.heatmapCache.delete(key);
+        }
+      }
+      this.openingGexLoadedTickers.delete(ticker);
+      this.lastOpeningGexCheckAtMs.delete(ticker);
+      if (symbolToHeatmapTicker(this.activeSymbol) === ticker) {
+        void this.ensureOpeningDealerGexLoaded(ticker, true);
+        if (this.heatmapOpts.enabled) {
+          this.scheduleHeatmapRefresh(true);
+        }
+      }
+      return;
+    }
+
     this.heatmapCache.clear();
     this.openingGexLoadedTickers.clear();
+    this.lastOpeningGexCheckAtMs.clear();
     const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
     if (hmTicker) {
       void this.ensureOpeningDealerGexLoaded(hmTicker, true);
@@ -2004,6 +2056,31 @@ export class UnifiedSpxChartPanel {
     if (this.heatmapOpts.enabled) {
       this.scheduleHeatmapRefresh(true);
     }
+  }
+
+  refreshHeatmapIfStale(force = false): void {
+    if (!this.heatmapOpts.enabled || isHigherTimeframe(this.timeframe) || this.displayBars.length === 0) {
+      return;
+    }
+    const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
+    if (!hmTicker) return;
+
+    const nowMs = Date.now();
+    const clk = getLiveHeatmapClockState(nowMs);
+    if (clk.isTradingDay && clk.mins >= 9 * 60 + 32) {
+      const todayRec = this.openingGexByKey.get(`${hmTicker}|${clk.dateStr}`);
+      const needsOpen = !todayRec;
+      const needsClose = clk.mins >= 16 * 60 + 1 && todayRec?.closeTotalGexUsd == null;
+      if (
+        (needsOpen || needsClose) &&
+        (force || nowMs - (this.lastOpeningGexCheckAtMs.get(hmTicker) ?? 0) >= 60_000)
+      ) {
+        this.lastOpeningGexCheckAtMs.set(hmTicker, nowMs);
+        void this.ensureOpeningDealerGexLoaded(hmTicker, true);
+      }
+    }
+
+    this.renderHeatmapFromCacheOrFetch({ forceTail: force, skipRenderOnHit: true });
   }
 
   getActiveReferenceDate(): string | null {
@@ -2118,7 +2195,10 @@ export class UnifiedSpxChartPanel {
     }, 90);
   }
 
-  private renderHeatmapFromCacheOrFetch(): void {
+  private renderHeatmapFromCacheOrFetch(opts?: {
+    forceTail?: boolean;
+    skipRenderOnHit?: boolean;
+  }): void {
     const hmTicker = symbolToHeatmapTicker(this.activeSymbol);
     if (!this.heatmapOpts.enabled || !hmTicker || isHigherTimeframe(this.timeframe) || this.displayBars.length === 0) {
       this.clearHeatmapPrimitive();
@@ -2128,40 +2208,118 @@ export class UnifiedSpxChartPanel {
     const preferInterval: HeatmapIntervalSec = this.timeframe === '1m' ? 60 : 300;
     const cacheKey = `${hmTicker}|${preferInterval}|${this.heatmapOpts.dte}`;
     const minT = this.displayBars[0]!.time - 86400;
-    const maxT = this.displayBars[this.displayBars.length - 1]!.time + 3600;
+    const latestBarSec = this.displayBars[this.displayBars.length - 1]!.time;
+    const maxT = latestBarSec + 3600;
+    const nowMs = Date.now();
 
     const cached = this.heatmapCache.get(cacheKey);
-    if (cached && cached.fromSec <= minT && cached.toSec >= maxT - 3600) {
-      this.applyHeatmapBucketsToPrimitive(hmTicker, cached.buckets);
+    const action = !cached
+      ? 'fetch-full'
+      : evaluateHeatmapCacheFreshness({
+          cachedFromSec: cached.fromSec,
+          cachedToSec: cached.toSec,
+          cachedSyncedSlotSec: cached.syncedSlotSec,
+          cachedFetchedAtMs: cached.fetchedAtMs,
+          minT,
+          latestBarSec,
+          nowMs,
+          forceTail: opts?.forceTail,
+        });
+
+    if (action === 'fresh') {
+      if (!opts?.skipRenderOnHit && cached) {
+        this.applyHeatmapBucketsToPrimitive(hmTicker, cached.buckets);
+      }
       return;
     }
 
-    const reqId = ++this.heatmapReqSeq;
+    if (opts?.skipRenderOnHit && !opts?.forceTail && this.heatmapInFlightKeys.has(cacheKey)) {
+      return;
+    }
+
+    if (action === 'fetch-tail' && cached && !opts?.skipRenderOnHit) {
+      this.applyHeatmapBucketsToPrimitive(hmTicker, cached.buckets);
+    }
+
+    const fetchFrom =
+      action === 'fetch-tail' && cached ? Math.max(minT, cached.toSec - 600) : minT;
+    const fetchTo = maxT;
+    const reqId = action === 'fetch-full' ? ++this.heatmapReqSeq : this.heatmapReqSeq;
+    const inFlightToken = ++this.heatmapInFlightTokenSeq;
+    this.heatmapInFlightKeys.add(cacheKey);
+    this.heatmapInFlightTokenByKey.set(cacheKey, inFlightToken);
     const reqSym = this.activeSymbol;
     const reqDte = this.heatmapOpts.dte;
     void (async () => {
       try {
         const res = await fetch(
-          `/api/heatmap/range?ticker=${encodeURIComponent(hmTicker)}&fromSec=${minT}&toSec=${maxT}&dte=${encodeURIComponent(reqDte)}&preferInterval=${preferInterval}`,
+          `/api/heatmap/range?ticker=${encodeURIComponent(hmTicker)}&fromSec=${fetchFrom}&toSec=${fetchTo}&dte=${encodeURIComponent(reqDte)}&preferInterval=${preferInterval}`,
         );
         if (!res.ok) return;
         const payload = (await res.json()) as HeatmapRangeResponse;
+        const curInterval: HeatmapIntervalSec = this.timeframe === '1m' ? 60 : 300;
         if (
           this.heatmapReqSeq !== reqId ||
           this.activeSymbol !== reqSym ||
           !this.heatmapOpts.enabled ||
-          this.heatmapOpts.dte !== reqDte
+          this.heatmapOpts.dte !== reqDte ||
+          isHigherTimeframe(this.timeframe) ||
+          curInterval !== preferInterval
         ) {
           return;
         }
-        this.heatmapCache.set(cacheKey, {
-          fromSec: minT,
-          toSec: maxT,
-          buckets: payload.buckets,
-        });
-        this.applyHeatmapBucketsToPrimitive(hmTicker, payload.buckets);
+        const fetchDoneMs = Date.now();
+        let maxReturnedSec: number | null = null;
+        for (const b of payload.buckets) {
+          if (maxReturnedSec === null || b.timeSec > maxReturnedSec) {
+            maxReturnedSec = b.timeSec;
+          }
+        }
+        const bucketDur = payload.intervalSec || 300;
+        const effectiveToSec = computeEffectiveHeatmapLoadedToSec(
+          fetchTo,
+          fetchDoneMs,
+          maxReturnedSec,
+          bucketDur,
+        );
+        const clk = getLiveHeatmapClockState(fetchDoneMs);
+        const syncedSlotSec =
+          clk.inLiveWindow &&
+          clk.liveSlotSec !== null &&
+          maxReturnedSec !== null &&
+          maxReturnedSec >= clk.liveSlotSec
+            ? clk.liveSlotSec
+            : 0;
+
+        const prev = this.heatmapCache.get(cacheKey);
+        if (action === 'fetch-tail' && prev) {
+          const merged = mergeHeatmapBuckets(prev.buckets, payload.buckets, reqDte);
+          prev.buckets = merged.buckets;
+          prev.toSec = Math.max(prev.toSec, effectiveToSec);
+          prev.requestedToSec = Math.max(prev.requestedToSec, fetchTo);
+          prev.syncedSlotSec = Math.max(prev.syncedSlotSec, syncedSlotSec);
+          prev.fetchedAtMs = fetchDoneMs;
+          if (merged.changed || !opts?.skipRenderOnHit) {
+            this.applyHeatmapBucketsToPrimitive(hmTicker, merged.buckets);
+          }
+        } else {
+          this.heatmapCache.set(cacheKey, {
+            fromSec: fetchFrom,
+            toSec: effectiveToSec,
+            requestedToSec: fetchTo,
+            syncedSlotSec,
+            fetchedAtMs: fetchDoneMs,
+            buckets: payload.buckets,
+          });
+          this.applyHeatmapBucketsToPrimitive(hmTicker, payload.buckets);
+        }
       } catch (err) {
         console.warn('[heatmap:range]', err);
+      } finally {
+        if (this.heatmapInFlightTokenByKey.get(cacheKey) === inFlightToken) {
+          this.heatmapInFlightKeys.delete(cacheKey);
+          this.heatmapInFlightTokenByKey.delete(cacheKey);
+        }
       }
     })();
   }
@@ -2202,6 +2360,8 @@ export class UnifiedSpxChartPanel {
         grp.latestRawTime = rec.timeSec;
         grp.spotUsd = rec.spotUsd ?? grp.spotUsd;
         grp.strikes.clear();
+      } else if (targetDurSec > rec.intervalSec && rec.timeSec < grp.latestRawTime) {
+        continue;
       }
       for (const c of rec.cells) {
         grp.strikes.set(c.strike, (grp.strikes.get(c.strike) ?? 0) + c.gex);
@@ -2293,7 +2453,7 @@ export class UnifiedSpxChartPanel {
     const minT = this.displayBars[0]!.time - 86400;
     const maxT = this.displayBars[this.displayBars.length - 1]!.time + 3600;
     const cached = this.heatmapCache.get(cacheKey);
-    if (!cached || cached.fromSec > minT || cached.toSec < maxT - 3600) return;
+    if (!cached || cached.fromSec > minT || cached.requestedToSec < maxT - 3600) return;
 
     const logicalRange = this.chart.timeScale().getVisibleLogicalRange();
     if (!logicalRange) return;

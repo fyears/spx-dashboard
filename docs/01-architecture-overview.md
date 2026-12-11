@@ -122,7 +122,7 @@ flowchart TB
 | [`server/visitsApi.ts`](../server/visitsApi.ts) | 访客统计非阻塞写入与 `/api/visits/stats` 聚合响应 | 运行时无关 |
 | [`server/healthApi.ts`](../server/healthApi.ts) | 系统健康诊断、D1/R2 水位线、存储体积、DO 配额与 Credit 聚合接口 (`/api/health/overview`) | 运行时无关 |
 | [`server/store/`](../server/store/types.ts) | `MarketStore` / `HeatmapStore` / `VisitStore` 接口与 SQLite / D1 Binding / D1 HTTP 三栖实现及 DDL | SQLite / D1 |
-| [`shared/`](../shared/types.ts) | 共享类型、`skewbotMath.ts`、`hiroMath.ts`、`flowPulse/`、`wsBarAggregator.ts`、`resample.ts`、`heatmapCodec.ts`、`keyLevelsParser.ts`、`levelExtension.ts`、`usHolidays.ts` | 前后端通用 |
+| [`shared/`](../shared/types.ts) | 共享类型、`skewbotMath.ts`、`hiroMath.ts`、`flowPulse/`、`wsBarAggregator.ts`、`resample.ts`、`straddleRange.ts`、`heatmapRange.ts`、`heatmapCodec.ts`、`keyLevelsParser.ts`、`levelExtension.ts`、`usHolidays.ts` | 前后端通用 |
 | [`src/`](../src/main.ts) | 前端应用：`main.ts`, `chartPanel.ts`, `skewbot.ts`, `skewbotCharts.ts`, `hiro.ts`, `hiroCharts.ts`, `visits.ts`, `health.ts`, `collectorWs.ts`, `futuBrowserWs.ts`, `heatmapPoller.ts`, `flowPulse/`, `smc/`, `vrvp/`, 图表 Primitives | 浏览器 |
 | [`scripts/`](../scripts/backfill-range.ts) | 历史回填与离线研究工具：Futu 区间回填、YHS Heatmap/Dealer GEX/SPXW NBBO Parquet 下载与导入脚本 | CLI (Node / Python) |
 | [`extensions/`](../extensions/.gitkeep) | Open-Core 私有 Key Levels 扩展插槽（被 `.gitignore` 忽略），通过 [`shared/levelExtension.ts`](../shared/levelExtension.ts) 对接 | 构建时/Node 启动时 |
@@ -140,7 +140,7 @@ flowchart TB
 | `/api/auth/logout` | `POST` | 记录 `auth_logout` 审计日志并清除 `spx_site_auth` Cookie |
 | `/api/visits/stats` | `GET` | **仅登录态可调用**；查询 `VISITS_DB` 聚合访客与用户行为统计（支持 `days`, `tzOffsetMin`, `action`, `country`, `user`） |
 | `/api/health/overview` | `GET` | **仅登录态可调用**（[`server/healthApi.ts`](../server/healthApi.ts)）；聚合 9 项全链路健康检查（含 HIRO 5s、豁免 Cboe GTH→RTH / RTH→Curb / Curb→GTH Night 计划休市与盘中合法对账漂移，Skewbot 分段异常断档阈值 `RTH >30s / 非RTH >120s`、单次 `>180s`）、DO 安全水位、10 流 D1→R2 水位线、D1/R2 存储容量与 YHS Credit 消耗（支持 `date=YYYY-MM-DD`, `includeR2Scan=1`, `includeQuota=1`） |
-| `/api/ws/live` | `WS` | **Worker 专属**：转接至 `MarketCollectorDO` Hibernation WS，支持 `channels=ticks,skewbot,flow,hiro,heatmap,straddle,status`；`ping` 零算力回复 `pong` |
+| `/api/ws/live` | `WS` | **Worker 专属**：转接至 `MarketCollectorDO` Hibernation WS，支持 `channels=ticks,skewbot,flow,hiro,heatmap,straddle,status`（`heatmap` 推送含完整 `buckets` 与 `opening_gex`，且握手回放最新 `skewbot`/`flow_pulse`/`hiro`/`straddle`/`heatmap`）；`ping` 零算力回复 `pong` |
 | `/api/futu/ws` | `WS` | **Worker 专属**：服务端代理连接 `wss://webapi-quote.futunn.com/ws`，服务端读取 D1 OAuth Token 发送 `auth`，并屏蔽浏览器侧任何 `auth` 帧 |
 | `/api/stream` | `GET (SSE)` | **Node 主用 / Worker 轻量兼容**：Node 下持久推送 `snapshot`/`tick`/`storage`/`levels`/`heartbeat`；Worker 下执行一次同步后返回单帧 `snapshot` SSE 响应 |
 | `/api/collector/status` | `GET` | Worker 返回 `MarketCollectorDO` 实时运行状态与今日安全配额统计；Node 返回 `runtime: "node-local"` 状态对象 |

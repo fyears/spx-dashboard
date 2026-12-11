@@ -1139,6 +1139,18 @@ export class MarketCollectorDO {
   private lastHeatmapBucketPolledSec = 0;
   private lastHeatmapAtMs: number | null = null;
   private readonly heatmapEtags = new Map<string, string>();
+  private readonly heatmapSlotDoneByTicker = new Map<HeatmapTicker, number>();
+  private readonly heatmapSlotAttempts = new Map<string, number>();
+  private readonly latestHeatmapByTicker = new Map<
+    HeatmapTicker,
+    {
+      bucketTimeSec: number;
+      buckets: HeatmapBucketRecord[];
+      eventTsMs: number;
+      recvTsMs: number;
+      sessionDate: string;
+    }
+  >();
   private readonly openingGexChecked = new Set<string>();
   private readonly closingGexChecked = new Set<string>();
   private readonly openingGexAttempts = new Map<string, { attempts: number; nextRetryAtMs: number }>();
@@ -1326,6 +1338,9 @@ export class MarketCollectorDO {
     this.openingGexAttempts.clear();
     this.closingGexAttempts.clear();
     this.heatmapEtags.clear();
+    this.heatmapSlotDoneByTicker.clear();
+    this.heatmapSlotAttempts.clear();
+    this.latestHeatmapByTicker.clear();
     this.lastStraddleMinuteSec = 0;
     this.lastStraddleMinuteByTicker.clear();
     this.lastSpxLiveStraddleBroadcastMs = 0;
@@ -4936,13 +4951,31 @@ export class MarketCollectorDO {
   private async pollStaggeredHeatmaps(nowMs: number): Promise<void> {
     const apiKey = this.yehangsheHeatmapKey || this.yehangsheApiKey;
     if (!apiKey) return;
-    const targetBucketSec = Math.floor((nowMs - 15_000) / 300_000) * 300;
-    if (targetBucketSec <= this.lastHeatmapBucketPolledSec) return;
-    this.lastHeatmapBucketPolledSec = targetBucketSec;
+    const slotSec = Math.floor((nowMs - 15_000) / 300_000) * 300;
+    const pendingTickers = this.heatmapWatchlist.filter(
+      (t) => (this.heatmapSlotDoneByTicker.get(t) ?? 0) < slotSec,
+    );
+    if (pendingTickers.length === 0) return;
+
+    const slotPrefix = `${slotSec}|`;
+    for (const k of this.heatmapSlotAttempts.keys()) {
+      if (!k.startsWith(slotPrefix)) this.heatmapSlotAttempts.delete(k);
+    }
+
+    const recordRetryOrStop = (ticker: HeatmapTicker) => {
+      const attemptKey = `${slotSec}|${ticker}`;
+      const attempts = (this.heatmapSlotAttempts.get(attemptKey) ?? 0) + 1;
+      if (attempts >= 3) {
+        this.heatmapSlotDoneByTicker.set(ticker, slotSec);
+        this.heatmapSlotAttempts.delete(attemptKey);
+      } else {
+        this.heatmapSlotAttempts.set(attemptKey, attempts);
+      }
+    };
 
     const concurrency = 4;
-    for (let i = 0; i < this.heatmapWatchlist.length; i += concurrency) {
-      const chunk = this.heatmapWatchlist.slice(i, i + concurrency);
+    for (let i = 0; i < pendingTickers.length; i += concurrency) {
+      const chunk = pendingTickers.slice(i, i + concurrency);
       await Promise.allSettled(
         chunk.map(async (ticker) => {
           try {
@@ -4953,7 +4986,15 @@ export class MarketCollectorDO {
             );
             this.dailyStats.heatmapCreditsUsed += res.creditsUsed;
             if (res.etag) this.heatmapEtags.set(ticker, res.etag);
-            if (res.status !== 'fetched') return;
+            if (res.status !== 'fetched') {
+              recordRetryOrStop(ticker);
+              return;
+            }
+
+            // Immediately cap paid polls to at most 1 credit per ticker per 5m slot
+            this.heatmapSlotDoneByTicker.set(ticker, slotSec);
+            this.heatmapSlotAttempts.delete(`${slotSec}|${ticker}`);
+            this.lastHeatmapBucketPolledSec = Math.max(this.lastHeatmapBucketPolledSec, slotSec);
 
             const parsedMs = Date.parse(res.generatedAt);
             const publishedTsMs = Number.isFinite(parsedMs) ? parsedMs : res.recvTsMs;
@@ -4994,6 +5035,13 @@ export class MarketCollectorDO {
               const written = await this.heatmapStore.upsertBuckets(buckets);
               this.dailyStats.d1RowsWritten += written;
               this.lastHeatmapAtMs = res.recvTsMs;
+              this.latestHeatmapByTicker.set(ticker, {
+                bucketTimeSec: bucketSec,
+                buckets,
+                eventTsMs: publishedTsMs,
+                recvTsMs: res.recvTsMs,
+                sessionDate: res.sessionDate,
+              });
               this.pushArchiveEntry(
                 'heatmap',
                 ticker,
@@ -5014,12 +5062,14 @@ export class MarketCollectorDO {
                 type: 'heatmap',
                 ticker,
                 bucketTimeSec: bucketSec,
+                buckets,
                 eventTsMs: publishedTsMs,
                 recvTsMs: res.recvTsMs,
               });
             }
           } catch (err) {
             console.warn(`[collector:heatmap:${ticker}]`, err instanceof Error ? err.message : err);
+            recordRetryOrStop(ticker);
           }
         }),
       );
@@ -5119,6 +5169,11 @@ export class MarketCollectorDO {
                 this.dailyStats.d1RowsWritten += 1;
                 this.openingGexChecked.add(key);
                 this.openingGexAttempts.delete(key);
+                this.broadcast('heatmap', {
+                  type: 'opening_gex',
+                  record: openRecord,
+                  recvTsMs: nowMs,
+                });
               } else if (res.status === 'not-found') {
                 this.openingGexChecked.add(key);
                 this.openingGexAttempts.delete(key);
@@ -5160,6 +5215,11 @@ export class MarketCollectorDO {
             this.dailyStats.d1RowsWritten += 1;
             this.openingGexChecked.add(key);
             this.openingGexAttempts.delete(key);
+            this.broadcast('heatmap', {
+              type: 'opening_gex',
+              record: res.record,
+              recvTsMs: nowMs,
+            });
           } else if (res.status === 'not-found') {
             this.openingGexChecked.add(key);
             this.openingGexAttempts.delete(key);
@@ -5255,6 +5315,11 @@ export class MarketCollectorDO {
             this.dailyStats.d1RowsWritten += 1;
             this.closingGexChecked.add(key);
             this.closingGexAttempts.delete(key);
+            this.broadcast('heatmap', {
+              type: 'opening_gex',
+              record,
+              recvTsMs: closeRecvTsMs,
+            });
           } else if (res.status === 'not-found') {
             this.closingGexChecked.add(key);
             this.closingGexAttempts.delete(key);
@@ -5397,6 +5462,20 @@ export class MarketCollectorDO {
               recvTsMs: maxRecv || nowMs,
             }),
           );
+        }
+        if (tags.includes('heatmap') && this.latestHeatmapByTicker.size > 0) {
+          for (const [ticker, entry] of this.latestHeatmapByTicker.entries()) {
+            server.send(
+              JSON.stringify({
+                type: 'heatmap',
+                ticker,
+                bucketTimeSec: entry.bucketTimeSec,
+                buckets: entry.buckets,
+                eventTsMs: entry.eventTsMs,
+                recvTsMs: entry.recvTsMs,
+              }),
+            );
+          }
         }
       } catch {
         // ignore send errors on handshake
