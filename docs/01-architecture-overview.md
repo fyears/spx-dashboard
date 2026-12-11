@@ -14,7 +14,7 @@
 | `/skewbot` 或 `/skewbot.html` | [`skewbot.html`](../skewbot.html) | [`src/skewbot.ts`](../src/skewbot.ts), [`src/skewbotCharts.ts`](../src/skewbotCharts.ts) | SPX 0DTE Skewbot 终端（0d Tilt / Flex / Shear / FDV / Liquidity / Smile Curve / Term Structure；支持 Cboe GTH 早夜盘 + RTH + Curb 全时段实时采集与 `仅RTH / 含GTH` 切换，`30m +2σ` 摸顶信号严限 RTH） | 同全站门控 |
 | `/hiro` 或 `/hiro.html` | [`hiro.html`](../hiro.html) | [`src/hiro.ts`](../src/hiro.ts), [`src/hiroCharts.ts`](../src/hiroCharts.ts) | SPX HIRO 实时做市商对冲流终端（All / 0DTE / Rest 累计对冲流、Call vs Put、5m/15m 速度与 30m ±2σ 脉冲、GEX 墙位、RTH + `16:00–17:00 ET` Cboe Curb 实时采集、一键 R2 含 Curb 历史补录与 `含Curb / 仅RTH` 切换） | 同全站门控 |
 | `/visits` 或 `/visits.html` | [`visits.html`](../visits.html) | [`src/visits.ts`](../src/visits.ts) | 访客与行为审计终端（按 `<ip, ua>` 聚合人数、按小时/天/国家/UA/动作/账号统计，严禁向浏览器返回原始 IP） | **仅登录账号可访问**（未登录返回 `401`） |
-| `/health` 或 `/health.html` | [`health.html`](../health.html) | [`src/health.ts`](../src/health.ts) | 系统健康与数仓监控终端（9 项端到端诊断含 HIRO 5s 连续性、DO 安全水位线、10 流 D1→R2 水位线与对账、D1/R2 存储容量、YHS Credit 账单与余额；跳过 Cboe 计划休市段误报与盘中合法漂移；盘中 WS+自动刷新、盘后自动跳最新有量日、支持任意历史日期查看） | **仅登录账号可访问**（未登录返回 `401`） |
+| `/health` 或 `/health.html` | [`health.html`](../health.html) | [`src/health.ts`](../src/health.ts) | 系统健康与数仓监控终端（9 项端到端诊断含 HIRO 5s 连续性、DO 安全水位线、10 流 D1→R2 水位线与对账、D1/R2 存储容量、YHS Credit 账单与余额；跳过 Cboe GTH→RTH / RTH→Curb / Curb→GTH Night（含跨周末节假日）计划休市段及盘中合法漂移，Skewbot 分段判障 `RTH >30s / 非RTH >120s` 与单次 `>180s`；盘中 WS+自动刷新、盘后自动跳最新有量日、支持任意历史日期查看） | **仅登录账号可访问**（未登录返回 `401`） |
 
 > [!NOTE]
 > 在 Worker 生产模式下，[`server/worker.ts`](../server/worker.ts) 对 `/visits`、`/skewbot`、`/hiro` 与 `/health` 使用干净路径从 `env.ASSETS` 读取 HTML 并统一注入 `Cache-Control: private, no-store` 与 `X-Robots-Tag: noindex, nofollow`；Node 模式下由 [`server/index.ts`](../server/index.ts) 对 `.html` 返回 `Cache-Control: no-cache, no-store, must-revalidate`。
@@ -59,7 +59,7 @@ flowchart TB
   Browser -->|"WS /api/ws/live (Hibernation)"| DO
   Browser -->|"WS /api/futu/ws (服务端鉴权代理)"| Worker
   Worker --> ApiCore
-  Worker -->|"internal/status, control, futu-token, skewbot-live, hiro-live"| DO
+  Worker -->|"internal/status, control, futu-token, skewbot-live, hiro-live, straddle-live"| DO
   Cron -->|"每15m watchdog(全时区DST免疫) + :15 D1->R2归档"| Worker
   DO --> D1Main
   DO --> D1Hm
@@ -139,8 +139,8 @@ flowchart TB
 | `/api/auth/login` | `POST` | 验证账号+PBKDF2 密码（或本地单密码模式），触发 IP 阶梯锁定与全局熔断，签发 `spx_site_auth` Cookie |
 | `/api/auth/logout` | `POST` | 记录 `auth_logout` 审计日志并清除 `spx_site_auth` Cookie |
 | `/api/visits/stats` | `GET` | **仅登录态可调用**；查询 `VISITS_DB` 聚合访客与用户行为统计（支持 `days`, `tzOffsetMin`, `action`, `country`, `user`） |
-| `/api/health/overview` | `GET` | **仅登录态可调用**（[`server/healthApi.ts`](../server/healthApi.ts)）；聚合 9 项全链路健康检查（含 HIRO 5s、Cboe 休市免误报、盘中合法对账漂移）、DO 安全水位、10 流 D1→R2 水位线、D1/R2 存储容量与 YHS Credit 消耗（支持 `date=YYYY-MM-DD`, `includeR2Scan=1`, `includeQuota=1`） |
-| `/api/ws/live` | `WS` | **Worker 专属**：转接至 `MarketCollectorDO` Hibernation WS，支持 `channels=ticks,skewbot,flow,hiro,heatmap,status`；`ping` 零算力回复 `pong` |
+| `/api/health/overview` | `GET` | **仅登录态可调用**（[`server/healthApi.ts`](../server/healthApi.ts)）；聚合 9 项全链路健康检查（含 HIRO 5s、豁免 Cboe GTH→RTH / RTH→Curb / Curb→GTH Night 计划休市与盘中合法对账漂移，Skewbot 分段异常断档阈值 `RTH >30s / 非RTH >120s`、单次 `>180s`）、DO 安全水位、10 流 D1→R2 水位线、D1/R2 存储容量与 YHS Credit 消耗（支持 `date=YYYY-MM-DD`, `includeR2Scan=1`, `includeQuota=1`） |
+| `/api/ws/live` | `WS` | **Worker 专属**：转接至 `MarketCollectorDO` Hibernation WS，支持 `channels=ticks,skewbot,flow,hiro,heatmap,straddle,status`；`ping` 零算力回复 `pong` |
 | `/api/futu/ws` | `WS` | **Worker 专属**：服务端代理连接 `wss://webapi-quote.futunn.com/ws`，服务端读取 D1 OAuth Token 发送 `auth`，并屏蔽浏览器侧任何 `auth` 帧 |
 | `/api/stream` | `GET (SSE)` | **Node 主用 / Worker 轻量兼容**：Node 下持久推送 `snapshot`/`tick`/`storage`/`levels`/`heartbeat`；Worker 下执行一次同步后返回单帧 `snapshot` SSE 响应 |
 | `/api/collector/status` | `GET` | Worker 返回 `MarketCollectorDO` 实时运行状态与今日安全配额统计；Node 返回 `runtime: "node-local"` 状态对象 |
@@ -194,9 +194,9 @@ flowchart TB
 | | `/api/heatmap/backfill/step` | `POST` | 执行单步断点分页回填（适配 Worker 请求超时限制，每次 `maxPages` 1..4） |
 | | `/api/heatmap/backfill` | `POST` | 后台整批执行 Heatmap 历史回填 |
 | **ATM Straddle** | `/api/straddle/range` | `GET` | 查询 `atm_straddle_1m` 历史 1m ATM 跨式价格与 IV |
-| | `/api/straddle/fill` | `POST` | 用 Futu `history-kline` 补录缺失分钟的历史 0DTE（或最近周五）ATM Straddle |
-| | `/api/straddle/live` | `GET` | 实时查询当前现货对应 ATM Call/Put 报价（`stock-quote`）并落库 1 条记录 |
-| | `/api/straddle/record-live` | `POST` | RTH 批量录制当前分钟多标的（默认 `SPX,SPY,QQQ`）ATM Straddle |
+| | `/api/straddle/fill` | `POST` | 用 Futu `history-kline` 补录缺失分钟的历史 0DTE（或最近周五）ATM Straddle（无缺口时直接返回既有 D1 记录） |
+| | `/api/straddle/live` | `GET` | Worker 优先走 DO `/internal/straddle-live` 返回实时内存中点跨式报价（同时支持 Watchlist/ETF 的按需 `do-flow-nbbo`/`do-flow-approx` 计算）；未命中时查 D1（保护 `do-nbbo`/`do-flow-nbbo`/`do-flow-approx` 不被覆盖）或降级 Futu `stock-quote` |
+| | `/api/straddle/record-live` | `POST` | RTH 批量录制当前分钟多标的（默认 `SPX,SPY,QQQ`）ATM Straddle；若 D1 已存在则直接返回既有记录 |
 | **Skewbot** | `/api/skewbot/spx/expirations` | `GET` | 优先返回 Futu `US..SPX` 真实期权到期日列表；未授权或失败时兜底生成未来 12 个 SPXW 交易日 |
 | | `/api/skewbot/spx/snapshot` | `GET` | Futu REST 获取 SPX 现价 + `front`（近 85 个行权价）+ 最多 6 个 `termExpiries`（各 22 个行权价）的期权快照 |
 | | `/api/skewbot/spx/history` | `GET` | 从 `skewbot_points` 读取指定日期序列及最近 30 个有数据的日期列表 |

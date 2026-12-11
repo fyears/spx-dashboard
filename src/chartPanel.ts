@@ -55,6 +55,7 @@ import {
   resampleBars,
   resampleDailyBars,
 } from '../shared/resample.ts';
+import { computeEffectiveStraddleLoadedToSec } from '../shared/straddleRange.ts';
 import { isStockSymbol, stockSymbolToTicker } from '../shared/types.ts';
 import { LevelsPrimitive } from './levelsPrimitive.ts';
 import type { DayLevelsSegment } from './levelsPrimitive.ts';
@@ -603,6 +604,8 @@ export class UnifiedSpxChartPanel {
   private straddleRangeLoaded = new Map<StraddleTicker, { fromSec: number; toSec: number }>();
   private straddleRangeInFlight = new Set<StraddleTicker>();
   private straddleRangeRecheckNeeded = false;
+  private straddleTailLastFetchAtMs = new Map<StraddleTicker, number>();
+  private straddleRangeForceTailPending = false;
   private straddleByDisplayTime = new Map<number, AtmStraddlePoint>();
   private straddleSessionStartByDate = new Map<string, number>();
   private latestStraddlePoint: AtmStraddlePoint | null = null;
@@ -1098,8 +1101,19 @@ export class UnifiedSpxChartPanel {
       tickerMap = new Map<number, AtmStraddlePoint>();
       this.straddleCache.set(ticker, tickerMap);
     }
+    const sortedSecs: number[] = [];
     for (const p of points) {
       tickerMap.set(p.timeSec, p);
+      sortedSecs.push(p.timeSec);
+    }
+    const loaded = this.straddleRangeLoaded.get(ticker);
+    if (loaded) {
+      sortedSecs.sort((a, b) => a - b);
+      for (const t of sortedSecs) {
+        if (t > loaded.toSec && t <= loaded.toSec + 60) {
+          loaded.toSec = t;
+        }
+      }
     }
     if (this.straddleVisible && symbolToStraddleTicker(this.activeSymbol) === ticker) {
       this.rebuildStraddleSeries();
@@ -1112,22 +1126,35 @@ export class UnifiedSpxChartPanel {
     const ticker = symbolToStraddleTicker(this.activeSymbol);
     if (!ticker) return null;
     const live = this.latestLive;
-    if (!live || live.marketPhase !== 'CASH') return null;
-    const spot = ticker === 'SPX' ? live.spxPrice : live.spyPrice;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (live?.marketPhase !== 'CASH' && !isRegularTradingHourBar(nowSec)) return null;
+    const fallbackClose = this.bars1mCache[this.bars1mCache.length - 1]?.close;
+    const spot =
+      ticker === 'SPX'
+        ? (live?.spxPrice ?? (this.activeSymbol === 'US..SPX' ? fallbackClose : null))
+        : (live?.spyPrice ?? fallbackClose);
     if (typeof spot !== 'number' || !Number.isFinite(spot) || spot <= 0) return null;
     return { ticker, spot };
   }
 
-  triggerStraddleViewportGapCheck(immediate = false): void {
+  triggerStraddleViewportGapCheck(immediate = false, forceTail = false): void {
+    if (forceTail) {
+      this.straddleRangeForceTailPending = true;
+    }
     if (this.straddleGapTimer !== null) {
       window.clearTimeout(this.straddleGapTimer);
       this.straddleGapTimer = null;
     }
-    if (!this.straddleVisible) return;
+    if (!this.straddleVisible) {
+      this.straddleRangeForceTailPending = false;
+      return;
+    }
     this.straddleGapTimer = window.setTimeout(
       () => {
         this.straddleGapTimer = null;
-        void this.checkVisibleStraddleGaps();
+        const runForceTail = this.straddleRangeForceTailPending;
+        this.straddleRangeForceTailPending = false;
+        void this.checkVisibleStraddleGaps(runForceTail);
       },
       immediate ? 60 : 650,
     );
@@ -2982,7 +3009,7 @@ export class UnifiedSpxChartPanel {
       if (this.vrvpOptions.enabled) {
         this.recomputeVrvp(undefined, true);
       }
-      if (this.straddleVisible && !isHigherTimeframe(this.timeframe) && isRegularTradingHourBar(updatedBar.time)) {
+      if (this.straddleVisible && !isHigherTimeframe(this.timeframe)) {
         this.rebuildStraddleSeries();
       }
       return;
@@ -3046,7 +3073,7 @@ export class UnifiedSpxChartPanel {
     if (this.vrvpOptions.enabled) {
       this.recomputeVrvp(undefined, true);
     }
-    if (this.straddleVisible && !isHigherTimeframe(this.timeframe) && isRegularTradingHourBar(updatedBar.time)) {
+    if (this.straddleVisible && !isHigherTimeframe(this.timeframe)) {
       this.rebuildStraddleSeries();
     }
   }
@@ -3288,7 +3315,7 @@ export class UnifiedSpxChartPanel {
     this.straddleSeries.setData(lineData);
   }
 
-  private async checkVisibleStraddleGaps(): Promise<void> {
+  private async checkVisibleStraddleGaps(forceTail = false): Promise<void> {
     if (
       !this.straddleVisible ||
       isHigherTimeframe(this.timeframe) ||
@@ -3312,14 +3339,30 @@ export class UnifiedSpxChartPanel {
     const visFromSec = this.displayBars[fromIdx]!.time;
     const visToSec = this.displayBars[toIdx]!.time + Math.max(60, tfSec);
 
+    const fetchStartedAtMs = Date.now();
+    const currentMinuteSec = Math.floor(fetchStartedAtMs / 60_000) * 60;
+    const targetLoadedToSec = Math.min(visToSec, currentMinuteSec);
     const loaded = this.straddleRangeLoaded.get(ticker);
-    if (!loaded || loaded.fromSec > visFromSec || loaded.toSec < visToSec) {
+    const needsHistoryFetch = !loaded || loaded.fromSec > visFromSec;
+    const needsTailFetch = !needsHistoryFetch && loaded.toSec < targetLoadedToSec;
+    const tailCooldownOk =
+      forceTail || fetchStartedAtMs - (this.straddleTailLastFetchAtMs.get(ticker) ?? 0) >= 20_000;
+
+    if (needsHistoryFetch || (needsTailFetch && tailCooldownOk)) {
       if (this.straddleRangeInFlight.has(ticker)) {
+        if (forceTail) this.straddleRangeForceTailPending = true;
         this.straddleRangeRecheckNeeded = true;
         return;
       }
-      const fetchFrom = Math.floor(visFromSec - 86_400);
-      const fetchTo = Math.ceil(visToSec + 3600);
+      const fetchFrom = needsHistoryFetch
+        ? Math.floor(visFromSec - 86_400)
+        : Math.max(Math.floor(visFromSec - 300), loaded!.toSec - 300);
+      const fetchTo = needsHistoryFetch
+        ? Math.ceil(visToSec + 60)
+        : Math.ceil(Math.max(visToSec, currentMinuteSec) + 60);
+      if (!needsHistoryFetch || fetchTo >= currentMinuteSec) {
+        this.straddleTailLastFetchAtMs.set(ticker, fetchStartedAtMs);
+      }
       this.straddleRangeInFlight.add(ticker);
       try {
         const res = await fetch(
@@ -3328,9 +3371,22 @@ export class UnifiedSpxChartPanel {
         if (res.ok) {
           const data = (await res.json()) as StraddleRangeResponse;
           const prevRange = this.straddleRangeLoaded.get(ticker);
+          let maxReturnedSec: number | null = null;
+          if (Array.isArray(data.points)) {
+            for (const p of data.points) {
+              if (maxReturnedSec === null || p.timeSec > maxReturnedSec) {
+                maxReturnedSec = p.timeSec;
+              }
+            }
+          }
+          const effectiveToSec = computeEffectiveStraddleLoadedToSec(
+            fetchTo,
+            currentMinuteSec,
+            maxReturnedSec,
+          );
           this.straddleRangeLoaded.set(ticker, {
             fromSec: prevRange ? Math.min(prevRange.fromSec, fetchFrom) : fetchFrom,
-            toSec: prevRange ? Math.max(prevRange.toSec, fetchTo) : fetchTo,
+            toSec: prevRange ? Math.max(prevRange.toSec, effectiveToSec) : effectiveToSec,
           });
           if (Array.isArray(data.points) && data.points.length > 0) {
             this.mergeStraddlePoints(ticker, data.points);
@@ -3352,13 +3408,12 @@ export class UnifiedSpxChartPanel {
 
     if (!this.straddleGapHandler) return;
     const tickerMap = this.straddleCache.get(ticker);
-    const currentMinuteSec = Math.floor(Date.now() / 60_000) * 60;
     const isEsFuture = this.activeSymbol === 'US.ESmain';
 
     const missingByDate = new Map<string, StraddleFillInputPoint[]>();
     for (const b of this.bars1mCache) {
       if (b.time < visFromSec || b.time >= visToSec) continue;
-      if (b.time >= currentMinuteSec) continue;
+      if (b.time >= currentMinuteSec - 60) continue;
       if (!isRegularTradingHourBar(b.time)) continue;
       if (tickerMap?.has(b.time)) continue;
 
@@ -3625,8 +3680,13 @@ export class UnifiedSpxChartPanel {
       if (stPt) {
         const startVal = this.straddleSessionStartByDate.get(stPt.sessionDate);
         const deltaTxt = startVal !== undefined ? `Δ ${fmtSigned(stPt.straddle - startVal)} · ` : '';
+        const isApprox = stPt.source === 'do-flow-approx';
+        const priceTxt = isApprox
+          ? `~$${stPt.straddle.toFixed(2)}`
+          : `$${stPt.straddle.toFixed(2)}`;
+        const detailPrefix = isApprox ? 'Flow估算 · ' : '';
         chipParts.push(
-          `<span class="straddle-leg-chip">ATM Straddle $${stPt.straddle.toFixed(2)} (${deltaTxt}${stPt.strike} · C ${stPt.callPrice.toFixed(2)} + P ${stPt.putPrice.toFixed(2)})</span>`,
+          `<span class="straddle-leg-chip">ATM Straddle ${priceTxt} (${detailPrefix}${deltaTxt}${stPt.strike} · C ${stPt.callPrice.toFixed(2)} + P ${stPt.putPrice.toFixed(2)})</span>`,
         );
       }
     }

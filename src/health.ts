@@ -709,7 +709,7 @@ function renderDerivedPanel(data: HealthOverviewResponse): void {
       <div class="h-kv-row"><span>总点 / Paper / Flow有量</span><strong>${sk.totalPoints} / ${sk.paperPoints} / ${sk.flowPoints}</strong></div>
       <div class="h-kv-row"><span>Liquidity / 15s曲面 / GEX非零</span><strong>${sk.liquidityPoints} / ${sk.curvePoints} / ${sk.gexPoints}</strong></div>
       <div class="h-kv-row"><span>时间跨度</span><strong>${escapeHtml(formatEpoch(sk.firstTimeSec, tzMode, true, true))} ~ ${escapeHtml(formatEpoch(sk.lastTimeSec, tzMode, true, true))}</strong></div>
-      <div class="h-kv-row"><span>最大点间距 / &gt;30s断档</span><strong>${sk.maxGapSec ?? '--'}s / ${sk.gapsOver30sCount} 次</strong></div>
+      <div class="h-kv-row"><span>最大点间距 / 异常断档</span><strong>${sk.maxGapSec ?? '--'}s / ${sk.gapsOver30sCount} 次</strong></div>
     </div>
   `;
 

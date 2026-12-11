@@ -327,6 +327,7 @@ export class MarketEngine {
   private wsPersistChain: Promise<void> = Promise.resolve();
   private lastWsMappingPersistAt = 0;
   private lastLiveStraddleMinuteByTicker = new Map<StraddleTicker, number>();
+  private lastLiveStraddlePointByTicker = new Map<StraddleTicker, AtmStraddlePoint>();
 
   readonly polling: PollingConfig = {
     activeIntervalMs: 15_000,
@@ -3251,6 +3252,7 @@ export class MarketEngine {
       sortedSecs[0]!,
       sortedSecs[sortedSecs.length - 1]!,
     );
+    const existingMatched = existing.filter((p) => deduped.has(p.timeSec));
     const existingSet = new Set(existing.map((p) => p.timeSec));
 
     interface StrikeGroup {
@@ -3278,7 +3280,15 @@ export class MarketEngine {
     });
 
     if (allGroups.length === 0) {
-      return { ok: true, ticker, written: 0, remainingStrikes: 0, done: true, points: [] };
+      return {
+        ok: true,
+        ticker,
+        written: 0,
+        remainingStrikes: 0,
+        done: true,
+        points: existingMatched,
+        attemptedTimeSecs: existingMatched.map((p) => p.timeSec),
+      };
     }
 
     const batchGroups = allGroups.slice(0, maxStrikes);
@@ -3392,7 +3402,13 @@ export class MarketEngine {
     computed.sort((a, b) => a.timeSec - b.timeSec);
     const written = await this.store.upsertStraddlePoints(computed);
     const remainingStrikes = Math.max(0, allGroups.length - completedGroups.length);
-    const attemptedTimeSecs = completedGroups.flatMap((g) => g.items.map((x) => x.timeSec));
+    const allPoints = [...existingMatched, ...computed].sort((a, b) => a.timeSec - b.timeSec);
+    const attemptedTimeSecs = Array.from(
+      new Set([
+        ...existingMatched.map((p) => p.timeSec),
+        ...completedGroups.flatMap((g) => g.items.map((x) => x.timeSec)),
+      ]),
+    ).sort((a, b) => a - b);
     return {
       ok: true,
       ticker,
@@ -3400,7 +3416,7 @@ export class MarketEngine {
       remainingStrikes,
       done: remainingStrikes === 0 && !rateLimited,
       ...(rateLimited ? { rateLimited: true, retryAfterSec: 15 } : {}),
-      points: computed,
+      points: allPoints,
       attemptedTimeSecs,
     };
   }
@@ -3410,6 +3426,18 @@ export class MarketEngine {
       return { ok: false, ticker, point: null, error: 'Invalid spot price' };
     }
     const nowMs = Date.now();
+    const timeSec = Math.floor(nowMs / 60_000) * 60;
+    const existing = await this.store.getStraddleRange(ticker, timeSec, timeSec);
+    const existingPt = existing[0];
+    if (
+      existingPt &&
+      (existingPt.source === 'do-nbbo' ||
+        existingPt.source === 'do-flow-nbbo' ||
+        existingPt.source === 'do-flow-approx')
+    ) {
+      return { ok: true, ticker, point: existingPt };
+    }
+
     const sessionDate = formatEtDate(nowMs);
     const step = getStraddleStrikeStep(ticker, spot);
     const strike = Math.round(spot / step) * step;
@@ -3420,10 +3448,9 @@ export class MarketEngine {
     const c = quotes.get(callCode);
     const p = quotes.get(putCode);
     if (!c || !p) {
-      return { ok: true, ticker, point: null };
+      return { ok: true, ticker, point: existingPt ?? null };
     }
 
-    const timeSec = Math.floor(nowMs / 60_000) * 60;
     const point: AtmStraddlePoint = {
       ticker,
       timeSec,
@@ -3438,6 +3465,8 @@ export class MarketEngine {
       source: 'futu-live',
     };
     await this.store.upsertStraddlePoints([point]);
+    this.lastLiveStraddleMinuteByTicker.set(ticker, timeSec);
+    this.lastLiveStraddlePointByTicker.set(ticker, point);
     return { ok: true, ticker, point };
   }
 
@@ -3471,23 +3500,36 @@ export class MarketEngine {
     }
 
     let pendingTickers = targetTickers;
+    const existingPoints: AtmStraddlePoint[] = [];
     if (req?.force !== true) {
-      const notCached = pendingTickers.filter(
-        (t) => this.lastLiveStraddleMinuteByTicker.get(t) !== timeSec,
-      );
       const storeChecks = await Promise.all(
-        notCached.map(async (t) => {
+        targetTickers.map(async (t) => {
+          if (this.lastLiveStraddleMinuteByTicker.get(t) === timeSec) {
+            const cached = this.lastLiveStraddlePointByTicker.get(t);
+            if (cached && cached.timeSec === timeSec) {
+              existingPoints.push(cached);
+              return false;
+            }
+          }
           const existing = await this.store.getStraddleRange(t, timeSec, timeSec);
           if (existing.length > 0) {
             this.lastLiveStraddleMinuteByTicker.set(t, timeSec);
+            this.lastLiveStraddlePointByTicker.set(t, existing[0]!);
+            existingPoints.push(existing[0]!);
             return false;
           }
           return true;
         }),
       );
-      pendingTickers = notCached.filter((_, idx) => storeChecks[idx]);
+      pendingTickers = targetTickers.filter((_, idx) => storeChecks[idx]);
       if (pendingTickers.length === 0) {
-        return { ok: true, timeSec, written: 0, points: [], skipped: 'already-recorded' };
+        return {
+          ok: true,
+          timeSec,
+          written: 0,
+          points: existingPoints,
+          skipped: 'already-recorded',
+        };
       }
     }
 
@@ -3566,8 +3608,9 @@ export class MarketEngine {
     const written = points.length > 0 ? await this.store.upsertStraddlePoints(points) : 0;
     for (const pt of points) {
       this.lastLiveStraddleMinuteByTicker.set(pt.ticker, timeSec);
+      this.lastLiveStraddlePointByTicker.set(pt.ticker, pt);
     }
-    return { ok: true, timeSec, written, points };
+    return { ok: true, timeSec, written, points: [...existingPoints, ...points] };
   }
 }
 

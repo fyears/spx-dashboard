@@ -100,7 +100,7 @@
 │   ├── main.ts                         # 主看板状态管理、Provider/标的切换与模块编排
 │   ├── chartPanel.ts / chartViewport.ts # 全屏 K 线、动态三轴旋转、纯单源量价、十字光标联动
 │   ├── apiAuth.ts                      # 401 重载拦截与历史浏览器密钥清理 (purgeLegacyBrowserSecrets)
-│   ├── collectorWs.ts                  # 同源 /api/ws/live 客户端（行情、Heatmap、Skewbot、Flow）
+│   ├── collectorWs.ts                  # 同源 /api/ws/live 客户端（行情、Heatmap、Skewbot、Flow、Straddle）
 │   ├── futuBrowserWs.ts                # 同源 /api/futu/ws 客户端与个股额外订阅管理
 │   ├── heatmapPoller.ts / heatmapPrimitive.ts # 5m Dealer Heatmap 轮询/渲染与 ES 行权价映射
 │   ├── keyLevels.ts / levelsPrimitive.ts / sessionsPrimitive.ts / nonCashPrimitive.ts
@@ -221,6 +221,6 @@ node scripts/r2-ground-truth.ts --cmd rehydrate --dry-run
 | **鉴权与账号** | `POST /api/auth/login` · `POST /api/auth/logout`<br>`GET /api/account/me` · `POST /api/account/password`<br>`PUT /api/account/yehangshe-key` · `PUT /api/account/watchlist` | PBKDF2 登录与 30d Cookie、个人双 Key（主 Key / Heatmap Key）密文保存（掩码回显）、Watchlist 持久化 |
 | **Futu OAuth** | `POST /api/oauth/start` · `POST /api/oauth/exchange` · `GET /api/oauth/status` | 服务端 PKCE 换 Token 加密落库，配合 DO `/internal/futu-token` 串行刷新 |
 | **行情与历史** | `GET /api/snapshot` · `GET /api/history` · `GET /api/daily` · `GET /api/stream` | 本地优先历史分页、24h 内存合成序列、Node SSE 实时推送 |
-| **DO & WS 代理** | `WS /api/ws/live` · `WS /api/futu/ws`<br>`GET/POST /api/collector/status` & `/control` | 浏览器复用同源 WS（行情 / Heatmap / Skewbot / Flow）及 DO 状态监控与强制重启/重载 |
+| **DO & WS 代理** | `WS /api/ws/live` · `WS /api/futu/ws`<br>`GET/POST /api/collector/status` & `/control` | 浏览器复用同源 WS（行情 / Heatmap / Skewbot / Flow / Straddle）及 DO 状态监控与强制重启/重载 |
 | **期权量化与点位** | `GET/POST /api/heatmap/history` & `/sync`<br>`GET/POST /api/straddle/spx`<br>`GET /api/skewbot/spx/live` · `/snapshot` · `/history`<br>`GET/POST /api/hiro/spx/live` · `/history` · `/backfill`<br>`GET/POST/DELETE /api/levels` | 5m Heatmap、Opening Dealer GEX、0DTE ATM Straddle、Skewbot 曲面、HIRO 对冲流与 Key Levels |
 | **数仓导出与审计** | `GET /api/storage/stats` · `POST /api/storage/backfill`<br>`GET/POST /api/archive/d1-status` · `/export-d1` · `/compact-raw` · `/reconcile` · `/rehydrate`<br>`GET /api/visits/stats` | D1/SQLite 存储统计、手工回填、R2 Ground Truth v2（Worker & Node VPS 通用）导出/融合/对账/重灌与 `/visits` 审计 |

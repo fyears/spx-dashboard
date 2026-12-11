@@ -11,7 +11,9 @@ import {
   buildYehangsheFlowSubscribeMessage,
   buildYehangsheFlowWatchedSet,
   classifyYehangsheFlowRow,
+  computeAtmStraddleFromFlowQuotes,
   type CollectorDoEnv,
+  type FlowNbboQuote,
 } from '../server/collectorDo.ts';
 import {
   etWallTimeToEpochMs,
@@ -1229,6 +1231,7 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       const internal = doInst as unknown as {
         connectYehangsheFlow: (etDate: string) => Promise<void>;
         recordAtmStraddleMinute: (nowMs: number, etDate: string) => Promise<void>;
+        flowNbboBook: Map<string, Map<string, FlowNbboQuote>>;
         nbboBook: Map<string, { occNoPrefix: string; expiry: string; right: 'CALL' | 'PUT'; strike: number; bid: number; ask: number; mid: number; bidSize: number; askSize: number; eventTsMs: number; recvTsMs: number }>;
         latestSpot: number | null;
       };
@@ -1417,7 +1420,25 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       assert.equal(sndk1[0]!.source, 'do-flow-nbbo');
       assert.equal(sndk1[0]!.straddle, 4.2);
 
-      assert.equal(googl1.length, 0, 'async spot-drifted legs (>0.35%) must be rejected');
+      const googlQuotes = Array.from(internal.flowNbboBook.get('GOOGL')?.values() ?? []);
+      assert.equal(
+        computeAtmStraddleFromFlowQuotes({
+          ticker: 'GOOGL',
+          etDate: '2026-12-07',
+          nowMs: fakeNowMs,
+          minSec: min1Sec,
+          quotes: googlQuotes,
+          latestSpot: 292.0,
+          allowApprox: false,
+        }),
+        null,
+        'async spot-drifted legs (>0.35%) must still be rejected by Tier 1 do-flow-nbbo',
+      );
+      assert.equal(googl1.length, 1, 'recordAtmStraddleMinute falls back to Tier 2 causal IV BS re-marking');
+      assert.equal(googl1[0]!.source, 'do-flow-approx');
+      assert.equal(googl1[0]!.spot, 292);
+      assert.ok(googl1[0]!.straddle > 3.5, 'BS re-marking at live spot avoids raw async-pair distortion');
+      assert.equal(googl1[0]!.callIv, googl1[0]!.putIv);
 
       // 2. Next minute with primary nbboBook populated: SPX must prefer primary 'do-nbbo'
       fakeNowMs += 60_000;
@@ -2819,6 +2840,731 @@ describe('Yehangshe /v1/flow/stream filter construction & row classification', (
       }
       Date.now = origDateNow;
       globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('pushes live SPX straddle on WS straddle channel, triggers :50 persistence without duplicates, serves /internal/straddle-live, and replays cached point on handshake', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-do-straddle-ws-'));
+    const origDateNow = Date.now;
+    const origFetch = globalThis.fetch;
+    const OrigResponse = globalThis.Response;
+    const origWebSocketPair = (globalThis as unknown as { WebSocketPair?: unknown }).WebSocketPair;
+    const doInstances: Array<{ stopInMemoryIntervals: () => void }> = [];
+
+    try {
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      await marketStore.init();
+      const d1 = marketStore.getD1Adapter();
+      const masterSecret = 'straddle-ws-secret-0123456789abcdef';
+
+      // Tue 2026-12-08 10:00:05 ET (RTH)
+      let fakeNowMs = etWallTimeToEpochMs('2026-12-08', 10, 0) + 5_000;
+      Date.now = () => fakeNowMs;
+
+      await marketStore.upsertAccount({
+        username: 'straddle-ws-user',
+        passwordHash: await hashPassword('pw-straddle-ws-99', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-strad-ws-01', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({ spotWatchlist: ['SPX', 'SPY'], heatmapWatchlist: ['SPX'] }),
+        updatedAt: fakeNowMs,
+      });
+
+      const acceptedSockets: Array<{ tags: string[]; messages: Array<Record<string, unknown>> }> = [];
+      const makeHandshakeSocket = () => {
+        const messages: Array<Record<string, unknown>> = [];
+        return {
+          messages,
+          send(raw: string) {
+            messages.push(JSON.parse(raw) as Record<string, unknown>);
+          },
+          close() {},
+        };
+      };
+
+      (globalThis as unknown as { WebSocketPair: unknown }).WebSocketPair = class {
+        0 = {};
+        1 = makeHandshakeSocket();
+      };
+      globalThis.Response = class extends OrigResponse {
+        constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+          if (init?.status === 101) {
+            return { status: 101, webSocket: init.webSocket } as unknown as Response;
+          }
+          super(body, init);
+        }
+      } as unknown as typeof Response;
+
+      const broadcastStraddleMsgs: Array<Record<string, unknown>> = [];
+      const mockStraddleWs = {
+        send(raw: string) {
+          broadcastStraddleMsgs.push(JSON.parse(raw) as Record<string, unknown>);
+        },
+      } as unknown as WebSocket;
+
+      const storageMap = new Map<string, unknown>();
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-straddle-ws-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket(ws: WebSocket, tags?: string[]) {
+          acceptedSockets.push({
+            tags: tags ?? [],
+            messages: (ws as unknown as { messages: Array<Record<string, unknown>> }).messages,
+          });
+        },
+        getWebSockets(tag?: string) {
+          return tag === 'straddle' ? [mockStraddleWs] : [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+
+      const streamListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockStreamWs = {
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = streamListeners.get(type) ?? [];
+          arr.push(fn);
+          streamListeners.set(type, arr);
+        },
+      };
+      const flowListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockFlowWs = {
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = flowListeners.get(type) ?? [];
+          arr.push(fn);
+          flowListeners.set(type, arr);
+        },
+      };
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://stream.yehangshe.com/v1/stream') {
+          return { status: 101, webSocket: mockStreamWs, text: async () => '' } as unknown as Response;
+        }
+        if (url === 'https://stream.yehangshe.com/v1/flow/stream') {
+          return { status: 101, webSocket: mockFlowWs, text: async () => '' } as unknown as Response;
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const doInst = new MarketCollectorDO(ctx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doInst as unknown as { stopInMemoryIntervals: () => void });
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        ensureScheduleState: (allowSleep: boolean) => Promise<void>;
+        onFast5sTick: () => Promise<void>;
+        nbboBook: Map<
+          string,
+          {
+            occNoPrefix: string;
+            expiry: string;
+            right: 'CALL' | 'PUT';
+            strike: number;
+            bid: number;
+            ask: number;
+            mid: number;
+            bidSize: number;
+            askSize: number;
+            eventTsMs: number;
+            recvTsMs: number;
+          }
+        >;
+      };
+
+      const waitFor = async (pred: () => boolean, label: string) => {
+        for (let i = 0; i < 40; i++) {
+          if (pred()) return;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+
+      await internal.ensureScheduleState(false);
+      await waitFor(() => (streamListeners.get('message')?.length ?? 0) > 0, 'stream WS ready');
+      for (const fn of streamListeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'hello' }) });
+        fn({
+          data: JSON.stringify({
+            channel: 'index-price',
+            rows: [{ ticker: 'SPX', index_points: 6050.2, as_of: new Date(fakeNowMs).toISOString() }],
+          }),
+        });
+      }
+
+      internal.nbboBook.set('SPXW261208C06050000', {
+        occNoPrefix: 'SPXW261208C06050000',
+        expiry: '2026-12-08',
+        right: 'CALL',
+        strike: 6050,
+        bid: 12.1,
+        ask: 12.5,
+        mid: 12.3,
+        bidSize: 10,
+        askSize: 10,
+        eventTsMs: fakeNowMs,
+        recvTsMs: fakeNowMs,
+      });
+      internal.nbboBook.set('SPXW261208P06050000', {
+        occNoPrefix: 'SPXW261208P06050000',
+        expiry: '2026-12-08',
+        right: 'PUT',
+        strike: 6050,
+        bid: 11.5,
+        ask: 11.9,
+        mid: 11.7,
+        bidSize: 10,
+        askSize: 10,
+        eventTsMs: fakeNowMs,
+        recvTsMs: fakeNowMs,
+      });
+
+      const minSec = Math.floor(fakeNowMs / 60_000) * 60;
+
+      // 1. At :05, onFast5sTick emits live SPX straddle broadcast without writing D1 yet
+      await internal.onFast5sTick();
+      assert.equal(broadcastStraddleMsgs.length, 1);
+      assert.equal(broadcastStraddleMsgs[0]!.type, 'straddle');
+      const livePts1 = broadcastStraddleMsgs[0]!.points as Array<Record<string, unknown>>;
+      assert.equal(livePts1[0]!.ticker, 'SPX');
+      assert.equal(livePts1[0]!.timeSec, minSec);
+      assert.equal(livePts1[0]!.straddle, 24);
+      assert.equal((await marketStore.getStraddleRange('SPX', minSec, minSec)).length, 0);
+
+      // 2. At :10 (+5s), 10s throttle suppresses duplicate live broadcast; at :20 (+15s) it broadcasts again
+      fakeNowMs += 5_000;
+      await internal.onFast5sTick();
+      assert.equal(broadcastStraddleMsgs.length, 1, '10s throttle skips intermediate 5s broadcast');
+
+      fakeNowMs += 10_000;
+      await internal.onFast5sTick();
+      assert.equal(broadcastStraddleMsgs.length, 2, 'broadcasts again once 10s elapsed');
+
+      // 3. At :52 (secInMin >= 50), onFast5sTick auto-persists to D1 and broadcasts persisted point
+      fakeNowMs = minSec * 1000 + 52_000;
+      internal.nbboBook.get('SPXW261208C06050000')!.mid = 12.6;
+      internal.nbboBook.get('SPXW261208C06050000')!.recvTsMs = fakeNowMs;
+      internal.nbboBook.get('SPXW261208P06050000')!.recvTsMs = fakeNowMs;
+      await internal.onFast5sTick();
+      const persisted = await marketStore.getStraddleRange('SPX', minSec, minSec);
+      assert.equal(persisted.length, 1, ':52 triggers D1 straddle persistence');
+      assert.equal(persisted[0]!.straddle, 24.3);
+      assert.equal(persisted[0]!.source, 'do-nbbo');
+      assert.equal(broadcastStraddleMsgs.length, 4);
+
+      // 4. At :57 (same minute), D1 row is NOT duplicated
+      fakeNowMs = minSec * 1000 + 57_000;
+      await internal.onFast5sTick();
+      assert.equal((await marketStore.getStraddleRange('SPX', minSec, minSec)).length, 1);
+
+      // 5. /internal/straddle-live returns live SPX straddle point
+      const liveRes = await doInst.fetch(new Request('https://collector/internal/straddle-live?ticker=SPX'));
+      assert.equal(liveRes.status, 200);
+      const liveBody = (await liveRes.json()) as {
+        ok: boolean;
+        ticker: string;
+        point: { ticker: string; timeSec: number; straddle: number } | null;
+      };
+      assert.equal(liveBody.ok, true);
+      assert.equal(liveBody.ticker, 'SPX');
+      assert.equal(liveBody.point?.timeSec, minSec);
+      assert.equal(liveBody.point?.straddle, 24.3);
+
+      // 6. Browser /ws?channels=straddle,status handshake attaches 'straddle' tag & pushes cached point
+      (doInst as unknown as { startInMemoryIntervals: () => void }).startInMemoryIntervals = () => {};
+      const wsUpgradeRes = await doInst.fetch(
+        new Request('https://collector/ws?channels=straddle,status', {
+          headers: { Upgrade: 'websocket' },
+        }),
+      );
+      assert.equal(wsUpgradeRes.status, 101);
+      assert.equal(acceptedSockets.length, 1);
+      assert.ok(acceptedSockets[0]!.tags.includes('straddle'));
+      const handshakeStraddle = acceptedSockets[0]!.messages.find((m) => m.type === 'straddle');
+      assert.ok(handshakeStraddle, 'WS handshake sends cached straddle snapshot');
+      assert.equal(
+        (handshakeStraddle!.points as Array<{ straddle: number }>)[0]!.straddle,
+        24.3,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    } finally {
+      for (const inst of doInstances) {
+        (inst as unknown as { startInMemoryIntervals: () => void }).startInMemoryIntervals = () => {};
+        inst.stopInMemoryIntervals();
+      }
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      globalThis.Response = OrigResponse;
+      if (origWebSocketPair === undefined) {
+        delete (globalThis as unknown as { WebSocketPair?: unknown }).WebSocketPair;
+      } else {
+        (globalThis as unknown as { WebSocketPair: unknown }).WebSocketPair = origWebSocketPair;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('computes real-time do-flow-approx equity straddles from single-sided/fill-only/monthly flow, re-marks to live stock-trades spot, pins front expiry, broadcasts 10s WS without spxRefSpot, and halts post-16:00 ET', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-do-flow-approx-'));
+    const origDateNow = Date.now;
+    const origFetch = globalThis.fetch;
+    const OrigResponse = globalThis.Response;
+    const origWebSocketPair = (globalThis as unknown as { WebSocketPair?: unknown }).WebSocketPair;
+    const doInstances: Array<{ stopInMemoryIntervals: () => void }> = [];
+
+    try {
+      // 1. Pure unit assertions for fill-only rejection in Tier 1 and front-expiry pinning in Tier 2
+      const baseNowMs = etWallTimeToEpochMs('2026-12-08', 10, 5) + 5_000;
+      const baseMinSec = Math.floor(baseNowMs / 60_000) * 60;
+      const fillQuote: FlowNbboQuote = {
+        ticker: 'AAPL',
+        expiry: '2026-12-11',
+        right: 'PUT',
+        strike: 240,
+        bid: 0,
+        ask: 0,
+        mid: 3.1,
+        spotAtRecv: 241.0,
+        ivDecimal: null,
+        eventTsMs: baseNowMs - 2_000,
+        recvTsMs: baseNowMs - 1_000,
+        quoteQuality: 'fill',
+      };
+      assert.equal(
+        computeAtmStraddleFromFlowQuotes({
+          ticker: 'AAPL',
+          etDate: '2026-12-08',
+          nowMs: baseNowMs,
+          minSec: baseMinSec,
+          quotes: [fillQuote],
+          latestSpot: 241.0,
+          allowApprox: false,
+        }),
+        null,
+        'fill-only quotes without bid/ask must be ignored by Tier 1 do-flow-nbbo',
+      );
+
+      const pinnedFrontQuotes: FlowNbboQuote[] = [
+        {
+          ticker: 'NVDA',
+          expiry: '2026-12-11',
+          right: 'CALL',
+          strike: 140,
+          bid: 2.0,
+          ask: 2.2,
+          mid: 2.1,
+          spotAtRecv: 138.2,
+          ivDecimal: null,
+          eventTsMs: baseNowMs - 3_000,
+          recvTsMs: baseNowMs - 2_000,
+          quoteQuality: 'nbbo',
+        },
+        {
+          ticker: 'NVDA',
+          expiry: '2026-12-18',
+          right: 'CALL',
+          strike: 138,
+          bid: 4.5,
+          ask: 4.7,
+          mid: 4.6,
+          spotAtRecv: 138.2,
+          ivDecimal: null,
+          eventTsMs: baseNowMs - 2_000,
+          recvTsMs: baseNowMs - 1_000,
+          quoteQuality: 'nbbo',
+        },
+        {
+          ticker: 'NVDA',
+          expiry: '2026-12-18',
+          right: 'PUT',
+          strike: 138,
+          bid: 4.2,
+          ask: 4.4,
+          mid: 4.3,
+          spotAtRecv: 138.2,
+          ivDecimal: null,
+          eventTsMs: baseNowMs - 1_000,
+          recvTsMs: baseNowMs - 1_000,
+          quoteQuality: 'nbbo',
+        },
+      ];
+      const pinnedPt = computeAtmStraddleFromFlowQuotes({
+        ticker: 'NVDA',
+        etDate: '2026-12-08',
+        nowMs: baseNowMs,
+        minSec: baseMinSec,
+        quotes: pinnedFrontQuotes,
+        latestSpot: 138.2,
+        allowApprox: true,
+        pinnedExpiry: '2026-12-11',
+      });
+      assert.ok(pinnedPt, 'pinned front expiry computes Tier 2 approx even when later expiry has paired NBBO');
+      assert.equal(pinnedPt.source, 'do-flow-approx');
+      assert.equal(pinnedPt.strike, 138);
+      assert.ok(pinnedPt.straddle < 7.0, 'stays pinned to front expiry 2026-12-11 rather than jumping to 2026-12-18');
+
+      // 2. Full DO integration test (without spxRefSpot)
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      await marketStore.init();
+      const d1 = marketStore.getD1Adapter();
+      const masterSecret = 'flow-approx-secret-0123456789abcdef';
+
+      let fakeNowMs = baseNowMs;
+      Date.now = () => fakeNowMs;
+
+      await marketStore.upsertAccount({
+        username: 'approx-user',
+        passwordHash: await hashPassword('pw-approx-999', 10_000),
+        yehangsheKeyEnc: await encryptSecret('yhs-approx-key-01', masterSecret),
+        yehangsheHeatmapKeyEnc: null,
+        futuOAuthEnc: null,
+        settingsJson: JSON.stringify({
+          spotWatchlist: ['SPX', 'NVDA', 'AAPL', 'MSFT'],
+          heatmapWatchlist: ['SPX'],
+        }),
+        updatedAt: fakeNowMs,
+      });
+
+      const broadcastStraddleMsgs: Array<Record<string, unknown>> = [];
+      const mockStraddleWs = {
+        send(raw: string) {
+          broadcastStraddleMsgs.push(JSON.parse(raw) as Record<string, unknown>);
+        },
+      } as unknown as WebSocket;
+
+      (globalThis as unknown as { WebSocketPair: unknown }).WebSocketPair = class {
+        0 = {};
+        1 = { send() {}, close() {} };
+      };
+      globalThis.Response = class extends OrigResponse {
+        constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+          if (init?.status === 101) {
+            return { status: 101, webSocket: init.webSocket } as unknown as Response;
+          }
+          super(body, init);
+        }
+      } as unknown as typeof Response;
+
+      const storageMap = new Map<string, unknown>();
+      let blockPromise: Promise<unknown> = Promise.resolve();
+      const ctx = {
+        id: { toString: () => 'do-flow-approx-test' },
+        storage: {
+          async get<T = unknown>(k: string) {
+            return storageMap.get(k) as T | undefined;
+          },
+          async put(k: string, v: unknown) {
+            storageMap.set(k, v);
+          },
+          async setAlarm() {},
+          async getAlarm() {
+            return null;
+          },
+          async deleteAlarm() {},
+        },
+        acceptWebSocket() {},
+        getWebSockets(tag?: string) {
+          return tag === 'straddle' ? [mockStraddleWs] : [];
+        },
+        blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+          const next = blockPromise.then(fn, fn);
+          blockPromise = next.catch(() => undefined);
+          return next;
+        },
+      };
+
+      const streamListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockStreamWs = {
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = streamListeners.get(type) ?? [];
+          arr.push(fn);
+          streamListeners.set(type, arr);
+        },
+      };
+      const flowListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mockFlowWs = {
+        accept() {},
+        send() {},
+        close() {},
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = flowListeners.get(type) ?? [];
+          arr.push(fn);
+          flowListeners.set(type, arr);
+        },
+      };
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://stream.yehangshe.com/v1/stream') {
+          return { status: 101, webSocket: mockStreamWs, text: async () => '' } as unknown as Response;
+        }
+        if (url === 'https://stream.yehangshe.com/v1/flow/stream') {
+          return { status: 101, webSocket: mockFlowWs, text: async () => '' } as unknown as Response;
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const doInst = new MarketCollectorDO(ctx, { DB: d1, ACCOUNT_SECRET: masterSecret } as CollectorDoEnv);
+      doInstances.push(doInst as unknown as { stopInMemoryIntervals: () => void });
+      await blockPromise;
+
+      const internal = doInst as unknown as {
+        ensureScheduleState: (allowSleep: boolean) => Promise<void>;
+        onFast5sTick: () => Promise<void>;
+        recordAtmStraddleMinute: (nowMs: number, etDate: string, win?: UsMarketWindowState) => Promise<void>;
+        startInMemoryIntervals: () => void;
+      };
+      internal.startInMemoryIntervals = () => {};
+
+      const waitFor = async (pred: () => boolean, label: string) => {
+        for (let i = 0; i < 40; i++) {
+          if (pred()) return;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+
+      await internal.ensureScheduleState(false);
+      await waitFor(
+        () =>
+          (streamListeners.get('message')?.length ?? 0) > 0 &&
+          (flowListeners.get('message')?.length ?? 0) > 0,
+        'stream & flow WS ready',
+      );
+      for (const fn of streamListeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'hello' }) });
+      }
+      for (const fn of flowListeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'hello' }) });
+      }
+
+      const pushFlow = (rows: Array<Record<string, unknown>>) => {
+        const raw = JSON.stringify({ type: 'flow', channel: 'flow', rows });
+        for (const fn of flowListeners.get('message') ?? []) fn({ data: raw });
+      };
+
+      // Deliberately omit SPX ticks/NBBO so spxRefSpot === null
+      pushFlow([
+        // NVDA: single-sided OTM Call only at K=140 while spot=138.2
+        {
+          aggregate_id: 'nvda-c-140',
+          ticker: 'NVDA',
+          contract_symbol: 'O:NVDA261211C00140000',
+          expiration: '2026-12-11',
+          right: 'C',
+          kind: 'order',
+          contracts: 10,
+          premium_usd: 2100,
+          min_strike_usd: 140,
+          max_strike_usd: 140,
+          nbbo_bid_usd: 2.0,
+          nbbo_ask_usd: 2.2,
+          underlying_price_usd: 138.2,
+          occurred_at: new Date(fakeNowMs - 3_000).toISOString(),
+        },
+        // AAPL: fill-only Put without nbbo_bid_usd / nbbo_ask_usd
+        {
+          aggregate_id: 'aapl-p-240',
+          ticker: 'AAPL',
+          contract_symbol: 'O:AAPL261211P00240000',
+          expiration: '2026-12-11',
+          right: 'P',
+          kind: 'order',
+          contracts: 5,
+          premium_usd: 1550,
+          min_strike_usd: 240,
+          max_strike_usd: 240,
+          avg_fill_usd: 3.1,
+          underlying_price_usd: 241.0,
+          occurred_at: new Date(fakeNowMs - 2_000).toISOString(),
+        },
+        // MSFT: monthly expiry 25 calendar days out (<= 45d horizon)
+        {
+          aggregate_id: 'msft-c-450',
+          ticker: 'MSFT',
+          contract_symbol: 'O:MSFT270102C00450000',
+          expiration: '2027-01-02',
+          right: 'C',
+          kind: 'order',
+          contracts: 4,
+          premium_usd: 3400,
+          min_strike_usd: 450,
+          max_strike_usd: 450,
+          nbbo_bid_usd: 8.4,
+          nbbo_ask_usd: 8.6,
+          underlying_price_usd: 450.5,
+          occurred_at: new Date(fakeNowMs - 1_000).toISOString(),
+        },
+      ]);
+
+      // A. At 10:05:05, onFast5sTick emits live 10s straddle broadcast for NVDA/AAPL/MSFT even with spxRefSpot=null
+      await internal.onFast5sTick();
+      assert.equal(broadcastStraddleMsgs.length, 1);
+      const pts1 = broadcastStraddleMsgs[0]!.points as Array<{
+        ticker: string;
+        source: string;
+        spot: number;
+        strike: number;
+        straddle: number;
+        callPrice: number;
+        putPrice: number;
+        callIv: number | null;
+        putIv: number | null;
+      }>;
+      const nvda1 = pts1.find((p) => p.ticker === 'NVDA');
+      const aapl1 = pts1.find((p) => p.ticker === 'AAPL');
+      const msft1 = pts1.find((p) => p.ticker === 'MSFT');
+      assert.ok(nvda1 && aapl1 && msft1, 'all three watchlist stocks emit live do-flow-approx points');
+      assert.equal(nvda1.source, 'do-flow-approx');
+      assert.equal(nvda1.spot, 138.2);
+      assert.equal(nvda1.strike, 138);
+      assert.ok(nvda1.callPrice > 0 && nvda1.putPrice > 0 && nvda1.straddle > 0);
+      assert.ok(nvda1.callIv !== null && nvda1.putIv !== null);
+      assert.equal(aapl1.source, 'do-flow-approx');
+      assert.equal(msft1.source, 'do-flow-approx');
+      assert.equal((await marketStore.getStraddleRange('NVDA', baseMinSec, baseMinSec)).length, 0);
+
+      // B. +15s later (10:05:20), live stock-trades tick moves NVDA spot to 139.0 without new option flow -> re-marks live straddle
+      fakeNowMs += 15_000;
+      for (const fn of streamListeners.get('message') ?? []) {
+        fn({
+          data: JSON.stringify({
+            channel: 'stock-trades',
+            rows: [
+              {
+                ticker: 'NVDA',
+                price_usd: 139.0,
+                size: 200,
+                reported_at: new Date(fakeNowMs).toISOString(),
+              },
+            ],
+          }),
+        });
+      }
+      await internal.onFast5sTick();
+      assert.equal(broadcastStraddleMsgs.length, 2);
+      const pts2 = broadcastStraddleMsgs[1]!.points as Array<{
+        ticker: string;
+        spot: number;
+        strike: number;
+        straddle: number;
+      }>;
+      const nvda2 = pts2.find((p) => p.ticker === 'NVDA');
+      assert.ok(nvda2);
+      assert.equal(nvda2.spot, 139);
+      assert.equal(nvda2.strike, 139);
+      assert.notEqual(nvda2.straddle, nvda1.straddle);
+
+      // C. At :52 (10:05:52), :50 persistence writes D1 once without duplicates at :57
+      fakeNowMs = baseMinSec * 1000 + 52_000;
+      await internal.onFast5sTick();
+      const nvdaPersisted = await marketStore.getStraddleRange('NVDA', baseMinSec, baseMinSec);
+      const aaplPersisted = await marketStore.getStraddleRange('AAPL', baseMinSec, baseMinSec);
+      const msftPersisted = await marketStore.getStraddleRange('MSFT', baseMinSec, baseMinSec);
+      assert.equal(nvdaPersisted.length, 1);
+      assert.equal(nvdaPersisted[0]!.source, 'do-flow-approx');
+      assert.equal(nvdaPersisted[0]!.spot, 139);
+      assert.equal(aaplPersisted.length, 1);
+      assert.equal(aaplPersisted[0]!.source, 'do-flow-approx');
+      assert.equal(msftPersisted.length, 1);
+      assert.equal(msftPersisted[0]!.source, 'do-flow-approx');
+
+      fakeNowMs = baseMinSec * 1000 + 57_000;
+      await internal.onFast5sTick();
+      assert.equal((await marketStore.getStraddleRange('NVDA', baseMinSec, baseMinSec)).length, 1);
+
+      // D. /internal/straddle-live computes fresh NVDA flow straddle on demand
+      const liveNvdaRes = await doInst.fetch(
+        new Request('https://collector/internal/straddle-live?ticker=NVDA'),
+      );
+      assert.equal(liveNvdaRes.status, 200);
+      const liveNvdaBody = (await liveNvdaRes.json()) as {
+        ok: boolean;
+        point: { ticker: string; source: string; spot: number } | null;
+      };
+      assert.equal(liveNvdaBody.ok, true);
+      assert.equal(liveNvdaBody.point?.source, 'do-flow-approx');
+      assert.equal(liveNvdaBody.point?.spot, 139);
+
+      // E. Post equity option close (16:05 ET during SPX Curb) halts single-stock do-flow-approx
+      fakeNowMs = etWallTimeToEpochMs('2026-12-08', 16, 5) + 10_000;
+      pushFlow([
+        {
+          aggregate_id: 'nvda-c-post-1605',
+          ticker: 'NVDA',
+          contract_symbol: 'O:NVDA261211C00140000',
+          expiration: '2026-12-11',
+          right: 'C',
+          kind: 'order',
+          contracts: 3,
+          premium_usd: 600,
+          min_strike_usd: 140,
+          max_strike_usd: 140,
+          nbbo_bid_usd: 1.9,
+          nbbo_ask_usd: 2.1,
+          underlying_price_usd: 139.0,
+          occurred_at: new Date(fakeNowMs - 1_000).toISOString(),
+        },
+      ]);
+      const curbWin = getUsMarketWindowState(fakeNowMs, false, 0, true);
+      const postMinSec = Math.floor(fakeNowMs / 60_000) * 60;
+      await internal.recordAtmStraddleMinute(fakeNowMs, '2026-12-08', curbWin);
+      assert.equal(
+        (await marketStore.getStraddleRange('NVDA', postMinSec, postMinSec)).length,
+        0,
+        'single stocks must not persist stale approx straddles post-16:00 ET',
+      );
+      const postLiveRes = await doInst.fetch(
+        new Request('https://collector/internal/straddle-live?ticker=NVDA'),
+      );
+      const postLiveBody = (await postLiveRes.json()) as { ok: boolean; point: unknown };
+      assert.equal(postLiveBody.ok, true);
+      assert.equal(
+        postLiveBody.point,
+        null,
+        '/internal/straddle-live must not serve stale approx equity straddles post-16:00 ET',
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    } finally {
+      for (const inst of doInstances) {
+        (inst as unknown as { startInMemoryIntervals: () => void }).startInMemoryIntervals = () => {};
+        inst.stopInMemoryIntervals();
+      }
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      globalThis.Response = OrigResponse;
+      if (origWebSocketPair === undefined) {
+        delete (globalThis as unknown as { WebSocketPair?: unknown }).WebSocketPair;
+      } else {
+        (globalThis as unknown as { WebSocketPair: unknown }).WebSocketPair = origWebSocketPair;
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

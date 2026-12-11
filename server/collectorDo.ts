@@ -11,6 +11,7 @@ import {
   type HiroSeriesPoint,
 } from '../shared/hiroMath.ts';
 import {
+  bsPrice,
   computeSkewbotFrame,
   createEmptySessionState,
   expiryToYears,
@@ -204,7 +205,7 @@ const DAILY_LIMITS = {
   r2PutsLimit: 40_000,
 } as const;
 
-const VALID_CHANNELS = new Set(['ticks', 'skewbot', 'flow', 'hiro', 'heatmap', 'status']);
+const VALID_CHANNELS = new Set(['ticks', 'skewbot', 'flow', 'hiro', 'heatmap', 'straddle', 'status']);
 const FUTU_WS_HTTP = 'https://webapi-quote.futunn.com/ws';
 const FUTU_WS_ENDPOINT = 'wss://webapi-quote.futunn.com/ws';
 const FUTU_RTH_INDEX_SYMBOLS: readonly ChartSymbol[] = ['US..SPX', 'US..NDX'];
@@ -458,47 +459,106 @@ export interface FlowNbboQuote {
   ivDecimal: number | null;
   eventTsMs: number;
   recvTsMs: number;
+  quoteQuality?: 'nbbo' | 'fill';
 }
 
-/**
- * Computes a causal 1-minute ATM Straddle snapshot from paired single-leg `/v1/flow/stream`
- * NBBO quotes (`nbbo_bid_usd`/`nbbo_ask_usd`), supporting SPX fallback when `/v1/stream`
- * is paused and on-the-fly multi-ticker straddles for SPY/QQQ/watchlist equities.
- */
-export function computeAtmStraddleFromFlowQuotes(opts: {
+const STANDARD_EQUITY_STRIKE_STEPS = [0.5, 1, 2.5, 5, 10] as const;
+
+function defaultApproxStrikeStep(ticker: string, spot: number): number {
+  if (ticker === 'SPX') return 5;
+  if (ticker === 'SPY' || ticker === 'QQQ') return 1;
+  if (spot < 25) return 0.5;
+  if (spot < 200) return 1;
+  if (spot < 500) return 2.5;
+  return 5;
+}
+
+export function inferFlowStrikeStep(
+  ticker: string,
+  spot: number,
+  strikes: readonly number[],
+): number {
+  const nearby = strikes
+    .filter((k) => Number.isFinite(k) && k >= spot * 0.85 && k <= spot * 1.15)
+    .sort((a, b) => a - b);
+  let minDiff = Infinity;
+  for (let i = 1; i < nearby.length; i++) {
+    const diff = nearby[i]! - nearby[i - 1]!;
+    if (diff > 1e-4 && diff < minDiff) {
+      minDiff = diff;
+    }
+  }
+  if (Number.isFinite(minDiff)) {
+    for (const step of STANDARD_EQUITY_STRIKE_STEPS) {
+      if (Math.abs(minDiff - step) < 1e-4) return step;
+    }
+  }
+  return defaultApproxStrikeStep(ticker, spot);
+}
+
+export function selectApproxAtmStrike(
+  ticker: string,
+  spot: number,
+  knownStrikes: readonly number[],
+): number {
+  const step = inferFlowStrikeStep(ticker, spot, knownStrikes);
+  const rounded = Math.round(spot / step) * step;
+  const roundedDist = Math.abs(rounded - spot);
+  let bestK = 0;
+  let bestDist = Infinity;
+  for (const k of knownStrikes) {
+    if (!Number.isFinite(k) || k <= 0) continue;
+    const dist = Math.abs(k - spot);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestK = k;
+    }
+  }
+  if (bestK > 0 && bestDist <= step * 0.55 && bestDist <= roundedDist + 1e-6) {
+    return bestK;
+  }
+  return rounded;
+}
+
+function computeTier1FlowNbboStraddle(opts: {
   ticker: string;
   etDate: string;
   nowMs: number;
   minSec: number;
-  quotes: Iterable<FlowNbboQuote>;
+  allQuotes: readonly FlowNbboQuote[];
   latestSpot: number | null;
-  requireExact0dte?: boolean;
-  maxQuoteAgeMs?: number;
-  maxPairTimeGapMs?: number;
-  maxSpotDriftPct?: number;
-  maxAtmDistPct?: number;
+  requireExact0dte: boolean;
+  maxQuoteAgeMs: number;
+  maxPairTimeGapMs: number;
+  maxSpotDriftPct: number;
+  maxAtmDistPct: number;
   maxAtmDistAbs?: number;
+  validPinnedExpiry: string | null;
+  checkLiveSpotDrift: boolean;
 }): AtmStraddlePoint | null {
   const {
     ticker,
     etDate,
     nowMs,
     minSec,
-    quotes,
+    allQuotes,
     latestSpot,
-    requireExact0dte = false,
-    maxQuoteAgeMs = 180_000,
-    maxPairTimeGapMs = 180_000,
-    maxSpotDriftPct = 0.0035,
-    maxAtmDistPct = 0.03,
+    requireExact0dte,
+    maxQuoteAgeMs,
+    maxPairTimeGapMs,
+    maxSpotDriftPct,
+    maxAtmDistPct,
     maxAtmDistAbs,
+    validPinnedExpiry,
+    checkLiveSpotDrift,
   } = opts;
 
   const byExp = new Map<string, Map<number, { call?: FlowNbboQuote; put?: FlowNbboQuote }>>();
-  for (const q of quotes) {
+  for (const q of allQuotes) {
     if (requireExact0dte ? q.expiry !== etDate : q.expiry < etDate) continue;
+    if (validPinnedExpiry && q.expiry !== validPinnedExpiry) continue;
     if (nowMs - q.recvTsMs > maxQuoteAgeMs) continue;
-    if (!(q.bid > 0 && q.ask > 0 && q.ask >= q.bid && q.mid > 0)) continue;
+    if (q.quoteQuality === 'fill' || !(q.bid > 0 && q.ask > 0 && q.ask >= q.bid && q.mid > 0)) continue;
     let byStrike = byExp.get(q.expiry);
     if (!byStrike) {
       byStrike = new Map();
@@ -600,6 +660,16 @@ export function computeAtmStraddleFromFlowQuotes(opts: {
       ? (bestPair.call.spotAtRecv + bestPair.put.spotAtRecv) / 2
       : spot;
 
+  if (
+    checkLiveSpotDrift &&
+    typeof latestSpot === 'number' &&
+    Number.isFinite(latestSpot) &&
+    latestSpot > 0 &&
+    Math.abs(effectiveSpot - latestSpot) / latestSpot > maxSpotDriftPct
+  ) {
+    return null;
+  }
+
   const tYears = expiryToYears(chosenExpiry, nowMs, 0);
   const callIv =
     solveImpliedVol(bestPair.call.mid, effectiveSpot, bestStrike, tYears, 'CALL') ??
@@ -622,6 +692,229 @@ export function computeAtmStraddleFromFlowQuotes(opts: {
     eventTsMs: Math.max(bestPair.call.eventTsMs, bestPair.put.eventTsMs),
     recvTsMs: nowMs,
     source: 'do-flow-nbbo',
+  };
+}
+
+/**
+ * Computes a causal 1-minute ATM Straddle snapshot from single-leg `/v1/flow/stream`
+ * quotes: Tier 1 (`do-flow-nbbo`) uses paired same-strike NBBO quotes (`nbbo_bid_usd`/`nbbo_ask_usd`),
+ * and optional Tier 2 (`do-flow-approx`) infers a causal weighted ATM IV from recent single-sided /
+ * fill-only flow and re-marks the ATM straddle at live `spot` via Black-Scholes.
+ */
+export function computeAtmStraddleFromFlowQuotes(opts: {
+  ticker: string;
+  etDate: string;
+  nowMs: number;
+  minSec: number;
+  quotes: Iterable<FlowNbboQuote>;
+  latestSpot: number | null;
+  requireExact0dte?: boolean;
+  maxQuoteAgeMs?: number;
+  maxPairTimeGapMs?: number;
+  maxSpotDriftPct?: number;
+  maxAtmDistPct?: number;
+  maxAtmDistAbs?: number;
+  allowApprox?: boolean;
+  pinnedExpiry?: string | null;
+  observedStrikes?: Iterable<number>;
+  approxMaxQuoteAgeMs?: number;
+  approxMaxMoneynessPct?: number;
+}): AtmStraddlePoint | null {
+  const {
+    ticker,
+    etDate,
+    nowMs,
+    minSec,
+    quotes,
+    latestSpot,
+    requireExact0dte = false,
+    maxQuoteAgeMs = 180_000,
+    maxPairTimeGapMs = 180_000,
+    maxSpotDriftPct = 0.0035,
+    maxAtmDistPct = 0.03,
+    maxAtmDistAbs,
+    allowApprox = false,
+    pinnedExpiry = null,
+    observedStrikes,
+    approxMaxQuoteAgeMs = 900_000,
+    approxMaxMoneynessPct = 0.10,
+  } = opts;
+
+  const allQuotes = Array.from(quotes);
+  const validPinnedExpiry =
+    typeof pinnedExpiry === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(pinnedExpiry) &&
+    (requireExact0dte ? pinnedExpiry === etDate : pinnedExpiry >= etDate)
+      ? pinnedExpiry
+      : null;
+
+  const tier1 = computeTier1FlowNbboStraddle({
+    ticker,
+    etDate,
+    nowMs,
+    minSec,
+    allQuotes,
+    latestSpot,
+    requireExact0dte,
+    maxQuoteAgeMs,
+    maxPairTimeGapMs,
+    maxSpotDriftPct,
+    maxAtmDistPct,
+    maxAtmDistAbs,
+    validPinnedExpiry,
+    checkLiveSpotDrift: allowApprox,
+  });
+  if (tier1 || !allowApprox) return tier1;
+
+  // Tier 2 (`do-flow-approx`): causal single-sided / fill-only flow -> weighted ATM IV -> BS straddle
+  const approxByExp = new Map<string, FlowNbboQuote[]>();
+  for (const q of allQuotes) {
+    if (requireExact0dte ? q.expiry !== etDate : q.expiry < etDate) continue;
+    if (validPinnedExpiry && q.expiry !== validPinnedExpiry) continue;
+    if (nowMs - q.recvTsMs > approxMaxQuoteAgeMs) continue;
+    if (!(q.mid > 0)) continue;
+    let arr = approxByExp.get(q.expiry);
+    if (!arr) {
+      arr = [];
+      approxByExp.set(q.expiry, arr);
+    }
+    arr.push(q);
+  }
+  if (approxByExp.size === 0) return null;
+
+  const sortedApproxExps = Array.from(approxByExp.keys()).sort();
+  const targetExpiry = sortedApproxExps[0]!;
+  const expQuotes = approxByExp.get(targetExpiry)!;
+
+  let spot =
+    typeof latestSpot === 'number' && Number.isFinite(latestSpot) && latestSpot > 0
+      ? latestSpot
+      : 0;
+  if (!(spot > 0)) {
+    let freshestTs = -1;
+    for (const q of expQuotes) {
+      if (q.spotAtRecv !== null && q.spotAtRecv > 0 && q.recvTsMs > freshestTs) {
+        freshestTs = q.recvTsMs;
+        spot = q.spotAtRecv;
+      }
+    }
+  }
+  if (!(spot > 0)) return null;
+
+  interface ApproxIvSample {
+    iv: number;
+    weight: number;
+    eventTsMs: number;
+  }
+  const samples: ApproxIvSample[] = [];
+  const strikeSet = new Set<number>();
+  if (observedStrikes) {
+    for (const k of observedStrikes) {
+      if (Number.isFinite(k) && k > 0) strikeSet.add(k);
+    }
+  }
+
+  for (const q of expQuotes) {
+    if (Number.isFinite(q.strike) && q.strike > 0) strikeSet.add(q.strike);
+    const obsSpot =
+      q.spotAtRecv !== null && q.spotAtRecv > 0
+        ? q.spotAtRecv
+        : nowMs - q.recvTsMs <= 180_000
+          ? spot
+          : 0;
+    if (obsSpot > 0 && Math.abs(q.strike - obsSpot) / obsSpot > approxMaxMoneynessPct) {
+      continue;
+    }
+    if (Math.abs(q.strike - spot) / spot > 0.15) {
+      continue;
+    }
+
+    const qTimeMs = q.eventTsMs > 0 ? q.eventTsMs : q.recvTsMs;
+    const tObs = expiryToYears(targetExpiry, qTimeMs, 0);
+    const solvedIv =
+      obsSpot > 0 ? solveImpliedVol(q.mid, obsSpot, q.strike, tObs, q.right) : null;
+    const iv =
+      solvedIv !== null && Number.isFinite(solvedIv) && solvedIv >= 0.03 && solvedIv <= 2.95
+        ? solvedIv
+        : q.ivDecimal !== null &&
+            Number.isFinite(q.ivDecimal) &&
+            q.ivDecimal >= 0.03 &&
+            q.ivDecimal <= 2.95
+          ? q.ivDecimal
+          : null;
+    if (iv === null) continue;
+
+    const wTime = Math.exp(-Math.max(0, nowMs - q.recvTsMs) / 120_000);
+    const logM = Math.abs(Math.log(q.strike / spot));
+    const wMoney = Math.exp(-Math.pow(logM / 0.035, 2));
+    const wQual = q.quoteQuality === 'fill' ? 0.6 : 1.0;
+    const isDeepItm =
+      obsSpot > 0 &&
+      ((q.right === 'CALL' && q.strike < obsSpot * 0.97) ||
+        (q.right === 'PUT' && q.strike > obsSpot * 1.03));
+    const wSide = isDeepItm ? 0.25 : 1.0;
+    const weight = wTime * wMoney * wQual * wSide;
+    if (!(weight > 0) || !Number.isFinite(weight)) continue;
+
+    samples.push({ iv, weight, eventTsMs: q.eventTsMs });
+  }
+  if (samples.length === 0) return null;
+
+  let finalSamples = samples;
+  if (samples.length >= 3) {
+    const sortedIvs = samples.map((s) => s.iv).sort((a, b) => a - b);
+    const midIdx = Math.floor(sortedIvs.length / 2);
+    const medIv =
+      sortedIvs.length % 2 === 1
+        ? sortedIvs[midIdx]!
+        : 0.5 * (sortedIvs[midIdx - 1]! + sortedIvs[midIdx]!);
+    const filtered = samples.filter((s) => s.iv >= medIv * 0.5 && s.iv <= medIv * 1.6);
+    if (filtered.length > 0) finalSamples = filtered;
+  }
+
+  let wSum = 0;
+  let wIvSum = 0;
+  let maxSampleEventTsMs = 0;
+  for (const s of finalSamples) {
+    wSum += s.weight;
+    wIvSum += s.weight * s.iv;
+    if (s.eventTsMs > maxSampleEventTsMs) maxSampleEventTsMs = s.eventTsMs;
+  }
+  if (!(wSum > 0)) return null;
+  const atmIv = wIvSum / wSum;
+  if (!Number.isFinite(atmIv) || atmIv < 0.03 || atmIv > 2.95) return null;
+
+  const knownStrikes = Array.from(strikeSet).sort((a, b) => a - b);
+  const atmStrike = selectApproxAtmStrike(ticker, spot, knownStrikes);
+  if (!(atmStrike > 0)) return null;
+
+  const tNow = expiryToYears(targetExpiry, nowMs, 0);
+  const callPrice = bsPrice(spot, atmStrike, tNow, atmIv, 'CALL');
+  const putPrice = bsPrice(spot, atmStrike, tNow, atmIv, 'PUT');
+  const straddle = callPrice + putPrice;
+  if (
+    !Number.isFinite(callPrice) ||
+    !Number.isFinite(putPrice) ||
+    !Number.isFinite(straddle) ||
+    !(callPrice > 0 && putPrice > 0 && straddle > 0)
+  ) {
+    return null;
+  }
+
+  return {
+    ticker,
+    timeSec: minSec,
+    sessionDate: etDate,
+    strike: +atmStrike.toFixed(4),
+    spot: +spot.toFixed(4),
+    callPrice: +callPrice.toFixed(4),
+    putPrice: +putPrice.toFixed(4),
+    straddle: +straddle.toFixed(4),
+    callIv: +atmIv.toFixed(6),
+    putIv: +atmIv.toFixed(6),
+    eventTsMs: maxSampleEventTsMs > 0 ? maxSampleEventTsMs : nowMs,
+    recvTsMs: nowMs,
+    source: 'do-flow-approx',
   };
 }
 
@@ -832,7 +1125,15 @@ export class MarketCollectorDO {
 
   // 1m Straddle & Heatmap & GEX state
   private lastStraddleMinuteSec = 0;
+  private straddleRecordInFlight = false;
+  private readonly latestStraddleByTicker = new Map<string, AtmStraddlePoint>();
+  private lastSpxLiveStraddleBroadcastMs = 0;
+  private lastSpxLiveStraddleBroadcastMinSec = 0;
+  private lastFlowLiveStraddleBroadcastMs = 0;
+  private lastFlowLiveStraddleBroadcastMinSec = 0;
   private readonly flowNbboBook = new Map<string, Map<string, FlowNbboQuote>>();
+  private readonly frontFlowExpiryByTicker = new Map<string, string>();
+  private readonly flowObservedStrikesByTickerExp = new Map<string, Set<number>>();
   private readonly lastSpotByTicker = new Map<string, { price: number; tsMs: number }>();
   private readonly lastStraddleMinuteByTicker = new Map<string, number>();
   private lastHeatmapBucketPolledSec = 0;
@@ -1027,6 +1328,10 @@ export class MarketCollectorDO {
     this.heatmapEtags.clear();
     this.lastStraddleMinuteSec = 0;
     this.lastStraddleMinuteByTicker.clear();
+    this.lastSpxLiveStraddleBroadcastMs = 0;
+    this.lastSpxLiveStraddleBroadcastMinSec = 0;
+    this.lastFlowLiveStraddleBroadcastMs = 0;
+    this.lastFlowLiveStraddleBroadcastMinSec = 0;
     this.flowPulseGenerations = [];
     this.flowEventsSinceLastGen = 0;
     this.latestFlowPulseResult = null;
@@ -1036,6 +1341,13 @@ export class MarketCollectorDO {
       }
       if (book.size === 0) this.flowNbboBook.delete(tk);
     }
+    for (const [tk, exp] of this.frontFlowExpiryByTicker.entries()) {
+      if (exp < etDate) this.frontFlowExpiryByTicker.delete(tk);
+    }
+    for (const key of this.flowObservedStrikesByTickerExp.keys()) {
+      const exp = key.split('|')[1] ?? '';
+      if (exp < etDate) this.flowObservedStrikesByTickerExp.delete(key);
+    }
 
     if (preserveActiveOptionStream) {
       // Preserve live Cboe GTH option subscription & night-to-morning session across 00:00 ET midnight
@@ -1043,6 +1355,11 @@ export class MarketCollectorDO {
         if (q.expiry < etDate) {
           this.nbboBook.delete(occ);
           this.nbboLastArchived.delete(occ);
+        }
+      }
+      for (const [tk, pt] of this.latestStraddleByTicker.entries()) {
+        if (pt.sessionDate < etDate) {
+          this.latestStraddleByTicker.delete(tk);
         }
       }
       if (this.skewbotSession && this.skewbotSession.sessionDate !== activeOptionExpiry) {
@@ -1054,7 +1371,10 @@ export class MarketCollectorDO {
       this.nbboBook.clear();
       this.nbboLastArchived.clear();
       this.flowNbboBook.clear();
+      this.frontFlowExpiryByTicker.clear();
+      this.flowObservedStrikesByTickerExp.clear();
       this.lastSpotByTicker.clear();
+      this.latestStraddleByTicker.clear();
       this.subscribedContracts = [];
       this.subscribedCenterStrike = null;
       this.frontExpiry = null;
@@ -2670,9 +2990,17 @@ export class MarketCollectorDO {
         recvTsMs,
       );
 
-      // Collect single-leg NBBO quotes across watched equity/ETF/SPXW tickers for live ATM Straddle fallback & multi-ticker straddles
+      // Collect single-leg NBBO / fill quotes across watched equity/ETF/SPXW tickers for live ATM Straddle fallback & multi-ticker approx straddles
       const flowTicker = classified.archiveTicker;
-      const rightRawFlow = String(row.right ?? '').toUpperCase();
+      const rightRawFlow = String(row.right ?? '').trim().toUpperCase();
+      const rightSide: 'CALL' | 'PUT' | null =
+        rightRawFlow === 'C' || rightRawFlow === 'CALL'
+          ? 'CALL'
+          : rightRawFlow === 'P' || rightRawFlow === 'PUT'
+            ? 'PUT'
+            : classified.occParsed?.right ?? null;
+      const rightKeyChar: 'C' | 'P' | null =
+        rightSide === 'CALL' ? 'C' : rightSide === 'PUT' ? 'P' : null;
       const kindLowerFlow = String(row.kind ?? '').trim().toLowerCase();
       const stratLowerFlow = String(row.strategy ?? '').trim().toLowerCase();
       const isSingleLegFlow =
@@ -2690,9 +3018,10 @@ export class MarketCollectorDO {
             ? classified.occParsed.root === 'SPXW'
             : String(row.ticker ?? '').trim().toUpperCase() === 'SPXW'));
 
-      if (isSingleLegFlow && isEligibleStraddleTicker && (rightRawFlow === 'C' || rightRawFlow === 'P')) {
+      if (isSingleLegFlow && isEligibleStraddleTicker && rightSide && rightKeyChar) {
         const expStr = String(row.expiration ?? classified.occParsed?.expiry ?? '').trim();
-        const maxFrontExp = addCalendarDaysIso(activeDate, 7);
+        const maxExpDays = flowTicker === 'SPX' ? 7 : 45;
+        const maxFrontExp = addCalendarDaysIso(activeDate, maxExpDays);
         if (/^\d{4}-\d{2}-\d{2}$/.test(expStr) && expStr >= activeDate && expStr <= maxFrontExp) {
           let flowStrike = Number(row.max_strike_usd ?? row.min_strike_usd ?? 0);
           if (!(flowStrike > 0) && classified.occParsed) {
@@ -2712,20 +3041,45 @@ export class MarketCollectorDO {
           const knownSpot =
             Number.isFinite(underlying) && underlying > 0
               ? underlying
-              : flowTicker === 'SPX'
-                ? freshCachedSpot
-                : freshCachedSpot;
+              : freshCachedSpot;
 
-          if (
-            Number.isFinite(flowStrike) &&
-            flowStrike > 0 &&
+          const hasNbbo =
             Number.isFinite(nbboBid) &&
             Number.isFinite(nbboAsk) &&
             nbboBid > 0 &&
-            nbboAsk >= nbboBid &&
+            nbboAsk >= nbboBid;
+          let midQuote = 0;
+          let quoteQuality: 'nbbo' | 'fill' = 'nbbo';
+          let storedBid = nbboBid;
+          let storedAsk = nbboAsk;
+          if (hasNbbo) {
+            midQuote = (nbboBid + nbboAsk) / 2;
+            quoteQuality = 'nbbo';
+          } else if (flowTicker !== 'SPX') {
+            const avgFillRaw = Number(row.avg_fill_usd ?? row.last_fill_usd ?? 0);
+            const contractsFlow = Number(row.contracts ?? 0);
+            const fallbackFill =
+              Number.isFinite(contractsFlow) && contractsFlow > 0
+                ? prem / (contractsFlow * 100)
+                : 0;
+            const fillPrice =
+              Number.isFinite(avgFillRaw) && avgFillRaw > 0 ? avgFillRaw : fallbackFill;
+            if (Number.isFinite(fillPrice) && fillPrice > 0) {
+              midQuote = fillPrice;
+              quoteQuality = 'fill';
+              storedBid = 0;
+              storedAsk = 0;
+            }
+          }
+
+          const maxIngestDistPct = flowTicker === 'SPX' ? 0.05 : 0.10;
+          if (
+            Number.isFinite(flowStrike) &&
+            flowStrike > 0 &&
+            midQuote > 0 &&
             (knownSpot === null ||
               !(knownSpot > 0) ||
-              Math.abs(flowStrike - knownSpot) / knownSpot <= 0.05)
+              Math.abs(flowStrike - knownSpot) / knownSpot <= maxIngestDistPct)
           ) {
             const minIvFlow = Number(row.min_iv_pct);
             const maxIvFlow = Number(row.max_iv_pct);
@@ -2741,23 +3095,62 @@ export class MarketCollectorDO {
               tBook = new Map();
               this.flowNbboBook.set(flowTicker, tBook);
             }
-            const rightSide: 'CALL' | 'PUT' = rightRawFlow === 'C' ? 'CALL' : 'PUT';
-            const qKey = `${expStr}|${flowStrike}|${rightRawFlow}`;
+            const qKey = `${expStr}|${flowStrike}|${rightKeyChar}`;
             const prevQ = tBook.get(qKey);
-            if (!prevQ || eventTsMs >= prevQ.eventTsMs) {
+            const prevIsRecentNbbo =
+              prevQ !== undefined &&
+              prevQ.quoteQuality !== 'fill' &&
+              (prevQ.eventTsMs > eventTsMs || recvTsMs - prevQ.recvTsMs < 30_000);
+            const allowOverwrite =
+              !prevQ ||
+              (quoteQuality === 'nbbo'
+                ? eventTsMs >= prevQ.eventTsMs ||
+                  (prevQ.quoteQuality === 'fill' && prevQ.eventTsMs - eventTsMs <= 30_000)
+                : !prevIsRecentNbbo && eventTsMs >= prevQ.eventTsMs);
+            if (allowOverwrite) {
               tBook.set(qKey, {
                 ticker: flowTicker,
                 expiry: expStr,
                 right: rightSide,
                 strike: flowStrike,
-                bid: nbboBid,
-                ask: nbboAsk,
-                mid: (nbboBid + nbboAsk) / 2,
+                bid: storedBid,
+                ask: storedAsk,
+                mid: midQuote,
                 spotAtRecv: knownSpot !== null && knownSpot > 0 ? knownSpot : null,
                 ivDecimal: ivFlowDec,
                 eventTsMs,
                 recvTsMs,
+                quoteQuality,
               });
+            }
+            if (tBook.size > 160) {
+              const cutoff = recvTsMs - 960_000;
+              for (const [k, q] of tBook.entries()) {
+                if (q.recvTsMs < cutoff || q.expiry < activeDate) {
+                  tBook.delete(k);
+                }
+              }
+              if (tBook.size > 160) {
+                const oldest = Array.from(tBook.entries()).sort(
+                  (a, b) => a[1].recvTsMs - b[1].recvTsMs,
+                );
+                for (let i = 0; i < oldest.length - 160; i++) {
+                  tBook.delete(oldest[i]![0]);
+                }
+              }
+            }
+            const curPinned = this.frontFlowExpiryByTicker.get(flowTicker);
+            if (!curPinned || curPinned < activeDate || expStr < curPinned) {
+              this.frontFlowExpiryByTicker.set(flowTicker, expStr);
+            }
+            const strikeExpKey = `${flowTicker}|${expStr}`;
+            let strikeSet = this.flowObservedStrikesByTickerExp.get(strikeExpKey);
+            if (!strikeSet) {
+              strikeSet = new Set<number>();
+              this.flowObservedStrikesByTickerExp.set(strikeExpKey, strikeSet);
+            }
+            if (strikeSet.size < 60) {
+              strikeSet.add(flowStrike);
             }
           }
         }
@@ -3428,6 +3821,78 @@ export class MarketCollectorDO {
     if (!streamCapReason && this.streamWsState === 'connected') {
       this.syncYehangsheStreamSubscriptions(win, now);
       this.checkStockTradesChannelHealth(win, now);
+    }
+
+    // 0. In-memory live straddle broadcast (SPX + Flow Watchlist/ETF, 0 D1 writes) & drift-proof :50 1m persistence
+    const liveMinSec = Math.floor(now / 60_000) * 60;
+    const liveStraddleBatch: AtmStraddlePoint[] = [];
+    if (win.isSpxOptionQuoteWindow && win.activeSpxOptionExpiry) {
+      if (
+        liveMinSec > this.lastSpxLiveStraddleBroadcastMinSec ||
+        now - this.lastSpxLiveStraddleBroadcastMs >= 10_000
+      ) {
+        const liveStraddle = this.computeLiveSpxStraddlePoint(
+          now,
+          win,
+          win.activeSpxOptionExpiry,
+          liveMinSec,
+        );
+        if (liveStraddle) {
+          this.latestStraddleByTicker.set('SPX', liveStraddle);
+          this.lastSpxLiveStraddleBroadcastMs = now;
+          this.lastSpxLiveStraddleBroadcastMinSec = liveMinSec;
+          liveStraddleBatch.push(liveStraddle);
+        }
+      }
+    }
+    if (
+      win.isYehangsheFlowWindow &&
+      this.flowNbboBook.size > 0 &&
+      (liveMinSec > this.lastFlowLiveStraddleBroadcastMinSec ||
+        now - this.lastFlowLiveStraddleBroadcastMs >= 10_000)
+    ) {
+      let flowBroadcastProduced = false;
+      for (const tk of this.getFlowStraddleTargets()) {
+        const pt = this.computeLiveFlowStraddlePoint(tk, now, win.clock.dateStr, liveMinSec, win);
+        if (pt) {
+          this.latestStraddleByTicker.set(tk, pt);
+          liveStraddleBatch.push(pt);
+          flowBroadcastProduced = true;
+        }
+      }
+      if (flowBroadcastProduced) {
+        this.lastFlowLiveStraddleBroadcastMs = now;
+        this.lastFlowLiveStraddleBroadcastMinSec = liveMinSec;
+      }
+    }
+    if (liveStraddleBatch.length > 0) {
+      let maxEv = 0;
+      for (const pt of liveStraddleBatch) {
+        if (typeof pt.eventTsMs === 'number' && pt.eventTsMs > maxEv) maxEv = pt.eventTsMs;
+      }
+      this.broadcast('straddle', {
+        type: 'straddle',
+        points: liveStraddleBatch,
+        eventTsMs: maxEv || now,
+        recvTsMs: now,
+      });
+    }
+    if ((win.isSpxOptionQuoteWindow || win.isYehangsheFlowWindow) && !this.straddleRecordInFlight) {
+      const secInMin = Math.floor(now / 1000) % 60;
+      const needsSpxClose =
+        win.isSpxOptionQuoteWindow &&
+        Boolean(win.activeSpxOptionExpiry) &&
+        this.lastStraddleMinuteSec < liveMinSec;
+      const needsFlowClose =
+        win.isYehangsheFlowWindow &&
+        this.flowNbboBook.size > 0 &&
+        this.getFlowStraddleTargets().some(
+          (tk) =>
+            this.flowNbboBook.has(tk) && (this.lastStraddleMinuteByTicker.get(tk) ?? 0) < liveMinSec,
+        );
+      if (secInMin >= 50 && (needsSpxClose || needsFlowClose)) {
+        await this.recordAtmStraddleMinute(now, win.clock.dateStr, win);
+      }
     }
 
     const spxRefSpot = this.resolveSpxReferenceSpot(now, win);
@@ -4288,123 +4753,183 @@ export class MarketCollectorDO {
     };
   }
 
+  private computeLiveSpxStraddlePoint(
+    nowMs: number,
+    win: UsMarketWindowState | undefined,
+    spxTargetExpiry: string,
+    minSec: number,
+  ): AtmStraddlePoint | null {
+    const resolvedSpxSpot = win
+      ? this.resolveSpxReferenceSpot(nowMs, win, spxTargetExpiry)
+      : this.latestSpot;
+    const spxSpotEntry = this.lastSpotByTicker.get('SPX');
+    const freshSpxSpot =
+      resolvedSpxSpot && resolvedSpxSpot > 0
+        ? resolvedSpxSpot
+        : spxSpotEntry && spxSpotEntry.price > 0 && nowMs - spxSpotEntry.tsMs <= 180_000
+          ? spxSpotEntry.price
+          : null;
+    return (
+      this.computePrimarySpxNbboStraddle(
+        nowMs,
+        spxTargetExpiry,
+        minSec,
+        freshSpxSpot,
+        (win?.isRth ?? true) ? 120_000 : 180_000,
+      ) ??
+      computeAtmStraddleFromFlowQuotes({
+        ticker: 'SPX',
+        etDate: spxTargetExpiry,
+        nowMs,
+        minSec,
+        quotes: this.flowNbboBook.get('SPX')?.values() ?? [],
+        latestSpot: freshSpxSpot,
+        requireExact0dte: true,
+        maxQuoteAgeMs: 180_000,
+        maxPairTimeGapMs: 120_000,
+        maxAtmDistAbs: 25,
+      })
+    );
+  }
+
+  private getFlowStraddleTargets(): string[] {
+    const targets: string[] = ['SPY', 'QQQ'];
+    const seen = new Set<string>(targets);
+    for (const raw of this.spotWatchlist) {
+      const clean = raw.trim().toUpperCase();
+      if (clean && clean !== 'SPX' && clean !== 'NDX' && !seen.has(clean)) {
+        seen.add(clean);
+        targets.push(clean);
+      }
+    }
+    return targets;
+  }
+
+  private computeLiveFlowStraddlePoint(
+    ticker: string,
+    nowMs: number,
+    etDate: string,
+    minSec: number,
+    win?: UsMarketWindowState,
+  ): AtmStraddlePoint | null {
+    const tBook = this.flowNbboBook.get(ticker);
+    if (!tBook || tBook.size === 0) return null;
+    const spotEntry = this.lastSpotByTicker.get(ticker);
+    const freshSpot =
+      spotEntry && spotEntry.price > 0 && nowMs - spotEntry.tsMs <= 180_000
+        ? spotEntry.price
+        : null;
+    const isPostOptionClose = win
+      ? ticker === 'SPY' || ticker === 'QQQ'
+        ? win.clock.mins >= 16 * 60 + 16
+        : win.clock.mins >= 16 * 60 + 1
+      : false;
+    const pinnedRaw = this.frontFlowExpiryByTicker.get(ticker);
+    const pinnedExpiry = pinnedRaw && pinnedRaw >= etDate ? pinnedRaw : null;
+    const observedStrikes = pinnedExpiry
+      ? this.flowObservedStrikesByTickerExp.get(`${ticker}|${pinnedExpiry}`)
+      : undefined;
+
+    return computeAtmStraddleFromFlowQuotes({
+      ticker,
+      etDate,
+      nowMs,
+      minSec,
+      quotes: tBook.values(),
+      latestSpot: freshSpot,
+      requireExact0dte: false,
+      maxQuoteAgeMs: isPostOptionClose ? 60_000 : 180_000,
+      maxPairTimeGapMs: 180_000,
+      maxSpotDriftPct: 0.0035,
+      maxAtmDistPct: 0.03,
+      allowApprox: !isPostOptionClose,
+      pinnedExpiry,
+      observedStrikes,
+      approxMaxQuoteAgeMs: 900_000,
+      approxMaxMoneynessPct: 0.10,
+    });
+  }
+
   private async recordAtmStraddleMinute(
     nowMs: number,
     etDate: string,
     win?: UsMarketWindowState,
   ): Promise<void> {
-    const minSec = Math.floor(nowMs / 60_000) * 60;
-
-    // Prune stale flowNbboBook entries (>240s) so DO memory stays strictly bounded
-    const flowPruneCutoff = nowMs - 240_000;
-    for (const [tk, book] of this.flowNbboBook.entries()) {
-      for (const [qKey, q] of book.entries()) {
-        if (q.recvTsMs < flowPruneCutoff || q.expiry < etDate) {
-          book.delete(qKey);
-        }
-      }
-      if (book.size === 0) {
-        this.flowNbboBook.delete(tk);
-      }
-    }
-
-    const targets: string[] = ['SPX', 'SPY', 'QQQ'];
-    const targetSet = new Set<string>(targets);
-    for (const raw of this.spotWatchlist) {
-      const clean = raw.trim().toUpperCase();
-      if (clean && clean !== 'SPX' && clean !== 'NDX' && !targetSet.has(clean)) {
-        targetSet.add(clean);
-        targets.push(clean);
-      }
-    }
-
-    const pointsToWrite: AtmStraddlePoint[] = [];
-    const recordSpx = win
-      ? win.isSpxOptionQuoteWindow && Boolean(win.activeSpxOptionExpiry)
-      : true;
-    const spxTargetExpiry = win?.activeSpxOptionExpiry ?? etDate;
-    const recordFlowTickers = win ? win.isYehangsheFlowWindow : true;
-
-    if (
-      recordSpx &&
-      (this.lastStraddleMinuteByTicker.get('SPX') ?? 0) < minSec &&
-      this.lastStraddleMinuteSec < minSec
-    ) {
-      const resolvedSpxSpot = win
-        ? this.resolveSpxReferenceSpot(nowMs, win, spxTargetExpiry)
-        : this.latestSpot;
-      const spxSpotEntry = this.lastSpotByTicker.get('SPX');
-      const freshSpxSpot =
-        resolvedSpxSpot && resolvedSpxSpot > 0
-          ? resolvedSpxSpot
-          : spxSpotEntry && spxSpotEntry.price > 0 && nowMs - spxSpotEntry.tsMs <= 180_000
-            ? spxSpotEntry.price
-            : null;
-      const spxPoint =
-        this.computePrimarySpxNbboStraddle(
-          nowMs,
-          spxTargetExpiry,
-          minSec,
-          freshSpxSpot,
-          win?.isRth ?? true ? 120_000 : 180_000,
-        ) ??
-        computeAtmStraddleFromFlowQuotes({
-          ticker: 'SPX',
-          etDate: spxTargetExpiry,
-          nowMs,
-          minSec,
-          quotes: this.flowNbboBook.get('SPX')?.values() ?? [],
-          latestSpot: freshSpxSpot,
-          requireExact0dte: true,
-          maxQuoteAgeMs: 180_000,
-          maxPairTimeGapMs: 120_000,
-          maxAtmDistAbs: 25,
-        });
-      if (spxPoint) {
-        this.lastStraddleMinuteSec = minSec;
-        this.lastStraddleMinuteByTicker.set('SPX', minSec);
-        pointsToWrite.push(spxPoint);
-      }
-    }
-
-    if (recordFlowTickers) {
-      for (const tk of targets) {
-        if (tk === 'SPX') continue;
-        if ((this.lastStraddleMinuteByTicker.get(tk) ?? 0) >= minSec) continue;
-        const tBook = this.flowNbboBook.get(tk);
-        if (!tBook || tBook.size < 2) continue;
-        const spotEntry = this.lastSpotByTicker.get(tk);
-        const freshSpot =
-          spotEntry && spotEntry.price > 0 && nowMs - spotEntry.tsMs <= 180_000
-            ? spotEntry.price
-            : null;
-        const point = computeAtmStraddleFromFlowQuotes({
-          ticker: tk,
-          etDate,
-          nowMs,
-          minSec,
-          quotes: tBook.values(),
-          latestSpot: freshSpot,
-          requireExact0dte: false,
-          maxQuoteAgeMs: 180_000,
-          maxPairTimeGapMs: 180_000,
-          maxSpotDriftPct: 0.0035,
-          maxAtmDistPct: 0.03,
-        });
-        if (point) {
-          this.lastStraddleMinuteByTicker.set(tk, minSec);
-          pointsToWrite.push(point);
-        }
-      }
-    }
-
-    if (pointsToWrite.length === 0) return;
-
+    if (this.straddleRecordInFlight) return;
+    this.straddleRecordInFlight = true;
     try {
-      await this.store.upsertStraddlePoints(pointsToWrite);
-      this.dailyStats.d1RowsWritten += pointsToWrite.length;
-    } catch (err) {
-      console.warn('[collector:straddle]', err instanceof Error ? err.message : err);
+      const minSec = Math.floor(nowMs / 60_000) * 60;
+
+      // Prune stale flowNbboBook entries (>240s SPX, >960s equity/ETF) so DO memory stays strictly bounded
+      const spxPruneCutoff = nowMs - 240_000;
+      const flowPruneCutoff = nowMs - 960_000;
+      for (const [tk, book] of this.flowNbboBook.entries()) {
+        const cutoff = tk === 'SPX' ? spxPruneCutoff : flowPruneCutoff;
+        for (const [qKey, q] of book.entries()) {
+          if (q.recvTsMs < cutoff || q.expiry < etDate) {
+            book.delete(qKey);
+          }
+        }
+        if (book.size === 0) {
+          this.flowNbboBook.delete(tk);
+        }
+      }
+
+      const pointsToWrite: AtmStraddlePoint[] = [];
+      const recordSpx = win
+        ? win.isSpxOptionQuoteWindow && Boolean(win.activeSpxOptionExpiry)
+        : true;
+      const spxTargetExpiry = win?.activeSpxOptionExpiry ?? etDate;
+      const recordFlowTickers = win ? win.isYehangsheFlowWindow : true;
+
+      if (
+        recordSpx &&
+        (this.lastStraddleMinuteByTicker.get('SPX') ?? 0) < minSec &&
+        this.lastStraddleMinuteSec < minSec
+      ) {
+        const spxPoint = this.computeLiveSpxStraddlePoint(nowMs, win, spxTargetExpiry, minSec);
+        if (spxPoint) {
+          this.lastStraddleMinuteSec = minSec;
+          this.lastStraddleMinuteByTicker.set('SPX', minSec);
+          pointsToWrite.push(spxPoint);
+        }
+      }
+
+      if (recordFlowTickers) {
+        for (const tk of this.getFlowStraddleTargets()) {
+          if ((this.lastStraddleMinuteByTicker.get(tk) ?? 0) >= minSec) continue;
+          const point = this.computeLiveFlowStraddlePoint(tk, nowMs, etDate, minSec, win);
+          if (point) {
+            this.lastStraddleMinuteByTicker.set(tk, minSec);
+            pointsToWrite.push(point);
+          }
+        }
+      }
+
+      if (pointsToWrite.length === 0) return;
+
+      for (const pt of pointsToWrite) {
+        this.latestStraddleByTicker.set(pt.ticker, pt);
+      }
+
+      try {
+        await this.store.upsertStraddlePoints(pointsToWrite);
+        this.dailyStats.d1RowsWritten += pointsToWrite.length;
+        const maxEventTsMs = pointsToWrite.reduce(
+          (acc, p) => Math.max(acc, p.eventTsMs ?? nowMs),
+          nowMs,
+        );
+        this.broadcast('straddle', {
+          type: 'straddle',
+          points: pointsToWrite,
+          eventTsMs: maxEventTsMs,
+          recvTsMs: nowMs,
+        });
+      } catch (err) {
+        console.warn('[collector:straddle]', err instanceof Error ? err.message : err);
+      }
+    } finally {
+      this.straddleRecordInFlight = false;
     }
   }
 
@@ -4805,7 +5330,7 @@ export class MarketCollectorDO {
       if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
         return new Response('Expected Upgrade: websocket', { status: 426 });
       }
-      const channelsParam = (url.searchParams.get('channels') || 'ticks,heatmap,flow,status')
+      const channelsParam = (url.searchParams.get('channels') || 'ticks,heatmap,flow,straddle,status')
         .split(',')
         .map((c) => c.trim().toLowerCase())
         .filter((c) => VALID_CHANNELS.has(c));
@@ -4855,6 +5380,24 @@ export class MarketCollectorDO {
             }),
           );
         }
+        if (tags.includes('straddle') && this.latestStraddleByTicker.size > 0) {
+          const livePts = Array.from(this.latestStraddleByTicker.values());
+          const nowMs = Date.now();
+          let maxEv = 0;
+          let maxRecv = 0;
+          for (const p of livePts) {
+            if (typeof p.eventTsMs === 'number' && p.eventTsMs > maxEv) maxEv = p.eventTsMs;
+            if (typeof p.recvTsMs === 'number' && p.recvTsMs > maxRecv) maxRecv = p.recvTsMs;
+          }
+          server.send(
+            JSON.stringify({
+              type: 'straddle',
+              points: livePts,
+              eventTsMs: maxEv || nowMs,
+              recvTsMs: maxRecv || nowMs,
+            }),
+          );
+        }
       } catch {
         // ignore send errors on handshake
       }
@@ -4891,6 +5434,58 @@ export class MarketCollectorDO {
         latestSpot: this.latestSpot ?? this.latestSpxRefSpot,
         updatedAtMs: this.lastHiroAtMs,
         status: this.buildStatusResponse(),
+      });
+    }
+
+    if (pathname === '/internal/straddle-live' && request.method === 'GET') {
+      const ticker = (url.searchParams.get('ticker') ?? 'SPX').trim().toUpperCase() || 'SPX';
+      const now = Date.now();
+      const win = getUsMarketWindowState(
+        now,
+        this.hasFutuOAuth,
+        this.forceWakeUntilMs,
+        Boolean(this.yehangsheApiKey),
+      );
+      let point: AtmStraddlePoint | null = null;
+      const liveMinSec = Math.floor(now / 60_000) * 60;
+      if (ticker === 'SPX' && win.isSpxOptionQuoteWindow && win.activeSpxOptionExpiry) {
+        const fresh = this.computeLiveSpxStraddlePoint(
+          now,
+          win,
+          win.activeSpxOptionExpiry,
+          liveMinSec,
+        );
+        if (fresh) {
+          this.latestStraddleByTicker.set('SPX', fresh);
+          point = fresh;
+        }
+      } else if (ticker !== 'SPX' && win.isYehangsheFlowWindow && this.flowNbboBook.has(ticker)) {
+        const fresh = this.computeLiveFlowStraddlePoint(
+          ticker,
+          now,
+          win.clock.dateStr,
+          liveMinSec,
+          win,
+        );
+        if (fresh) {
+          this.latestStraddleByTicker.set(ticker, fresh);
+          point = fresh;
+        }
+      }
+      if (!point) {
+        const cached = this.latestStraddleByTicker.get(ticker) ?? null;
+        if (cached) {
+          const ageRefMs = cached.recvTsMs ?? cached.timeSec * 1000;
+          if (now - ageRefMs <= 180_000) {
+            point = cached;
+          }
+        }
+      }
+      return Response.json({
+        ok: true,
+        ticker,
+        point,
+        updatedAtMs: point?.recvTsMs ?? null,
       });
     }
 

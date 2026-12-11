@@ -653,6 +653,34 @@ async function handleWorkerRequest(
     return out;
   }
 
+  if (request.method === 'GET' && url.pathname === '/api/straddle/live') {
+    const ticker = (url.searchParams.get('ticker') ?? '').trim().toUpperCase();
+    if (/^[A-Z0-9._-]{1,16}$/.test(ticker)) {
+      const stub = getCollectorStub(env);
+      if (stub) {
+        try {
+          const doRes = await stub.fetch(
+            `https://collector/internal/straddle-live?ticker=${encodeURIComponent(ticker)}`,
+          );
+          if (doRes.ok) {
+            const payload = (await doRes.json()) as {
+              ok?: boolean;
+              point?: unknown;
+            };
+            if (payload?.point) {
+              return Response.json(
+                { ok: true, ticker, point: payload.point },
+                { headers: { 'X-Dashboard-Runtime': 'worker' } },
+              );
+            }
+          }
+        } catch {
+          // Fall through to Futu / D1 engine path
+        }
+      }
+    }
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/hiro/spx/backfill') {
     if (!authUsername) {
       return Response.json(

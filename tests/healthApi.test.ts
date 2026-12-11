@@ -1055,4 +1055,130 @@ describe('/health subpage auth gate & healthApi backend', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('exempts Cboe Curb->GTH Night (including cross-weekend) breaks and applies RTH >30s / non-RTH >120s Skewbot thresholds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spx-health-curb-gth-'));
+    try {
+      const marketStore = new SqliteMarketStore(join(dir, 'market.db'));
+      const hmStore = new SqliteHeatmapStore(join(dir, 'hm.db'));
+      await Promise.all([marketStore.init(), hmStore.init()]);
+
+      const db = marketStore.getD1Adapter();
+      const hmDb = hmStore.getD1Adapter();
+      const { bucket } = createMemoryR2Bucket();
+
+      const mkSkewPoint = (sessionDate: string, timeSec: number, spot = 7200) => ({
+        sessionDate,
+        frontExpiry: sessionDate,
+        timeSec,
+        spot,
+        payloadJson: JSON.stringify({ spot, tilt: { callDealer: -0.1, putDealer: -0.2 } }),
+      });
+
+      // 1. Session 2026-12-09: same-day Curb (12-08 16:59:56 EST) -> GTH Night (12-08 20:15:01 EST, 11705s)
+      //    plus GTH gaps <=120s (37s, 40s, 35s, 40s, 101s) and one 140s gap -> maxGapSec=140, count=1, ok
+      const t09Curb = Math.floor(Date.UTC(2026, 11, 8, 21, 59, 56) / 1000); // 16:59:56 EST
+      const t09Gth = Math.floor(Date.UTC(2026, 11, 9, 1, 15, 1) / 1000); // 20:15:01 EST (12-08)
+      const seq09 = [
+        t09Curb,
+        t09Gth,
+        t09Gth + 37,
+        t09Gth + 77,
+        t09Gth + 112,
+        t09Gth + 152,
+        t09Gth + 253, // +101s (<=120s in GTH, not counted)
+        t09Gth + 393, // +140s (>120s in GTH, counted once)
+      ];
+      await marketStore.upsertSkewbotPoints(seq09.map((t) => mkSkewPoint('2026-12-09', t)));
+
+      const res09 = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+        },
+        {
+          requestedDate: '2026-12-09',
+          nowMs: Date.UTC(2026, 11, 9, 14, 0, 0),
+        },
+      );
+      assert.equal(res09.skewbot.maxGapSec, 140);
+      assert.equal(res09.skewbot.gapsOver30sCount, 1);
+      const skCheck09 = res09.checks.find((c) => c.id === 'skewbot');
+      assert.equal(skCheck09?.status, 'ok');
+      assert.match(skCheck09?.detail ?? '', /RTH >30s \/ 非RTH >120s/);
+
+      // 2. Session 2026-12-10: RTH 35s gap still triggers strict >30s anomaly counter
+      const t10Rth = Math.floor(Date.UTC(2026, 11, 10, 14, 30, 5) / 1000); // 09:30:05 EST
+      await marketStore.upsertSkewbotPoints([
+        mkSkewPoint('2026-12-10', t10Rth),
+        mkSkewPoint('2026-12-10', t10Rth + 35),
+        mkSkewPoint('2026-12-10', t10Rth + 40),
+      ]);
+      const res10 = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+        },
+        {
+          requestedDate: '2026-12-10',
+          nowMs: Date.UTC(2026, 11, 10, 15, 0, 0),
+        },
+      );
+      assert.equal(res10.skewbot.maxGapSec, 35);
+      assert.equal(res10.skewbot.gapsOver30sCount, 1);
+      assert.equal(res10.checks.find((c) => c.id === 'skewbot')?.status, 'ok');
+
+      // 3. Session 2026-12-14: cross-weekend Fri Curb (12-11 16:59:56 EST) -> Sun GTH Night (12-13 20:15:01 EST)
+      //    is exempted; a 35s GTH idle gap stays ok, then a 240s GTH outage triggers warn (>180s)
+      const t14FriCurb = Math.floor(Date.UTC(2026, 11, 11, 21, 59, 56) / 1000); // Fri 16:59:56 EST
+      const t14SunGth = Math.floor(Date.UTC(2026, 11, 14, 1, 15, 1) / 1000); // Sun 20:15:01 EST
+      await marketStore.upsertSkewbotPoints([
+        mkSkewPoint('2026-12-14', t14FriCurb),
+        mkSkewPoint('2026-12-14', t14SunGth),
+        mkSkewPoint('2026-12-14', t14SunGth + 35),
+      ]);
+      const res14Ok = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+        },
+        {
+          requestedDate: '2026-12-14',
+          nowMs: Date.UTC(2026, 11, 14, 2, 0, 0),
+        },
+      );
+      assert.equal(res14Ok.skewbot.maxGapSec, 35);
+      assert.equal(res14Ok.skewbot.gapsOver30sCount, 0);
+      assert.equal(res14Ok.checks.find((c) => c.id === 'skewbot')?.status, 'ok');
+
+      await marketStore.upsertSkewbotPoints([mkSkewPoint('2026-12-14', t14SunGth + 35 + 240)]);
+      const res14Warn = await buildHealthOverview(
+        {
+          db,
+          heatmapDb: hmDb,
+          bucket,
+          runtimeLabel: 'worker',
+          viewerUsername: 'tester',
+        },
+        {
+          requestedDate: '2026-12-14',
+          nowMs: Date.UTC(2026, 11, 14, 2, 5, 0),
+        },
+      );
+      assert.equal(res14Warn.skewbot.maxGapSec, 240);
+      assert.equal(res14Warn.skewbot.gapsOver30sCount, 1);
+      assert.equal(res14Warn.checks.find((c) => c.id === 'skewbot')?.status, 'warn');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

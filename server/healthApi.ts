@@ -17,7 +17,13 @@ import {
 } from '../shared/types.ts';
 import { COLLECTOR_DAILY_STATS_HISTORY_KV_KEY } from './collectorDo.ts';
 import { D1_ARCHIVE_STATE_KV_KEY, loadD1ArchiveState } from './d1ArchiveExporter.ts';
-import { getEtClockSnapshot, getUsMarketWindowState, resolveCollectorFutuWsMode } from './marketSchedule.ts';
+import {
+  getEtClockSnapshot,
+  getNextUsTradingDayStr,
+  getUsMarketWindowState,
+  resolveCollectorFutuWsMode,
+  type EtClockSnapshot,
+} from './marketSchedule.ts';
 import {
   D1_ARCHIVE_STREAMS,
   buildD1ArchiveKey,
@@ -211,9 +217,20 @@ function estimateOpeningGexCredits(source: string | null | undefined): number {
   return source === 'yehangshe-live' || source === 'yehangshe-1m-live' ? 1 : 10;
 }
 
-function isScheduledSpxOptionBreak(prevSec: number, nextSec: number): boolean {
-  const prevClock = getEtClockSnapshot(prevSec * 1000);
-  const nextClock = getEtClockSnapshot(nextSec * 1000);
+function isScheduledSpxOptionBreakClocks(
+  prevClock: EtClockSnapshot,
+  nextClock: EtClockSnapshot,
+): boolean {
+  // Cboe Curb (ends 17:00 ET) -> GTH Night (opens 20:15 ET), including cross-weekend/holiday transitions
+  if (
+    prevClock.mins >= 16 * 60 + 55 &&
+    prevClock.mins <= 17 * 60 + 5 &&
+    nextClock.mins >= 20 * 60 + 10 &&
+    nextClock.mins <= 20 * 60 + 25 &&
+    getNextUsTradingDayStr(prevClock.dateStr) === nextClock.nextDateStr
+  ) {
+    return true;
+  }
   if (prevClock.dateStr !== nextClock.dateStr) return false;
   // Cboe GTH Morning (ends 09:15 ET) -> RTH (opens 09:30 ET) scheduled break
   if (
@@ -236,19 +253,37 @@ function isScheduledSpxOptionBreak(prevSec: number, nextSec: number): boolean {
   return false;
 }
 
-function computeSeriesGapStats(timeSecs: readonly number[]): {
+function isRthEtClock(clock: EtClockSnapshot): boolean {
+  return clock.isTradingDay && clock.mins >= 9 * 60 + 30 && clock.mins < 16 * 60;
+}
+
+function computeSeriesGapStats(
+  timeSecs: readonly number[],
+  opts?: { nonRthGapThresholdSec?: number },
+): {
   maxGapSec: number | null;
   gapsOver30sCount: number;
 } {
+  if (timeSecs.length < 2) {
+    return { maxGapSec: null, gapsOver30sCount: 0 };
+  }
   let maxGapSec: number | null = null;
   let gapsOver30sCount = 0;
+  let prev = Number(timeSecs[0]!);
+  let prevClock = getEtClockSnapshot(prev * 1000);
+  const nonRthThresholdSec = opts?.nonRthGapThresholdSec ?? 30;
   for (let i = 1; i < timeSecs.length; i++) {
-    const prev = Number(timeSecs[i - 1]!);
     const next = Number(timeSecs[i]!);
-    if (isScheduledSpxOptionBreak(prev, next)) continue;
+    const nextClock = getEtClockSnapshot(next * 1000);
     const gap = next - prev;
-    if (maxGapSec === null || gap > maxGapSec) maxGapSec = gap;
-    if (gap > 30) gapsOver30sCount += 1;
+    if (gap > 0 && !isScheduledSpxOptionBreakClocks(prevClock, nextClock)) {
+      if (maxGapSec === null || gap > maxGapSec) maxGapSec = gap;
+      const thresholdSec =
+        isRthEtClock(prevClock) || isRthEtClock(nextClock) ? 30 : nonRthThresholdSec;
+      if (gap > thresholdSec) gapsOver30sCount += 1;
+    }
+    prev = next;
+    prevClock = nextClock;
   }
   return { maxGapSec, gapsOver30sCount };
 }
@@ -960,6 +995,7 @@ export async function buildHealthOverview(
   const skAgg = skewbotAggRows[0];
   const { maxGapSec, gapsOver30sCount } = computeSeriesGapStats(
     skewbotTimeRows.map((r) => Number(r.time_sec)),
+    { nonRthGapThresholdSec: 120 },
   );
   const skewbotStats: HealthOverviewResponse['skewbot'] = {
     totalPoints: Number(skAgg?.total_points ?? 0) || 0,
@@ -1473,7 +1509,7 @@ export async function buildHealthOverview(
     detail:
       skewbotStats.totalPoints === 0
         ? 'Cboe GTH / RTH / Curb 期间由 DO 5s 实时写入或前端历史回放保存'
-        : `最大点间隔 ${maxGapSec ?? 0}s（>30s 断档 ${skewbotStats.gapsOver30sCount} 次），ATM Straddle ${totalStraddleSelected} 分钟点`,
+        : `最大点间隔 ${maxGapSec ?? 0}s（异常断档 ${skewbotStats.gapsOver30sCount} 次，RTH >30s / 非RTH >120s），ATM Straddle ${totalStraddleSelected} 分钟点`,
   });
 
   // 5. Heatmap & Opening/Closing GEX (require Opening GEX only for daily 0DTE core tickers)

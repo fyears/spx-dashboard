@@ -1,6 +1,7 @@
 import './style.css';
 import type {
   AccountProfileResponse,
+  AtmStraddlePoint,
   CollectorStatusResponse,
   DashboardSnapshot,
   DataProvider,
@@ -545,6 +546,9 @@ function scheduleStraddleRetry(delayMs: number): void {
 
 async function runAutoStraddleViewportFill(req: StraddleViewportGapRequest): Promise<void> {
   if (!straddleAutoFillEnabled || !panel.isStraddleVisible()) {
+    return;
+  }
+  if (isDoCollectorRuntime && isStockSymbol(activeSymbol) && isTickerInAccountSpotWatchlist(activeSymbol)) {
     return;
   }
   if (autoStraddleFillRunning) {
@@ -1105,9 +1109,9 @@ async function runMinuteCloseBackfill(
 }
 
 /**
- * Single stocks never auto-load the dealer heatmap or the ATM straddle (credits / option-quote cost).
- * Switching to a stock parks the index preferences and shows both overlays as OFF; the user turns them on
- * explicitly. Switching back to an index/ETF family symbol restores the parked preferences.
+ * Non-watchlist stocks never auto-load the dealer heatmap or the ATM straddle (credits / option-quote cost).
+ * Watchlist stocks under the DO collector retain the user's heatmap / flow-straddle overlay preference.
+ * Switching to any stock parks the index preferences and restores them when switching back.
  */
 function isTickerInAccountHeatmapWatchlist(sym: ChartSymbol): boolean {
   if (!isStockSymbol(sym)) return false;
@@ -1116,10 +1120,18 @@ function isTickerInAccountHeatmapWatchlist(sym: ChartSymbol): boolean {
   return wl.some((x) => x.toUpperCase() === tk.toUpperCase());
 }
 
+function isTickerInAccountSpotWatchlist(sym: ChartSymbol): boolean {
+  if (!isStockSymbol(sym)) return false;
+  const tk = stockSymbolToTicker(sym);
+  const wl = accountProfile?.settings.spotWatchlist ?? DEFAULT_SPOT_WATCHLIST;
+  return wl.some((x) => x.toUpperCase() === tk.toUpperCase());
+}
+
 function enforceStockExtrasPolicy(): void {
   if (!heatmapUiSyncHook || !straddleUiSyncHook) return;
   if (isStockSymbol(activeSymbol)) {
     const allowStockHeatmap = isTickerInAccountHeatmapWatchlist(activeSymbol);
+    const allowStockStraddle = isDoCollectorRuntime && isTickerInAccountSpotWatchlist(activeSymbol);
     if (!stockExtrasSaved) {
       stockExtrasSaved = {
         heatmap: heatmapOpts.enabled,
@@ -1130,7 +1142,7 @@ function enforceStockExtrasPolicy(): void {
     heatmapOpts.enabled = allowStockHeatmap ? stockExtrasSaved.heatmap : false;
     heatmapOpts.dte = 'all';
     heatmapUiSyncHook();
-    straddleUiSyncHook(false);
+    straddleUiSyncHook(allowStockStraddle ? stockExtrasSaved.straddle : false);
   } else if (stockExtrasSaved) {
     const saved = stockExtrasSaved;
     stockExtrasSaved = null;
@@ -2230,6 +2242,9 @@ function initToolbarControls(): void {
     applyDataFilter(next);
     if (activeProvider === 'yehangshe' && activeSymbol === 'US..SPX' && next === 'with-synth') {
       void loadYehangsheSnapshot();
+    }
+    if (panel.isStraddleVisible()) {
+      panel.triggerStraddleViewportGapCheck(true, true);
     }
   };
   toggleDataFilterBtn.addEventListener('click', handleToggleDataFilter);
@@ -3617,7 +3632,11 @@ function initStraddleControls(): void {
   syncStraddleUi(straddleVisible);
 
   toggleStraddleBtn.addEventListener('click', () => {
-    syncStraddleUi(!straddleVisible);
+    const next = !straddleVisible;
+    if (stockExtrasSaved && isDoCollectorRuntime && isTickerInAccountSpotWatchlist(activeSymbol)) {
+      stockExtrasSaved.straddle = next;
+    }
+    syncStraddleUi(next);
   });
   toggleStraddleAutofillBtn.addEventListener('click', () => {
     syncAutofillUi(!straddleAutoFillEnabled);
@@ -3629,12 +3648,23 @@ function initStraddleControls(): void {
   const BG_STRADDLE_TICKERS: readonly StraddleTicker[] = ['SPX', 'SPY', 'QQQ'];
   straddleLiveTimer = window.setInterval(() => {
     const nowMs = Date.now();
+    if (panel.isStraddleVisible()) {
+      panel.triggerStraddleViewportGapCheck(false);
+    }
+
+    const doManagesCoreStraddles =
+      isDoCollectorRuntime &&
+      (collectorStatus?.streamWsState === 'connected' ||
+        collectorStatus?.flowWsState === 'connected' ||
+        hasEffectiveYhsKey('market'));
+
     if (!hasEffectiveFutuOAuth() || autoStraddleFillRunning || nowMs < straddleCooldownUntilMs) {
       return;
     }
     const target = panel.getLiveStraddleTarget();
     const currentMinSec = Math.floor(nowMs / 60_000) * 60;
     const shouldBgRecord =
+      !doManagesCoreStraddles &&
       !straddleBgRecordDisabledForSession &&
       !straddleBgRecordInFlight &&
       currentMinSec > straddleBgRecordLastMinSec &&
@@ -3682,9 +3712,18 @@ function initStraddleControls(): void {
         });
     }
 
+    const watchlistSet = new Set(
+      (accountProfile?.settings.spotWatchlist ?? DEFAULT_SPOT_WATCHLIST).map((s) =>
+        s.trim().toUpperCase(),
+      ),
+    );
+    const coveredByDo =
+      doManagesCoreStraddles &&
+      target !== null &&
+      (BG_STRADDLE_TICKERS.includes(target.ticker) || watchlistSet.has(target.ticker));
     const coveredByBgBatch =
       shouldBgRecord && target !== null && BG_STRADDLE_TICKERS.includes(target.ticker);
-    if (!panel.isStraddleVisible() || !target || coveredByBgBatch) return;
+    if (!panel.isStraddleVisible() || !target || coveredByDo || coveredByBgBatch) return;
 
     void fetch(
       `/api/straddle/live?ticker=${encodeURIComponent(target.ticker)}&spot=${encodeURIComponent(String(target.spot))}`,
@@ -3773,6 +3812,9 @@ function initMobileLifecycleRecovery(): void {
       }
       void loadYehangsheSnapshot();
     }
+    if (panel.isStraddleVisible()) {
+      panel.triggerStraddleViewportGapCheck(true, true);
+    }
   };
   document.addEventListener('visibilitychange', handleWake);
   window.addEventListener('pageshow', handleWake);
@@ -3780,7 +3822,7 @@ function initMobileLifecycleRecovery(): void {
 }
 
 async function hydrateAccountAndCollector(): Promise<void> {
-  collectorWsClient = new CollectorWsClient(['ticks', 'heatmap', 'flow', 'status'], {
+  collectorWsClient = new CollectorWsClient(['ticks', 'heatmap', 'flow', 'straddle', 'status'], {
     onTick: (msg) => {
       if (activeProvider === 'yehangshe') {
         if (msg.source === 'futu' && (msg.symbol === 'US..SPX' || msg.symbol === 'US..NDX')) {
@@ -3813,6 +3855,22 @@ async function hydrateAccountAndCollector(): Promise<void> {
     onHeatmap: (msg) => {
       if (heatmapOpts.enabled && symbolToHeatmapTicker(activeSymbol) === msg.ticker) {
         panel.invalidateHeatmapCache();
+      }
+    },
+    onStraddle: (msg) => {
+      if (!Array.isArray(msg.points) || msg.points.length === 0) return;
+      const byTicker = new Map<StraddleTicker, AtmStraddlePoint[]>();
+      for (const pt of msg.points) {
+        if (!pt || !pt.ticker) continue;
+        let list = byTicker.get(pt.ticker);
+        if (!list) {
+          list = [];
+          byTicker.set(pt.ticker, list);
+        }
+        list.push(pt);
+      }
+      for (const [tk, pts] of byTicker.entries()) {
+        panel.mergeStraddlePoints(tk, pts);
       }
     },
     onFlowPulse: (msg) => {
